@@ -1380,7 +1380,7 @@ def test_a_job_whose_session_is_not_known_takes_no_status_notices(
     monkeypatch.setenv("HYPERSPACE_LAUNCHER", "off")
     # No status notice at the start, but the brief and the lease notice of
     # the payload.
-    brief = ClaudeCode.session_brief()
+    brief = ClaudeCode.session_brief(j.stem)
     assert hook("SessionStart", source="startup") == f"{brief}\n\n[hyperspace] lease 1"
     ctx.state.add_notice(H, j.stem, "lease", "[hyperspace] lease 2")
     assert hook("UserPromptSubmit") == "[hyperspace] lease 2"

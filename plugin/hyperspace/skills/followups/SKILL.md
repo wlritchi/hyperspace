@@ -67,7 +67,8 @@ follow-up can do its work with no other context.
   mechanical change, you can give the technical facts that you found. For new
   work that needs a design, do not give these facts as decisions. Tell the
   follow-up to clarify the intent of the user first.
-- Give the session id of this session, and tell the follow-up that
+- Give the session id of this session (the first line of the Hyperspace
+  session brief gives it), and tell the follow-up that
   `hyperspace tail <session id>` shows the last turns of this session.
 - Do not refer to files that only this session has (your scratchpad, your
   worktree). The follow-up starts in a new workspace state.

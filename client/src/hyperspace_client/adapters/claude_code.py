@@ -1831,13 +1831,15 @@ class ClaudeCode:
         )
 
     @staticmethod
-    def session_brief() -> str:
+    def session_brief(session_id: str) -> str:
         """The text that the SessionStart hook prints before the notices, so
         that the agent knows the backlog model and the skills that give the
-        details. See "The session brief" in the follow-ups spec."""
+        details. See "The session brief" in the follow-ups spec. The id lets
+        the agent name this session in the brief of a follow-up: in a
+        background job, `CLAUDE_CODE_SESSION_ID` can hold the job's own id."""
         return (
-            "[hyperspace] Hyperspace tracks this session. The user reads the "
-            "list of open sessions as a backlog of tasks:\n"
+            f"[hyperspace] Hyperspace tracks this session ({session_id}). The "
+            "user reads the list of open sessions as a backlog of tasks:\n"
             "\n"
             "- One session is one unit of work. Start follow-up work as a new "
             "session. Before you start one, or when you find work that is not "

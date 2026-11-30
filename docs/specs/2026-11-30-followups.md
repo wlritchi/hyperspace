@@ -107,11 +107,14 @@ is in the Claude Code adapter. The setting `brief` (default `true`) turns it
 off. A session in a workspace that `exclude_cwd` excludes gets no brief, and a
 backfill turn gets no brief.
 
-The brief comes first in the hook output, before the notices. Its text:
+The brief comes first in the hook output, before the notices. It gives the id
+of the session, because in a background job `CLAUDE_CODE_SESSION_ID` can hold
+the id of the job, and an agent needs the id for the brief of a follow-up. Its
+text:
 
 ```
-[hyperspace] Hyperspace tracks this session. The user reads the list of open
-sessions as a backlog of tasks:
+[hyperspace] Hyperspace tracks this session (<session id>). The user reads
+the list of open sessions as a backlog of tasks:
 
 - One session is one unit of work. Start follow-up work as a new session.
   Before you start one, or when you find work that is not the task of this
@@ -180,8 +183,8 @@ the user which session to give the information to.
   mechanical change, it can give the technical facts that the origin found.
   For new work that needs a design, it does not give these facts as decisions:
   the follow-up first clarifies the intent of the user.
-- It gives the origin session id, and tells the follow-up that
-  `hyperspace tail <id>` shows the last turns of the origin.
+- It gives the origin session id (from the session brief), and tells the
+  follow-up that `hyperspace tail <id>` shows the last turns of the origin.
 - It does not refer to files that only the origin has (its scratchpad, its
   worktree). The follow-up starts in a new workspace state.
 

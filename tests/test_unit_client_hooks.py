@@ -19,7 +19,7 @@ from hyperspace_client.state import State
 
 SID = "11111111-1111-1111-1111-111111111111"
 SPEC = Path(__file__).resolve().parent.parent / "docs/specs/2026-11-30-followups.md"
-BRIEF = ClaudeCode.session_brief()
+BRIEF = ClaudeCode.session_brief(SID)
 TRANSCRIPT = f"/home/u/.claude/projects/-w/{SID}.jsonl"
 
 
@@ -123,7 +123,8 @@ def test_the_brief_is_the_text_of_the_spec() -> None:
     # The spec wraps the text at 78 columns. The brief has one line for each
     # paragraph and bullet.
     spec = SPEC.read_text()
-    block = spec.split("before the notices. Its text:\n\n```\n", 1)[1]
+    start = "[hyperspace] Hyperspace tracks"
+    block = start + spec.split("```\n" + start, 1)[1]
     block = block.split("\n```\n", 1)[0]
 
     def paragraphs(text: str) -> list[str]:
@@ -135,8 +136,8 @@ def test_the_brief_is_the_text_of_the_spec() -> None:
                 out[-1] += " " + line.strip()
         return out
 
-    assert paragraphs(block) == BRIEF.splitlines()
-    assert BRIEF.startswith("[hyperspace] ")
+    assert paragraphs(block) == ClaudeCode.session_brief("<session id>").splitlines()
+    assert BRIEF.startswith(f"[hyperspace] Hyperspace tracks this session ({SID}).")
 
 
 def test_no_brief_when_the_setting_is_off(cfg: Config) -> None:

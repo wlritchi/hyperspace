@@ -245,7 +245,7 @@ def _skill(name: str) -> tuple[str, str]:
 
 
 def test_the_brief_names_skills_that_exist() -> None:
-    brief = ClaudeCode.session_brief()
+    brief = ClaudeCode.session_brief("s1")
     for name in ("followups", "session-status"):
         assert f"hyperspace:{name}" in brief
         assert (PLUGIN / "skills" / name / "SKILL.md").is_file()

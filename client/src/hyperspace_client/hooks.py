@@ -218,7 +218,7 @@ def _brief(
     workspace = cwd or state.session(session.harness, session.session_id).workspace
     if workspace and cfg.excludes(workspace):
         return ""
-    return adapter.session_brief()
+    return adapter.session_brief(session.session_id)
 
 
 def _resolve(
