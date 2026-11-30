@@ -85,6 +85,14 @@ A session can have both links. Each of them is a session id of the account.
 
 - `hyperspace launch` sends `origin`, not `parent`, if the server advertises
   `session-origin`. Else it sends `parent`, as before.
+- The origin is the current session, with the rule of `hyperspace status`
+  (status spec, "Overview"). In a background job, `CLAUDE_CODE_SESSION_ID` can
+  hold the job's own id, so the command uses the session of the job. If the
+  session of the job is not known, the launch occurs with no origin, and the
+  command writes
+  `the session of this background job is not known; the new session gets no origin`
+  to stderr. A value that is not a session id stops the command with exit
+  code 2. The same rule applies to a direct launch.
 - The launcher saves `links.origin` from the `origin` of a launch, and
   `links.parent` from its `parent`. The environment marker gets
   `HYPERSPACE_LAUNCH_ORIGIN` next to `HYPERSPACE_LAUNCH_PARENT`, and the hook
@@ -353,6 +361,9 @@ Recorded on 2026-11-30:
   `claude agents`, and accepts that such a user goes back to the list (M-1).
 - The launcher does not rely on the status alone to keep a cron: the hook
   records each cron (M-2).
+- If the session of a background job is not known, a launch from the job
+  occurs with no origin and a warning. The origin only shows where the session
+  came from, so a launch that stops for it loses more than a missing link.
 
 ## Later
 

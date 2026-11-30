@@ -3025,7 +3025,8 @@ def test_direct_launch_cli_refusals(
     argv = ["launch", "--json", "hi"]
     if case == "remote":
         argv[1:1] = ["--host", "laptop"]
-    assert main(argv) == 1
+    # An invalid `CLAUDE_CODE_SESSION_ID` is a usage error, as for `status`.
+    assert main(argv) == (2 if case == "parent" else 1)
     captured = capsys.readouterr()
     assert not calls
     if case == "off":
@@ -3035,7 +3036,7 @@ def test_direct_launch_cli_refusals(
             "reason": "launches are off on this host",
         }
     elif case == "parent":
-        assert "CLAUDE_CODE_SESSION_ID is not a session id" in captured.err
+        assert "CLAUDE_CODE_SESSION_ID: invalid session id" in captured.err
     else:
         assert "direct launch" not in captured.err
         with server.api("laptop") as api:

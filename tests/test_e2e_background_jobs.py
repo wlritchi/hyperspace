@@ -21,6 +21,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, tool_call
@@ -32,6 +33,7 @@ from hyperspace_client.adapters.claude_code import (
     ClaudeCode,
     is_stub,
 )
+from hyperspace_client.api import Api
 from hyperspace_client.backfill import RunResult
 from hyperspace_client.cli import (
     SESSION_ENV,
@@ -43,6 +45,7 @@ from hyperspace_client.cli import (
     _sync_one,
     _target,
     _targets,
+    main,
     set_status,
 )
 from hyperspace_client.config import Config
@@ -52,6 +55,12 @@ from hyperspace_client.state import LEASE_FIELDS, SessionRecord, State
 from hyperspace_client.status import end_continued
 from hyperspace_client.sync import REWRITE_SETTLE, Context, Syncer
 from hyperspace_client.teleport import TeleportError, fork, restore, send
+from hyperspace_protocol import (
+    CAP_LAUNCH,
+    CAP_SESSION_ORIGIN,
+    CAP_SESSION_STATUS,
+    LaunchRequest,
+)
 from store import SessionKey
 
 H = "claude-code"
@@ -1336,6 +1345,103 @@ def test_a_job_whose_session_is_not_known_acts_on_none(
     )
     assert started[0][4] == str(j)
     assert ctx.state.wanted_status(H, j.stem) is None
+
+
+def recording_api(scopes: list[str], bodies: list[dict[str, Any]]) -> Api:
+    """A server that records each launch request."""
+
+    def route(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/whoami":
+            capabilities = [CAP_LAUNCH, CAP_SESSION_ORIGIN, CAP_SESSION_STATUS]
+            return httpx.Response(
+                200, json={"capabilities": capabilities, "scopes": scopes}
+            )
+        if request.method == "POST":
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"launch": "l_1", "verdict": "starting"})
+        return httpx.Response(
+            200,
+            json={
+                "launch": "l_1",
+                "harness": H,
+                "host": "agent-1",
+                "state": "pending",
+                "caller": "laptop",
+                "created": "2026-11-30T00:00:00Z",
+                "updated": "2026-11-30T00:00:00Z",
+            },
+        )
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(route), base_url="http://server/v1"
+    )
+    return Api("http://server", "token", client=client)
+
+
+@needs_proc
+@pytest.mark.parametrize("path", ["server", "direct"])
+@pytest.mark.parametrize("known", [True, False])
+def test_a_launch_from_a_job_has_the_session_of_the_job_as_its_origin(
+    fake: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    path: str,
+    known: bool,
+) -> None:
+    if known:
+        s, j = background_job(fake)
+        resumes = s.stem
+    else:
+        # J is a stub, and no session continued in J.
+        j = fake.transcript(WS)
+        fake.write(j, *stub_records(j.stem))
+        resumes = j.stem
+    directory = job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=resumes)
+    hook_env(monkeypatch, fake, directory)
+    register(fake, sessionId=j.stem, jobId="aa")
+    monkeypatch.setenv(SESSION_ENV, j.stem)
+    for key, value in {
+        "XDG_STATE_HOME": str(tmp_path / "xdg"),
+        "HYPERSPACE_CONFIG": str(tmp_path / "none.toml"),
+        "HYPERSPACE_URL": "http://127.0.0.1:9",
+        "HYPERSPACE_TOKEN": "unused",
+        "HYPERSPACE_HOST": "laptop",
+    }.items():
+        monkeypatch.setenv(key, value)
+    bodies: list[dict[str, Any]] = []
+    scopes = ["launch"] if path == "server" else []
+    monkeypatch.setattr(
+        "hyperspace_client.cli._context",
+        lambda cfg, state: Context(
+            api=recording_api(scopes, bodies),
+            state=state,
+            adapter=ClaudeCode(),
+            host=cfg.host,
+        ),
+    )
+    items: list[LaunchRequest] = []
+
+    def direct(run: Launcher, item: LaunchRequest) -> launcher_module.DirectLaunch:
+        items.append(item)
+        return launcher_module.DirectLaunch(session=str(uuid.uuid4()))
+
+    monkeypatch.setattr(Launcher, "launch_direct", direct)
+    argv = ["launch", "follow up"]
+    if path == "server":
+        argv[1:1] = ["--host", "agent-1"]
+    assert main(argv) == 0
+    [request] = bodies if path == "server" else items
+    assert not (bodies and items)
+    err = capsys.readouterr().err
+    warning = "the session of this background job is not known"
+    if known:
+        assert request.get("origin") == s.stem
+        assert warning not in err
+    else:
+        # The launch occurs, with no origin.
+        assert "origin" not in request and "parent" not in request
+        assert warning in err
 
 
 @needs_proc

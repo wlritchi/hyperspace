@@ -89,12 +89,13 @@ command does not start a session, and it exits with an error. With `true` or
 3. It finds the new session id from the output of its own `claude --bg`, and
    checks the workspace of the job, as the launcher does (launch spec, "Which
    session a launch made").
-4. In a Claude Code session (`CLAUDE_CODE_SESSION_ID`), it saves
-   `links.origin` in the local state of the new session, as the launcher does
-   for a launch, but with no `links.launch`. The sync of the new session keeps
-   the link in each metadata upload (launch spec, "Origin and parent"). Only
-   the session metadata holds the link, so this does not need the capability
-   `session-origin`.
+4. In a Claude Code session (`CLAUDE_CODE_SESSION_ID`), it saves the current
+   session as `links.origin` in the local state of the new session (see the
+   [follow-ups spec](2026-11-30-followups.md), "Client", for a background
+   job), as the launcher does for a launch, but with no `links.launch`. The
+   sync of the new session keeps the link in each metadata upload (launch
+   spec, "Origin and parent"). Only the session metadata holds the link, so
+   this does not need the capability `session-origin`.
 5. It prints the session id.
 
 The SessionStart hook of the new session can sync before step 4. Then the
@@ -146,14 +147,14 @@ them.
 
 ## What a direct launch does not have
 
-| Launch feature                                 | Direct launch                                                  |
-| ---------------------------------------------- | -------------------------------------------------------------- |
-| Launch id, `--show`, `--cancel`                | None. The command gives the result when it exits.              |
-| The state `failed` with a reason on the server | The command prints the reason.                                 |
-| `request`, to send a lost request again        | No request goes to the server before the start.                |
-| The server checks that the origin exists       | No check. The origin is the caller's `CLAUDE_CODE_SESSION_ID`. |
-| A read grant to the caller                     | Not necessary: a host can read its own sessions.               |
-| `links.launch`                                 | None. `links.origin` alone shows that a session started it.    |
+| Launch feature                                 | Direct launch                                               |
+| ---------------------------------------------- | ----------------------------------------------------------- |
+| Launch id, `--show`, `--cancel`                | None. The command gives the result when it exits.           |
+| The state `failed` with a reason on the server | The command prints the reason.                              |
+| `request`, to send a lost request again        | No request goes to the server before the start.             |
+| The server checks that the origin exists       | No check. The origin is the caller's current session.       |
+| A read grant to the caller                     | Not necessary: a host can read its own sessions.            |
+| `links.launch`                                 | None. `links.origin` alone shows that a session started it. |
 
 ## Security
 

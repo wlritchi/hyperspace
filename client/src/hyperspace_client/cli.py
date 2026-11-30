@@ -648,6 +648,23 @@ def _current_for(cfg: Config) -> str | None:
         state.close()
 
 
+def _origin(state: State) -> str | None:
+    """The origin of a launch: the current session. None if
+    `CLAUDE_CODE_SESSION_ID` is not set. If the session of this background
+    job is not known, the launch still occurs, with no origin and a
+    warning."""
+    if not os.environ.get(SESSION_ENV):
+        return None
+    origin = _current(state)
+    if origin is None:
+        print(
+            "hyperspace: the session of this background job is not known; "
+            "the new session gets no origin",
+            file=sys.stderr,
+        )
+    return origin
+
+
 def _target(session: str | None, current: str | None | EllipsisType = ...) -> str:
     """The session to act on: the argument, else the current session
     (`current`; `...` gets it from the environment)."""
@@ -1110,12 +1127,13 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
                 value = getattr(args, key)
                 if value is not None:
                     body[key] = value
-            if os.environ.get(SESSION_ENV):
+            origin = _origin(state)
+            if origin:
                 # A server without `session-origin` ignores `origin`.
                 link = (
                     "origin" if ctx.api.has_capability(CAP_SESSION_ORIGIN) else "parent"
                 )
-                body[link] = os.environ[SESSION_ENV]
+                body[link] = origin
             try:
                 response = ctx.api.launch(harness, body)
             except httpx.TransportError:
@@ -1180,12 +1198,9 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
         value = getattr(args, key)
         if value is not None:
             item[key] = value
-    origin = os.environ.get(SESSION_ENV)
+    origin = _origin(ctx.state)
     if origin:
-        try:
-            item["origin"] = validate_session_id(origin)
-        except ValidationError as exc:
-            raise Exit(1, f"{SESSION_ENV} is not a session id: {exc}") from None
+        item["origin"] = origin
     print("direct launch: no launch record", file=sys.stderr)
     result = launcher.Launcher(
         ctx,
