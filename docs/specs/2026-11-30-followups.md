@@ -320,7 +320,8 @@ workstation.
   `HYPERSPACE_LAUNCH_ORIGIN`. "Parent" and "Later" ("A note to the parent")
   use the origin for a launched session.
 - Direct launch spec: a direct launch saves `links.origin`.
-- Status spec: the SessionStart hook adds the brief.
+- Status spec: the SessionStart hook adds the brief, and the PostToolUse hook
+  records the crons and scheduled wakeups of a session.
 - Attach spec: the list shows sessions with an origin.
 - `docs/deploy.md`: the settings `brief` and `idle_stop_minutes`.
 - `docs/runners.md`: a runner stops `ready` and `waiting` sessions after the
@@ -343,6 +344,11 @@ Recorded on 2026-11-30:
   cache lifetime.
 - The brief gives the command for a wait, because the idle stop depends on the
   wake kind.
+- A `done` session waits `IDLE_STOP` in both modes. The launcher does not stop
+  a job with a `claude attach` client. It cannot see an attach from
+  `claude agents`, and accepts that such a user goes back to the list (M-1).
+- The launcher does not rely on the status alone to keep a cron: the hook
+  records each cron (M-2).
 
 ## Later
 
