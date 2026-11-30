@@ -566,14 +566,18 @@ The launcher does not stop:
   attach from the list of `claude agents` has no such process. Off Linux, the
   launcher cannot read the command lines, and it does not stop a job.
 - A session with a timer record. Claude Code shows no cron in its registry, so
-  the hooks keep the timers of each process in local state. The PostToolUse
-  hook records a CronCreate by the job id in its result, and removes it for a
-  CronDelete of that id. It records a ScheduleWakeup, and removes it for a
-  ScheduleWakeup with `stop: true`. A wakeup fires once, at most one hour
-  later, so its record ends 5 minutes after its fire time. A SessionStart with
-  `source: startup` or `resume` (a new process), a SessionEnd that is not a
-  `/clear`, and a sweep that finds the job not live remove all records of the
-  session.
+  the hooks keep the timers of each process in local state (measurements in
+  the follow-ups spec, M-4). The PostToolUse hook records a CronCreate by the
+  job id in its result, and removes it for a CronDelete of that id. It records
+  a ScheduleWakeup, and removes it for a ScheduleWakeup with `stop: true`. A
+  one-shot cron (`recurring: false`) and a wakeup fire once, so their records
+  end 5 minutes after the fire time in the tool result (`nextFireAt`,
+  `scheduledFor`). The Stop hook gets the crons of the process in
+  `session_crons`, where a wakeup is a one-shot cron. It removes the record of
+  each cron that is not in the list. An empty list removes all records of the
+  session, the wakeup record included. A SessionStart with `source: startup`
+  or `resume` (a new process), a SessionEnd that is not a `/clear`, and a
+  sweep that finds the job not live remove all records of the session.
 
 ## Launcher
 

@@ -31,6 +31,7 @@ from hyperspace_client.adapters.claude_code import (
     ClaudeCode,
     ContinuedFrom,
     TimerChange,
+    stale_timers,
     timer_change,
 )
 from hyperspace_client.api import Api, ApiError
@@ -2029,12 +2030,133 @@ def registration(
             {"tool_name": "ScheduleWakeup", "tool_input": {"stop": True}},
             TimerChange("wakeup", add=False),
         ),
+        # The payloads that Claude Code 2.1.301 gave.
+        (
+            {
+                "tool_name": "CronCreate",
+                "tool_input": {
+                    "cron": "*/30 * * * *",
+                    "prompt": "say recurring fired",
+                    "recurring": True,
+                },
+                "tool_response": {
+                    "id": "2aab2397",
+                    "humanSchedule": "Every 30 minutes",
+                    "recurring": True,
+                    "durable": False,
+                    "nextFireAt": 1796029350006.4868,
+                },
+            },
+            TimerChange("cron:2aab2397", add=True),
+        ),
+        (
+            {
+                "tool_name": "CronCreate",
+                "tool_input": {
+                    "cron": "52 3 30 11 *",
+                    "prompt": "say one-shot fired",
+                    "recurring": False,
+                },
+                "tool_response": {
+                    "id": "124f27a9",
+                    "humanSchedule": "52 3 30 11 *",
+                    "recurring": False,
+                    "durable": False,
+                    "nextFireAt": 1796028720000,
+                },
+            },
+            TimerChange("cron:124f27a9", add=True, until=1796028720.0 + 300),
+        ),
+        (
+            {
+                "tool_name": "CronCreate",
+                "tool_input": {"cron": "52 3 30 11 *", "recurring": False},
+                "tool_response": {"id": "124f27a9"},
+            },
+            TimerChange("cron:124f27a9", add=True),
+        ),
+        (
+            {
+                "tool_name": "CronDelete",
+                "tool_input": {"id": "2aab2397"},
+                "tool_response": {"id": "2aab2397"},
+            },
+            TimerChange("cron:2aab2397", add=False),
+        ),
+        (
+            {
+                "tool_name": "ScheduleWakeup",
+                "tool_input": {
+                    "delaySeconds": 5000,
+                    "reason": "a wakeup",
+                    "prompt": "/loop tick",
+                    "noop": False,
+                },
+                "tool_response": {
+                    "scheduledFor": 1796032620000,
+                    "clampedDelaySeconds": 3600,
+                    "wasClamped": True,
+                },
+            },
+            TimerChange("wakeup", add=True, until=1796032620.0 + 300),
+        ),
+        (
+            {
+                "tool_name": "ScheduleWakeup",
+                "tool_input": {"stop": True},
+                "tool_response": {
+                    "scheduledFor": 0,
+                    "clampedDelaySeconds": 0,
+                    "wasClamped": False,
+                    "stopped": True,
+                    "cancelledWakeups": 1,
+                },
+            },
+            TimerChange("wakeup", add=False),
+        ),
         ({"tool_name": "CronList"}, None),
         ({"tool_name": "Bash"}, None),
     ],
 )
 def test_timer_change(payload: dict[str, Any], expected: TimerChange | None) -> None:
     assert timer_change(payload, 1000.0) == expected
+
+
+TIMERS = ["cron:2aab2397", "cron:124f27a9", "cron:?toolu_1", "wakeup"]
+
+
+@pytest.mark.parametrize(
+    ("crons", "stale"),
+    [
+        # The crons of a Stop payload of Claude Code 2.1.301. The second is
+        # a wakeup.
+        (
+            [
+                {
+                    "id": "2aab2397",
+                    "schedule": "*/30 * * * *",
+                    "recurring": True,
+                    "prompt": "say recurring fired",
+                },
+                {
+                    "id": "82caf388",
+                    "schedule": "54 3 * * *",
+                    "recurring": False,
+                    "prompt": "/loop tick",
+                },
+            ],
+            ["cron:124f27a9"],
+        ),
+        ([], TIMERS),
+        ([{"cron": "x"}], []),
+        (None, []),
+    ],
+)
+def test_stale_timers(crons: list[dict[str, Any]] | None, stale: list[str]) -> None:
+    payload: dict[str, Any] = {"hook_event_name": "Stop"}
+    if crons is not None:
+        payload["session_crons"] = crons
+    assert stale_timers(payload, TIMERS) == stale
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")

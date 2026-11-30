@@ -424,6 +424,52 @@ def test_post_tool_use_records_crons_and_wakeups(cfg: Config) -> None:
     assert _timers(cfg) == []
 
 
+def test_stop_drops_the_records_of_timers_that_are_gone(cfg: Config) -> None:
+    for cron in ("7aaf9d08", "124f27a9"):
+        run(
+            cfg,
+            hook_event_name="PostToolUse",
+            tool_name="CronCreate",
+            tool_response={"id": cron, "recurring": True},
+        )
+    run(
+        cfg,
+        hook_event_name="PostToolUse",
+        tool_name="ScheduleWakeup",
+        tool_input={"delaySeconds": 1200},
+    )
+    # 124f27a9 is not in the list: it fired. 82caf388 is the wakeup, which has
+    # no record by its id, so the `wakeup` record stays.
+    crons = [
+        {"id": "7aaf9d08", "schedule": "*/30 * * * *", "recurring": True},
+        {"id": "82caf388", "schedule": "54 3 * * *", "recurring": False},
+    ]
+    run(cfg, hook_event_name="Stop", session_crons=crons)
+    assert _timers(cfg) == ["cron:7aaf9d08", "wakeup"]
+    # A Stop payload with no list changes nothing.
+    run(cfg, hook_event_name="Stop")
+    assert _timers(cfg) == ["cron:7aaf9d08", "wakeup"]
+    run(cfg, hook_event_name="Stop", session_crons=[])
+    assert _timers(cfg) == []
+
+
+def test_a_one_shot_cron_record_ends_after_its_fire_time(cfg: Config) -> None:
+    fire = time.time() + 600
+    run(
+        cfg,
+        hook_event_name="PostToolUse",
+        tool_name="CronCreate",
+        tool_input={"cron": "52 3 30 11 *", "recurring": False},
+        tool_response={"id": "124f27a9", "recurring": False, "nextFireAt": fire * 1000},
+    )
+    state = State(cfg.state_dir)
+    try:
+        assert state.timers("claude-code", SID, fire) == ["cron:124f27a9"]
+        assert state.timers("claude-code", SID, fire + 600) == []
+    finally:
+        state.close()
+
+
 def test_a_wakeup_record_ends_after_its_fire_time(cfg: Config) -> None:
     run(
         cfg,

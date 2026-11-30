@@ -306,6 +306,36 @@ workstation.
   `additionalContext` after the compaction boundary, and the model sees it.
   The brief from `startup` is not in the context after the compaction, so the
   hook must add the brief again.
+- **M-4. Timer tools.** The PostToolUse payloads of the timer tools, and the
+  Stop payload. Times are in milliseconds since the epoch.
+  - CronCreate: `tool_input` has `cron`, `prompt` and `recurring`.
+    `tool_response` is an object, for example
+    `{"id": "2aab2397", "humanSchedule": "Every 30 minutes", "recurring": true, "durable": false, "nextFireAt": 1796029350006.4868}`.
+    A cron with `recurring: false` fires once: its prompt starts a turn (a
+    UserPromptSubmit hook with that prompt), and then Claude Code removes the
+    cron. A request with `durable: true` got `durable: false`.
+  - CronDelete: `tool_input` and `tool_response` are `{"id": "2aab2397"}`. For
+    an id that is not known, the tool call fails ("No scheduled job with id
+    ..."), and no PostToolUse or PostToolUseFailure hook runs.
+  - ScheduleWakeup: `tool_input` has `delaySeconds`, `reason` and `noop`, and
+    sometimes `prompt`. `tool_response` is, for example,
+    `{"scheduledFor": 1796028840000, "clampedDelaySeconds": 60, "wasClamped": false}`.
+    `scheduledFor` is on a full minute, at most 60 seconds after the end of
+    the delay. A delay of 5000 gave `clampedDelaySeconds: 3600` and
+    `wasClamped: true`. A second ScheduleWakeup replaces the first. The wakeup
+    fires as a turn with the loop prompt.
+  - ScheduleWakeup with `stop: true`: `tool_input` is `{"stop": true}`, and
+    `tool_response` is
+    `{"scheduledFor": 0, "clampedDelaySeconds": 0, "wasClamped": false, "stopped": true, "cancelledWakeups": 1}`.
+    `cancelledWakeups` is 0 when no wakeup waits, for example after the last
+    wakeup fired.
+  - Stop: the payload has `session_crons`, the crons of the process at the end
+    of the turn, as `{"id", "schedule", "recurring", "prompt"}`. A wakeup is a
+    one-shot cron in this list, with an id that ScheduleWakeup does not give,
+    for example
+    `{"id": "82caf388", "schedule": "54 3 * * *", "recurring": false}`. After
+    a one-shot cron or a wakeup fires, the Stop of its turn does not list it.
+    The payload also has `background_tasks`.
 
 ### What the measurements change
 
@@ -313,11 +343,15 @@ workstation.
   requires `idle` (`idle_since`). A background task or a Monitor thus never
   lets the idle time start.
 - A cron is not visible in the registry. The PostToolUse hook records each
-  CronCreate and ScheduleWakeup of a session in local state, and removes the
-  record for a CronDelete, and when the process of the session stops. The
+  CronCreate and ScheduleWakeup of a session in local state. It removes the
+  record for a CronDelete, or for a ScheduleWakeup with `stop: true`. A
+  one-shot cron and a wakeup fire once, so their records end 5 minutes after
+  the fire time of the tool result (M-4). At each Stop, the hook removes the
+  records of the crons that are not in `session_crons`, and all records when
+  the list is empty. Thus a cron that Claude Code removed with no tool call
+  does not keep the process. All records go when the process stops. The
   launcher does not stop a session with such a record. This protects a session
-  whose agent did not set `waiting` with wake `local`. ScheduleWakeup was not
-  measured; it is also a wake inside the process, so the same rule applies.
+  whose agent did not set `waiting` with wake `local`.
 - The launcher does not stop a job that has a `claude attach <job>` process in
   the same pid domain. This includes `hyperspace attach`, which runs
   `claude attach`. The launcher cannot see an attach from `claude agents`. For

@@ -9,6 +9,7 @@ client. See "Plugin" in the spec.
 | SessionStart               | Print the session brief and the notices (no network); start a checkpoint, the launcher if it does not run, and a sweep at most once an hour; at a start or resume, these can read the keyring, and the timer records go away |
 | UserPromptSubmit           | Start a checkpoint; at the first prompt after a resume, print a block decision if the session lives elsewhere |
 | PostToolUse                | Start a checkpoint; record a cron or a scheduled wakeup that the tool made or removed |
+| Stop                       | Start a checkpoint; remove the records of the timers that are gone |
 | SessionEnd                 | Start a checkpoint with no wait; for a `done` background job, start the close of the job; remove the timer records |
 | Other events in `CHECKPOINT_EVENTS` | Start a checkpoint                   |
 | Any other event            | Nothing                                       |
@@ -39,7 +40,11 @@ import httpx
 
 from hyperspace_client import backfill, launcher
 from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.claude_code import ClaudeCode, timer_change
+from hyperspace_client.adapters.claude_code import (
+    ClaudeCode,
+    stale_timers,
+    timer_change,
+)
 from hyperspace_client.api import Api, ApiError
 from hyperspace_client.config import Config, ConfigError
 from hyperspace_client.notices import (
@@ -113,7 +118,7 @@ def handle(
             )
         finally:
             state.close()
-    if event in ("PostToolUse", "SessionStart", "SessionEnd"):
+    if event in ("PostToolUse", "Stop", "SessionStart", "SessionEnd"):
         _record_timers(cfg, session, event, payload, known)
     transcript = str(session.transcript)
     if event in STATUS_EVENTS and known:
@@ -262,8 +267,14 @@ def _record_timers(
 ) -> None:
     """Keep the records of the crons and wakeups in the session's process,
     for the idle stop of the launcher (Claude Code shows no cron in its
-    registry). A new process, or a process that ends, has no timers. A
-    `/clear` ends the conversation, not the process."""
+    registry). A Stop payload lists the crons of the process, so the hook
+    removes the records of the timers that are gone. A new process, or a
+    process that ends, has no timers. A `/clear` ends the conversation, not
+    the process."""
+    if event == "Stop":
+        if known:
+            _drop_stale_timers(cfg, session, payload)
+        return
     if event == "PostToolUse":
         change = timer_change(payload, time.time()) if known else None
         if change is None:
@@ -285,6 +296,18 @@ def _record_timers(
             state.add_timer(harness, sid, change.timer, change.until)
         else:
             state.drop_timer(harness, sid, change.timer)
+    finally:
+        state.close()
+
+
+def _drop_stale_timers(
+    cfg: Config, session: LocalSession, payload: dict[str, Any]
+) -> None:
+    state = State(cfg.state_dir)
+    try:
+        harness, sid = session.harness, session.session_id
+        for timer in stale_timers(payload, state.timers(harness, sid, 0.0)):
+            state.drop_timer(harness, sid, timer)
     finally:
         state.close()
 

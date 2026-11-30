@@ -112,9 +112,9 @@ class TimerChange:
 
 # Claude Code 2.1.301 clamps the delay of ScheduleWakeup to this range.
 _WAKEUP_DELAY = (60.0, 3600.0)
-# A wakeup fires when the session is idle, so it can fire a short time after
-# its delay.
-_WAKEUP_SLACK = 300.0
+# A one-shot cron or a wakeup runs only when the session is idle, so it can
+# run a short time after its scheduled time.
+_FIRE_SLACK = 300.0
 # The text result of CronCreate, for example "Scheduled recurring job
 # 7aaf9d08 (17,47 * * * *). ...".
 _CRON_JOB = re.compile(r"\bjob ([A-Za-z0-9_-]+)")
@@ -126,30 +126,46 @@ def _number(value: object) -> float | None:
     return None
 
 
+def _fire_time(value: object) -> float | None:
+    """Convert a fire time of a tool result (milliseconds since the epoch)
+    to seconds. Return None if the value is not a positive number."""
+    ms = _number(value)
+    return ms / 1000 if ms is not None and ms > 0 else None
+
+
 def timer_change(payload: Mapping[str, Any], now: float) -> TimerChange | None:
     """The timer that the tool call of a PostToolUse payload made or removed,
-    or None. A cron of CronCreate stays until CronDelete or the end of the
-    process. A wakeup of ScheduleWakeup fires once, so its record ends a
-    short time after its fire time. Claude Code 2.1.301 gives the job id of
-    CronCreate in `id` of the tool result."""
+    or None. A recurring cron of CronCreate stays until CronDelete or the end
+    of the process. A one-shot cron and a wakeup of ScheduleWakeup fire
+    once, so their records end a short time after the fire time.
+
+    Claude Code 2.1.301 gives these tool results: CronCreate `{"id",
+    "recurring", "nextFireAt"}`, and ScheduleWakeup `{"scheduledFor",
+    "clampedDelaySeconds"}`, with the times in milliseconds since the epoch.
+    A new wakeup replaces the wakeup before it."""
     tool = payload.get("tool_name")
     raw_input = payload.get("tool_input")
     tool_input: Mapping[str, Any] = (
         cast(Mapping[str, Any], raw_input) if isinstance(raw_input, dict) else {}
     )
+    raw_response = payload.get("tool_response")
+    response: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_response) if isinstance(raw_response, dict) else {}
+    )
     if tool == "CronCreate":
-        response = payload.get("tool_response")
-        cron: object = None
-        if isinstance(response, dict):
-            cron = cast(dict[str, Any], response).get("id")
-        elif isinstance(response, str):
-            match = _CRON_JOB.search(response)
+        cron: object = response.get("id")
+        if isinstance(raw_response, str):
+            match = _CRON_JOB.search(raw_response)
             cron = match[1] if match else None
         if not isinstance(cron, str) or not cron:
             # A record that CronDelete cannot remove is better than no
             # record: it ends with the process.
             cron = f"?{payload.get('tool_use_id') or now}"
-        return TimerChange(f"cron:{cron}", add=True)
+        until = None
+        if response.get("recurring", tool_input.get("recurring")) is False:
+            fire = _fire_time(response.get("nextFireAt"))
+            until = None if fire is None else fire + _FIRE_SLACK
+        return TimerChange(f"cron:{cron}", add=True, until=until)
     if tool == "CronDelete":
         cron = tool_input.get("id")
         if isinstance(cron, str) and cron:
@@ -158,11 +174,43 @@ def timer_change(payload: Mapping[str, Any], now: float) -> TimerChange | None:
     if tool == "ScheduleWakeup":
         if tool_input.get("stop") is True:
             return TimerChange("wakeup", add=False)
-        low, high = _WAKEUP_DELAY
-        delay = _number(tool_input.get("delaySeconds"))
-        delay = high if delay is None else min(max(delay, low), high)
-        return TimerChange("wakeup", add=True, until=now + delay + _WAKEUP_SLACK)
+        fire = _fire_time(response.get("scheduledFor"))
+        if fire is None:
+            low, high = _WAKEUP_DELAY
+            delay = _number(tool_input.get("delaySeconds"))
+            delay = high if delay is None else min(max(delay, low), high)
+            fire = now + delay
+        return TimerChange("wakeup", add=True, until=fire + _FIRE_SLACK)
     return None
+
+
+def stale_timers(payload: Mapping[str, Any], timers: Iterable[str]) -> list[str]:
+    """Return the records of `timers` that a Stop payload shows as gone.
+
+    In Claude Code 2.1.301, `session_crons` lists the crons of the process
+    at the end of the turn. A wakeup is a one-shot cron in this list, with
+    an id that ScheduleWakeup does not give. So the records with no job id
+    (the wakeup, and `cron:?...`) stay when the list has crons. An empty
+    list removes all records. A missing list removes none."""
+    raw = payload.get("session_crons")
+    if not isinstance(raw, list):
+        return []
+    live: set[str] = set()
+    for cron in cast(list[object], raw):
+        if isinstance(cron, dict):
+            cron_id = cast(dict[str, Any], cron).get("id")
+            if isinstance(cron_id, str):
+                live.add(f"cron:{cron_id}")
+    if not live:
+        # No entry has a string id: the form is not known, so keep all.
+        return [] if raw else list(timers)
+    return [
+        timer
+        for timer in timers
+        if timer.startswith("cron:")
+        and not timer.startswith("cron:?")
+        and timer not in live
+    ]
 
 
 # A job directory name that cannot be read as an option.
