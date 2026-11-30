@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from hyperspace_client.adapters.claude_code import ClaudeCode
+
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugin" / "hyperspace"
 FORWARD = PLUGIN / "hooks" / "forward.sh"
@@ -216,6 +218,7 @@ def test_plugin_commands_and_skills_only_call_the_cli() -> None:
         (PLUGIN / "commands" / "done.md").read_text(),
         (PLUGIN / "skills" / "session-status" / "SKILL.md").read_text(),
         (PLUGIN / "skills" / "session-overview" / "SKILL.md").read_text(),
+        (PLUGIN / "skills" / "followups" / "SKILL.md").read_text(),
     ]
     for text in texts:
         assert text.startswith("---\n")
@@ -229,3 +232,56 @@ def test_overview_skill_lists_sessions_by_status() -> None:
     text = (PLUGIN / "skills" / "session-overview" / "SKILL.md").read_text()
     assert "hyperspace ls --status working,waiting,ready --json" in text
     assert "--open" not in text
+
+
+def _skill(name: str) -> tuple[str, str]:
+    """The description and the body of a plugin skill, with each run of white
+    space as one space."""
+    text = (PLUGIN / "skills" / name / "SKILL.md").read_text()
+    _, front, body = text.split("---\n", 2)
+    assert f"name: {name}\n" in front
+    description = front.split("description:", 1)[1]
+    return " ".join(description.split()), " ".join(body.split())
+
+
+def test_the_brief_names_skills_that_exist() -> None:
+    brief = ClaudeCode.session_brief()
+    for name in ("followups", "session-status"):
+        assert f"hyperspace:{name}" in brief
+        assert (PLUGIN / "skills" / name / "SKILL.md").is_file()
+
+
+def test_followups_skill() -> None:
+    description, body = _skill("followups")
+    # The events that load the skill.
+    assert "work that is not the task of this session" in description
+    assert "pushed, merged or in a PR and work remains" in description
+    assert "not sure if a follow-up session is necessary" in description
+    for rule in (
+        "hyperspace ls --open --json",
+        "hyperspace launch --wait --name",
+        "--workspace <repository root>",
+        "with AskUserQuestion, if the task is necessary",
+        "`hyperspace tail <session id>`",
+        "Do not refer to files that only this session has",
+        "Do not mark this session done",
+        "start it after that work is merged or pushed",
+    ):
+        assert rule in body
+
+
+def test_status_skill() -> None:
+    description, body = _skill("session-status")
+    assert "push, merge or open a PR" in description
+    for event in ("CI", "a PR review", "a message", "a cron", "a Monitor"):
+        assert event in description
+    assert "each follow-up session has started" in body
+    assert "a follow-up that failed to start, is not finished" in body
+    assert "open follow-ups" not in body
+    assert "do not use AskUserQuestion" in body
+
+
+def test_overview_skill_shows_follow_ups() -> None:
+    _, body = _skill("session-overview")
+    assert "`links.origin`" in body
+    assert "a task of its own" in body

@@ -17,12 +17,14 @@ description:
 
    Each entry has `state.status` (status, reason or wake kind, note, source),
    `state.liveness` (whether a process runs, and where), `state.last_append`,
-   `metadata` (title, workspace) and `excerpt` (the start of the agent's last
-   message). The list does not include sessions that have no status, usually
-   old sessions from before session status. If the user asks for them, use
-   `--status none`. The list also does not include child sessions, for example
-   the sessions of security reviews, which tools start for the work of another
-   session.
+   `metadata` (title, workspace, and `links.origin` for a follow-up) and
+   `excerpt` (the start of the agent's last message). The list does not
+   include sessions that have no status, usually old sessions from before
+   session status. If the user asks for them, use `--status none`. The list
+   also does not include child sessions, for example the sessions of security
+   reviews, which tools start for the work of another session. It includes
+   follow-up sessions: a session with `links.origin` in its metadata is a task
+   of its own, which the origin session started.
 
 2. For sessions where the note and the excerpt do not say enough, read the
    last turns:
@@ -38,7 +40,9 @@ description:
    - `working` and `waiting`: no action needed now. Say what they wait for.
 
    Propose priorities, with the reasons. Group sessions that work on the same
-   project.
+   project. You can group each follow-up with its origin. The origin is often
+   `done`, so it is not in the list. To get its title, use
+   `hyperspace show <origin id>`.
 
 4. Change nothing on your own. When the user approves, mark sessions done with
    `hyperspace done <session id> ... --by-user --note '<why>'`, or reopen one

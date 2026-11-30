@@ -781,10 +781,20 @@ The plugin adds:
 - a skill for the overview agent that uses `ls --status working,waiting,ready`
   and `tail` (O1, O2, O3). It does not use `ls --open`, because `--open` also
   gives the sessions with no status, usually old sessions from before session
-  status.
+  status;
+- a skill that tells an agent when and how to start a follow-up session
+  ([follow-ups spec](2026-11-30-followups.md), "The follow-ups skill").
 
 This changes the main spec's decision "v1 has no skill". The skills only call
 the CLI; the plugin still holds no logic.
+
+An agent loads a skill only when it knows that the skill applies. Thus the
+SessionStart hook adds a short brief to the context of the agent, before the
+notices, for each `source` (`startup`, `resume`, `clear` and `compact`). The
+brief names the skills and gives the rules for `done` and `waiting`. The
+setting `brief = false` turns it off. A session in a workspace that
+`exclude_cwd` excludes, and a backfill turn, get no brief. The text is in the
+Claude Code adapter (follow-ups spec, "The session brief").
 
 ## Backfill
 

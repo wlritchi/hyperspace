@@ -188,15 +188,16 @@ the user which session to give the information to.
 **How to start it.**
 
 ```
-hyperspace launch --name '<short task name>' --workspace <repository root> '<brief>'
+hyperspace launch --wait --name '<short task name>' --workspace <repository root> '<brief>'
 ```
 
 - `--name` is the name in the list. Use the task, not a sequence number.
 - The workspace is the root of the repository, not the worktree of the origin,
   because the origin can remove its worktree. The follow-up makes its own
   worktree if the repository uses worktrees.
-- The command prints the new session id. Tell the user each follow-up, with
-  its name and session id, in the final message of the turn.
+- With `--wait`, the command prints the new session id, also when the launch
+  goes through the server. Tell the user each follow-up, with its name and
+  session id, in the final message of the turn.
 - If the command fails, the follow-up did not start. Do not mark the session
   done. Say in the final message which follow-ups failed to start, and why, so
   that the session waits for the user.
