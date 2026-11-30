@@ -251,9 +251,11 @@ both modes one rule.
 - A message to a stopped `ready` session takes the wake path. If no launcher
   acts on wakes, the message waits until the user attaches the session. The
   session waits for the user in either case, so this is not a loss.
-- The launcher does not stop a job that a client is attached to (see M-1), or
-  a job whose process runs a background task (see M-2). In runner mode, no
-  client is attached, so the first rule has no effect there.
+- The launcher does not stop a job that has a `claude attach` client (M-1), or
+  a session with a cron or a scheduled wakeup (M-2). A background task or a
+  Monitor keeps the status of the job at `shell`, so the idle time does not
+  start (M-2). In runner mode, no client is attached, so the first rule has no
+  effect there.
 - The launcher stops the process with `claude stop <job>`, as runner mode does
   today. The job stays. `hyperspace attach` attaches a stopped job, and that
   starts it again (attach spec, A-3). A wake resumes it (wake spec).
@@ -266,26 +268,49 @@ restores its held sessions after a restart, resumes interrupted work, and
 never exits; a workstation launcher exits when no session runs (without
 `--stay`), and restores nothing.
 
-## Measurements to take
+## Measurements
 
-These measurements must be done with the current Claude Code before the plan
-is written. Each one records the Claude Code version and the date.
+Done on 2026-11-30 with Claude Code 2.1.301, with probe sessions on a
+workstation.
 
-- **M-1. An attached user.** What does a `claude attach` client do when
-  `claude stop` stops its job? Can the launcher see that a client is attached
-  (for example in the registry record or the job state)? If it can, the
-  launcher does not stop an attached job. If it cannot, the plan decides
-  between the idle time alone and an idle stop only for jobs that no client
-  attached during the idle period. If the launcher cannot see an attached
-  client, a workstation also needs a longer wait than `IDLE_STOP` for a `done`
-  session, so that a user who reads its last answer keeps the job.
+- **M-1. An attached client.**
+  - `claude attach <job>` changes nothing in the registry record, the job
+    state or the job directory. `claude agents --json` has no field for it.
+    The client connects only to the control socket of the daemon.
+  - The only sign is the process of the client: its command line is
+    `claude attach <job>`. An attach from the list of `claude agents` makes no
+    such process, because the `claude agents` process attaches itself.
+  - When `claude stop` stops the job, a `claude attach` client prints
+    `Session <job> has exited.` and a `claude --resume` command, and exits
+    with status 0. A `claude agents` view goes back to its list. The job
+    stays, so the user can attach it again.
 - **M-2. Background tasks.** While a background Bash task or a Monitor runs
-  after the end of a turn, is the `status` of the registry record `idle`? If
-  it is, the launcher needs a different sign of a running task (for example
-  child processes of the job process), and M-2 records which sign is reliable.
-- **M-3. The brief after a compaction.** Does Claude Code add the
-  `additionalContext` of a SessionStart hook with `source: "compact"` to the
-  context after the summary?
+  after the end of a turn, the `status` of the registry record is `shell`, not
+  `idle`. When the task ends, the session takes a turn to report it, and the
+  status then becomes `idle`. A recurring cron (CronCreate) does not change
+  the status: the session is `idle` while its cron waits.
+- **M-3. The brief after a compaction.** After `/compact`, the SessionStart
+  hook runs with `source: "compact"`. The transcript has its
+  `additionalContext` after the compaction boundary, and the model sees it.
+  The brief from `startup` is not in the context after the compaction, so the
+  hook must add the brief again.
+
+### What the measurements change
+
+- A job whose status is `shell` is not idle, because the launcher already
+  requires `idle` (`idle_since`). A background task or a Monitor thus never
+  lets the idle time start.
+- A cron is not visible in the registry. The PostToolUse hook records each
+  CronCreate and ScheduleWakeup of a session in local state, and removes the
+  record for a CronDelete, and when the process of the session stops. The
+  launcher does not stop a session with such a record. This protects a session
+  whose agent did not set `waiting` with wake `local`. ScheduleWakeup was not
+  measured; it is also a wake inside the process, so the same rule applies.
+- The launcher does not stop a job that has a `claude attach <job>` process in
+  the same pid domain. This includes `hyperspace attach`, which runs
+  `claude attach`. The launcher cannot see an attach from `claude agents`. For
+  such a user, a stop goes back to the list of `claude agents`, and nothing is
+  lost. Thus a `done` session waits `IDLE_STOP` in both modes.
 
 ## Changes to other documents
 
