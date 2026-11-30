@@ -1,6 +1,6 @@
 # Hyperspace: follow-up sessions
 
-Status: proposed. Date: 2026-11-30. This spec uses the terms of the
+Status: accepted. Date: 2026-11-30. This spec uses the terms of the
 [main spec](2026-10-12-hyperspace.md), the
 [status spec](2026-10-15-session-status.md), the
 [wake spec](2026-10-28-wake.md), the [launch spec](2026-11-10-launch.md), the
