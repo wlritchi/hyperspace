@@ -1,0 +1,306 @@
+# Hyperspace: follow-up sessions
+
+Status: proposed. Date: 2026-11-30. This spec uses the terms of the
+[main spec](2026-10-12-hyperspace.md), the
+[status spec](2026-10-15-session-status.md), the
+[wake spec](2026-10-28-wake.md), the [launch spec](2026-11-10-launch.md), the
+[attach spec](2026-11-29-attach.md) and the
+[direct launch spec](2026-11-30-direct-launch.md).
+
+## Problem
+
+A user can read the list of open sessions (`hyperspace ls --open`,
+`hyperspace attach`) as a backlog of tasks. For this, one session must be one
+unit of work. Work that a session finds but that is not its own task must go
+to a new session, and a session must mark itself `done` when its unit is
+complete. Today, four things prevent this:
+
+1. A launched session gets `links.parent`. The list hides sessions with a
+   parent, because a parent link means that another session owns the child
+   (for example a security review). A follow-up is a task of its own, so the
+   list must show it.
+2. No agent knows the model. The skills of the plugin tell an agent how to set
+   its status, but no text tells an agent to load them. Thus agents almost
+   never mark a session `done`.
+3. The status skill says that work with open follow-ups is not finished. In
+   this model, a session is finished when its own unit is complete and each
+   follow-up has started.
+4. Each session in the backlog keeps a Claude Code process, also when it only
+   waits for the user. On a workstation, these processes use memory and count
+   against `launcher_max_sessions`, so a large backlog stops new launches.
+
+## Goals
+
+- A session that a launch starts records the session that started it as its
+  origin. The list shows it.
+- Each agent gets a short description of the model at each session start, and
+  the skills give the details.
+- An agent starts a follow-up session with a brief that the follow-up can work
+  from with no other context.
+- An agent marks its session `done` when its unit is complete and each
+  follow-up has started, and not before.
+- On a workstation, the launcher stops the process of a session that has
+  waited for 65 minutes with no activity. The session stays in the list, and
+  `hyperspace attach` or a wake starts it again.
+
+## Non-goals
+
+- A session that maintains a dashboard of the other sessions and gives them
+  priorities. This design must not prevent it.
+- Waits for events that Hyperspace does not know, for example a deploy of a
+  PR.
+- A change to the meaning of `links.parent`, or to the sessions that already
+  have it.
+- Guidance that is specific to a user or a repository (for example "a session
+  ends with a PR"). That belongs in the user's own instructions.
+
+## Origin and parent
+
+`links.parent` and `links.origin` are different links:
+
+| Link           | Meaning                                                       | In `ls --open` and `attach` |
+| -------------- | ------------------------------------------------------------- | --------------------------- |
+| `links.parent` | The parent owns the session. The session is part of its work. | Hidden, unless `--all`.     |
+| `links.origin` | The origin session started the session as a task of its own.  | Shown.                      |
+
+A session can have both links. Each of them is a session id of the account.
+
+### Protocol and server
+
+- The server copies `links.origin` of the latest metadata into a new column
+  `origin`, as it does for `parent`, with an index on
+  `(account, origin, activity)`. A migration fills the column from the
+  metadata that the server has.
+- `top_level` does not change: it is 1 for a session with no `parent` and no
+  `automation`. Thus a session with only an origin is a top-level session.
+- `GET /sessions` takes `origin=<session id>`, as it takes `parent`.
+- The server advertises the capability `session-origin`.
+- The launch request and the launch record get the optional field `origin`.
+  The server checks it as it checks `parent`: it must be a session id in the
+  account. A request can have `parent`, `origin`, or both.
+
+### Client
+
+- `hyperspace launch` sends `origin`, not `parent`, if the server advertises
+  `session-origin`. Else it sends `parent`, as before.
+- The launcher saves `links.origin` from the `origin` of a launch, and
+  `links.parent` from its `parent`. The environment marker gets
+  `HYPERSPACE_LAUNCH_ORIGIN` next to `HYPERSPACE_LAUNCH_PARENT`, and the hook
+  saves each link that the marker has.
+- A direct launch saves `links.origin`. It does not need the capability,
+  because only the session metadata holds the link.
+- `hyperspace show <id>` prints the `origin` of the session, and lists the
+  sessions whose origin is `<id>` under "started", next to the children.
+- A restore and a fork keep `links.origin` from the server metadata, as they
+  keep `links.parent`.
+
+## Agent guidance
+
+### The session brief
+
+The SessionStart hook adds a brief to the context of the agent, for each value
+of `source` (`startup`, `resume`, `clear` and `compact`). Thus the brief is
+also in the context after a compaction. The text is harness knowledge, so it
+is in the Claude Code adapter. The setting `brief` (default `true`) turns it
+off. A session in a workspace that `exclude_cwd` excludes gets no brief, and a
+backfill turn gets no brief.
+
+The brief comes first in the hook output, before the notices. Its text:
+
+```
+[hyperspace] Hyperspace tracks this session. The user reads the list of open
+sessions as a backlog of tasks:
+
+- One session is one unit of work. Start follow-up work as a new session.
+  Before you start one, or when you find work that is not the task of this
+  session, load the skill hyperspace:followups.
+- When the work of this session is complete (pushed, merged, or in a PR that
+  does not need this session), and each follow-up has started, run
+  `hyperspace done --note '<one-line outcome>'`. If a follow-up did not start,
+  do not mark the session done.
+- To wait for an event (CI, a review, a message), load the skill
+  hyperspace:session-status. While you wait, do not use AskUserQuestion: it
+  holds the turn open, so wakes and messages cannot arrive.
+```
+
+### The follow-ups skill
+
+A new skill, `hyperspace:followups`. Its description names the events that
+load it: the agent finds work that is not the task of its session; the work of
+the session is pushed, merged or in a PR and work remains; or the agent is not
+sure if a follow-up is necessary. The skill gives these rules.
+
+**When a follow-up is necessary.**
+
+- Work that the user would review or merge separately, or that is outside the
+  task that the user gave, is a follow-up. A small change that is part of the
+  task stays in the session.
+- Each specific, narrow follow-up gets a session of its own.
+- If design work or iteration remains, one general follow-up session continues
+  the conversation.
+- If the agent is not sure that the user wants a follow-up, it starts the
+  session. The first step of that session is to ask the user, with
+  AskUserQuestion, if the task is necessary. A follow-up that waits for an
+  answer is better for the backlog than an origin that waits for the user to
+  decide.
+
+**When to start it.**
+
+- A separate track that the session found: start it at once.
+- A follow-up that needs the work of the origin: start it after that work is
+  merged or pushed, so that it starts from that work.
+- A follow-up that needs the work of the origin, but can do research first:
+  start it early. When the work of the origin is ready, tell the follow-up
+  with a message (subspace), if the agent can send messages.
+
+**Before you start it.** Look for an open session that does the same work:
+
+```
+hyperspace ls --open --json
+```
+
+If one does, send it the new information with a message, and do not start a
+session. If the agent cannot send messages, it starts no session, and tells
+the user which session to give the information to.
+
+**The brief of a follow-up.**
+
+- It starts with a problem statement: the user story that the follow-up must
+  address.
+- It gives the acceptance criteria, for that user story and for general code
+  health.
+- It includes each specific requirement that the user gave.
+- It does not tell the follow-up which mechanism to use. For a bugfix or a
+  mechanical change, it can give the technical facts that the origin found.
+  For new work that needs a design, it does not give these facts as decisions:
+  the follow-up first clarifies the intent of the user.
+- It gives the origin session id, and tells the follow-up that
+  `hyperspace tail <id>` shows the last turns of the origin.
+- It does not refer to files that only the origin has (its scratchpad, its
+  worktree). The follow-up starts in a new workspace state.
+
+**How to start it.**
+
+```
+hyperspace launch --name '<short task name>' --workspace <repository root> '<brief>'
+```
+
+- `--name` is the name in the list. Use the task, not a sequence number.
+- The workspace is the root of the repository, not the worktree of the origin,
+  because the origin can remove its worktree. The follow-up makes its own
+  worktree if the repository uses worktrees.
+- The command prints the new session id. Tell the user each follow-up, with
+  its name and session id, in the final message of the turn.
+- If the command fails, the follow-up did not start. Do not mark the session
+  done. Say in the final message which follow-ups did not start, and why, so
+  that the session waits for the user.
+
+### Changes to the status skill
+
+- "The work is finished" uses the rule of the brief: the work is pushed,
+  merged or in a PR that does not need the session, and each follow-up has
+  started. The sentence "work with open follow-ups is not finished" changes to
+  "work with a follow-up that did not start is not finished".
+- The description names the events that load it: a push, a merge or a PR; the
+  start of a wait for CI, a review, a message, a cron or a Monitor.
+- A new rule: while the session waits for an event, it does not use
+  AskUserQuestion. If it needs the user, it starts a follow-up session that
+  asks.
+
+### Changes to the overview skill
+
+The list now shows follow-ups. The skill says that a session with
+`links.origin` is a task of its own, and that the overview can group
+follow-ups with their origin.
+
+## Idle stop on a workstation
+
+Today, only a launcher in runner mode stops idle processes, and only of `done`
+sessions (`IDLE_STOP`, 2 minutes). On a workstation, the launcher does not
+stop a process, because a user can be attached to the job. This spec adds an
+idle stop for workstations:
+
+- The launcher looks at each live background job, at each sweep, as runner
+  mode does. Foreground sessions are not background jobs, so the launcher
+  never stops them.
+- The job is idle when its turn ended at least `idle_stop_minutes` ago
+  (default 65). The prompt cache of Claude Code expires after one hour, so a
+  later resume does not cost more than a continued session, and a compaction
+  that Claude Code does before the cache expires has occurred.
+- The launcher reads the status of the session from the server, once for each
+  idle period, and again after `RECHECK`, as runner mode does.
+
+| Status                    | The launcher                                                     |
+| ------------------------- | ---------------------------------------------------------------- |
+| `done`                    | Stops the process.                                               |
+| `ready`                   | Stops the process.                                               |
+| `waiting`, wake `message` | Stops the process only if the launcher acts on wakes (`--stay`). |
+| `waiting`, wake `local`   | Does not stop it: the event comes from inside the process.       |
+| `working`, or no status   | Does not stop it.                                                |
+
+- The launcher stops the process with `claude stop <job>`, as runner mode
+  does. The job stays. `hyperspace attach` attaches a stopped job, and that
+  starts it again (attach spec, A-3). A wake resumes it (wake spec).
+- A message to a stopped `ready` session takes the wake path. If no launcher
+  acts on wakes, the message waits until the user attaches the session. The
+  session waits for the user in either case, so this is not a loss.
+- The launcher does not stop a job that a user is attached to (see M-1), or a
+  job whose process runs a background task (see M-2).
+- `idle_stop_minutes = 0` turns off the idle stop on a workstation. Runner
+  mode keeps its own rule for `done` sessions.
+
+## Measurements to take
+
+These measurements must be done with the current Claude Code before the plan
+is written. Each one records the Claude Code version and the date.
+
+- **M-1. An attached user.** What does a `claude attach` client do when
+  `claude stop` stops its job? Can the launcher see that a client is attached
+  (for example in the registry record or the job state)? If it can, the
+  launcher does not stop an attached job. If it cannot, the plan decides
+  between the idle time alone and an idle stop only for jobs that no client
+  attached during the idle period.
+- **M-2. Background tasks.** While a background Bash task or a Monitor runs
+  after the end of a turn, is the `status` of the registry record `idle`? If
+  it is, the launcher needs a different sign of a running task (for example
+  child processes of the job process), and M-2 records which sign is reliable.
+- **M-3. The brief after a compaction.** Does Claude Code add the
+  `additionalContext` of a SessionStart hook with `source: "compact"` to the
+  context after the summary?
+
+## Changes to other documents
+
+- Main spec: `links.origin`, the `origin` column and filter, and the
+  capability `session-origin`.
+- Launch spec: the `origin` field of a launch, and the marker variable
+  `HYPERSPACE_LAUNCH_ORIGIN`. "Parent" and "Later" ("A note to the parent")
+  use the origin for a launched session.
+- Direct launch spec: a direct launch saves `links.origin`.
+- Status spec: the SessionStart hook adds the brief.
+- Attach spec: the list shows sessions with an origin.
+- `docs/deploy.md`: the settings `brief` and `idle_stop_minutes`.
+
+## Decisions
+
+Recorded on 2026-11-30:
+
+- A launch records the origin, not the parent. The parent stays for sessions
+  that another session owns.
+- The brief goes in the SessionStart hook output, because a skill helps only
+  when the agent knows that it must load it. The details stay in the skills,
+  so that the brief stays short.
+- An agent starts a follow-up when it is not sure that the user wants it. The
+  follow-up asks first.
+- A session with a follow-up that did not start does not become `done`.
+- On a workstation, the idle stop waits 65 minutes, which is more than the
+  prompt cache lifetime.
+
+## Later
+
+- **A reminder after a push.** If sessions still do not mark themselves `done`
+  with the brief, the PostToolUse hook adds one line of context after a
+  successful `git push` or merge: if the unit of the session is complete,
+  start its follow-ups and run `hyperspace done`. This change waits for data:
+  the number of sessions that become `done` in the first weeks with the brief.
+- **A dashboard session.** A session that reads the list of open sessions,
+  gives them priorities, and keeps a dashboard for the user.
