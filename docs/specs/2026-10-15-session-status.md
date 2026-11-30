@@ -719,6 +719,50 @@ a list of values, for example `--dangerously-load-development-channels <spec>`
 or `--add-dir=<dir>`, because `claude --bg` puts the first message after the
 options, and that option would take the message as a value.
 
+### A new client version
+
+A launcher can run for days, and an upgrade of the client does not change the
+code that a running process uses. Thus the launcher, in all modes, replaces
+its process with the new version. After each tick, it reads the installed
+version of `hyperspace-client` from the package metadata. If that version is
+not the version at the start of the process, and the tick before found the
+same installed version, the launcher replaces its process with a new start of
+the same command (`exec`). The check of two ticks prevents a restart during an
+install that is not complete. The new version starts at most two tick
+intervals after the install. If the launcher cannot read the installed version
+at its start, it never restarts for a new version.
+
+The restart loses nothing:
+
+- The restart occurs between ticks. Thus no launch is claimed but not started,
+  and no resume is half done.
+- Pending launches and wake requests are on the server, and the refused jobs
+  and timers are in the client state. The new process reads them at its first
+  tick.
+- The process ID does not change, so a service manager does not see a stop.
+- The sessions are background jobs of the Claude Code daemon, so they continue
+  to run.
+- The new process keeps the host lock: the old process gives it the open lock
+  file, so no other launcher can start between the two. A hook that starts a
+  launcher during the restart finds the lock held.
+- The old process sends no last heartbeat before the restart, so the sessions
+  of the host stay `live`. The new process sends its heartbeat at its first
+  tick.
+
+Other effects of the restart:
+
+- The new process does not get `--unlock`, because a read of the keyring can
+  ask for a passphrase. It gets the token from the token cache. Each tick
+  reads the cache, so the token does not expire.
+- The new process does not have the counts in the memory of the old process.
+  For example, the count of the resumes of a session in the last hour starts
+  at zero.
+- In runner mode, the new process restores the held sessions again. The
+  restore skips each session that has a local copy.
+- If the start of the new version fails, the launcher stops with exit code 75.
+  A service manager then starts it again. On a workstation with no service
+  manager, the next SessionStart hook starts it.
+
 ## Messages to a session
 
 Subspace delivers messages through the relay in the session's process. When

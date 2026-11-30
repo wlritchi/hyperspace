@@ -1232,6 +1232,8 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
 def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
     if launcher.off():
         return 0
+    # Before the wait for the server, which can be long.
+    version = launcher.installed_version()
     state = State(cfg.state_dir)
     adapter = ClaudeCode()
     try:
@@ -1242,8 +1244,8 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             finally:
                 ctx.api.close()
             return 0
-        with launcher.host_lock(cfg.state_dir, cfg.host, adapter.config_dir) as held:
-            if not held:
+        with launcher.host_lock(cfg.state_dir, cfg.host, adapter.config_dir) as lock:
+            if lock is None:
                 if not args.if_absent:
                     raise Exit(1, "a launcher already runs for this host")
                 return 0
@@ -1270,7 +1272,7 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                 ):
                     log.warning("launcher: the server does not support liveness")
                     return 0
-                return launcher.Launcher(
+                code = launcher.Launcher(
                     ctx,
                     adapter,
                     cfg.claude_bin,
@@ -1284,9 +1286,15 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                     max_sessions=cfg.launcher_max_sessions,
                     idle_stop=cfg.idle_stop_minutes * 60.0,
                     workspace=str(Path.cwd().resolve()),
+                    version=version,
                 ).run()
             finally:
                 ctx.api.close()
+            if code == launcher.RESTART:
+                # The new process opens the state database again.
+                state.close()
+                launcher.reexec(lock)
+            return code
     finally:
         state.close()
 

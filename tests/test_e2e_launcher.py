@@ -6,6 +6,7 @@ the real ~/.claude are never used."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -48,8 +49,10 @@ from hyperspace_client.launcher import (
     FOREIGN_LAUNCH,
     IDLE_STOP,
     IDLE_STOP_OPEN,
+    LOCK_FD_ENV,
     MAX_RESUMES,
     RECHECK,
+    RESTART,
     RESUME_WAITING,
     RESUME_WAKE,
     RESUME_WORKING,
@@ -65,6 +68,7 @@ from hyperspace_client.launcher import (
     load_unclosed,
     needs_process,
     record_refusal,
+    reexec,
     run_bg,
     run_rm,
     save_launch_links,
@@ -288,6 +292,136 @@ def test_stay_never_exits(ctx: Context, host: Host) -> None:
     run = launcher(ctx, host, Rm(ctx), clock, idle_exit=None)
     assert run.run(max_ticks=30) == 0
     assert clock.sleeps == 30
+
+
+class Versions:
+    """Give each version in turn, then the last version at each later read."""
+
+    def __init__(self, *versions: str | None) -> None:
+        self.versions = list(versions)
+
+    def __call__(self) -> str | None:
+        if len(self.versions) > 1:
+            return self.versions.pop(0)
+        return self.versions[0]
+
+
+def test_new_client_version_restarts_the_launcher(
+    ctx: Context, fake: FakeClaude, host: Host
+) -> None:
+    host.live = [session(ctx, fake)]
+    clock = Clock()
+    installed = Versions("1.0", "1.0", "1.1")
+    run = launcher(
+        ctx, host, Rm(ctx), clock, idle_exit=600.0, version="1.0", installed=installed
+    )
+    # The first tick with 1.1 waits for one more tick with 1.1.
+    assert run.run(max_ticks=10) == RESTART
+    assert clock.sleeps == 3
+
+
+def test_restart_waits_for_a_version_that_does_not_change(
+    ctx: Context, host: Host
+) -> None:
+    clock = Clock()
+    installed = Versions("1.1", "1.2", "1.0", "1.2", "1.2")
+    run = launcher(ctx, host, Rm(ctx), clock, version="1.0", installed=installed)
+    assert run.run(max_ticks=10) == RESTART
+    assert clock.sleeps == 4
+
+
+@pytest.mark.parametrize(
+    ("version", "installed"), [(None, "1.1"), ("1.0", None), ("1.0", "1.0")]
+)
+def test_no_restart_without_a_known_new_version(
+    ctx: Context, host: Host, version: str | None, installed: str | None
+) -> None:
+    clock = Clock()
+    run = launcher(
+        ctx, host, Rm(ctx), clock, version=version, installed=Versions(installed)
+    )
+    assert run.run(max_ticks=5) == 0
+    assert clock.sleeps == 5
+
+
+def test_reexec_keeps_the_lock_and_drops_unlock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        sys, "orig_argv", ["python", "hyperspace", "launcher", "--unlock"]
+    )
+    monkeypatch.delenv(LOCK_FD_ENV, raising=False)
+    seen: list[tuple[str, list[str], str, bool]] = []
+
+    def execv(path: str, argv: list[str]) -> None:
+        seen.append((path, argv, os.environ[LOCK_FD_ENV], os.get_inheritable(lock)))
+        raise OSError("no such file")
+
+    monkeypatch.setattr(os, "execv", execv)
+    with host_lock(tmp_path, "laptop", tmp_path / "a") as lock:
+        assert lock is not None
+        reexec(lock)
+        assert seen == [
+            (sys.executable, ["python", "hyperspace", "launcher"], str(lock), True)
+        ]
+        # After a failed start, no child process can get the lock.
+        assert LOCK_FD_ENV not in os.environ
+        assert not os.get_inheritable(lock)
+
+
+def test_new_process_takes_over_the_lock(tmp_path: Path) -> None:
+    child = (
+        "import os, sys; from pathlib import Path\n"
+        "from hyperspace_client.launcher import LOCK_FD_ENV, host_lock\n"
+        "with host_lock(Path(sys.argv[1]), 'laptop', Path(sys.argv[1]) / 'a') as fd:\n"
+        "    print(fd is not None, LOCK_FD_ENV in os.environ)\n"
+    )
+    with host_lock(tmp_path, "laptop", tmp_path / "a") as lock:
+        assert lock is not None
+        env = {**os.environ, LOCK_FD_ENV: str(lock)}
+        os.set_inheritable(lock, True)
+        took = subprocess.run(
+            [sys.executable, "-c", child, str(tmp_path)],
+            env=env,
+            pass_fds=(lock,),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert took.stdout.split() == ["True", "False"]
+        # A variable with a descriptor that is not open does not give the lock.
+        env[LOCK_FD_ENV] = "999"
+        refused = subprocess.run(
+            [sys.executable, "-c", child, str(tmp_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert refused.stdout.split() == ["False", "False"]
+
+
+def test_reexec_starts_the_same_command_with_the_lock(tmp_path: Path) -> None:
+    child = (
+        "import os, sys; from pathlib import Path\n"
+        "from hyperspace_client.launcher import LOCK_FD_ENV, host_lock, reexec\n"
+        "again = LOCK_FD_ENV in os.environ\n"
+        "with host_lock(Path(sys.argv[1]), 'laptop', Path(sys.argv[1])) as fd:\n"
+        "    assert fd is not None\n"
+        "    if again:\n"
+        "        print(os.getpid(), sys.argv[2:])\n"
+        "    else:\n"
+        "        print(os.getpid(), flush=True)\n"
+        "        reexec(fd)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", child, str(tmp_path), "--unlock", "x"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    first, second = done.stdout.splitlines()
+    assert second == f"{first} ['x']"
 
 
 def test_close_sweep_skips_live_and_not_done(
@@ -785,6 +919,7 @@ def start_launcher(
     tmp_path: Path,
     argv: list[str],
     config: str = "",
+    result: int = 0,
     **errors: list[Exception],
 ) -> tuple[int, list[float], list[str]]:
     """Run `hyperspace launcher` with the in-process server and the
@@ -816,7 +951,7 @@ def start_launcher(
 
     def run(self: Launcher, max_ticks: int | None = None) -> int:
         ran.append("runner" if self.runner else "workstation")
-        return 0
+        return result
 
     monkeypatch.setattr("hyperspace_client.cli._context", context)
     monkeypatch.setattr(Launcher, "run", run)
@@ -844,6 +979,31 @@ def test_launcher_waits_for_the_server_at_start(
     assert code == 0
     assert ran == ["runner" if argv == ["--runner"] else "workstation"]
     assert sleeps == [START_RETRY, 2 * START_RETRY, 4 * START_RETRY, 8 * START_RETRY]
+
+
+def test_launcher_restart_keeps_the_host_lock(
+    monkeypatch: pytest.MonkeyPatch, server: Server, tmp_path: Path
+) -> None:
+    held: list[bool] = []
+
+    def fake_reexec(lock: int) -> None:
+        # At the exec, the old process holds the lock, so no other launcher gets it.
+        (path,) = (tmp_path / "xdg").rglob("launcher--*.lock")
+        other = os.open(path, os.O_RDWR)
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            held.append(True)
+        finally:
+            os.close(other)
+
+    monkeypatch.setattr("hyperspace_client.launcher.reexec", fake_reexec)
+    code, _, ran = start_launcher(
+        monkeypatch, server, tmp_path, ["--stay"], result=RESTART
+    )
+    # This `reexec` returns, as after a failed start: the launcher stops, and
+    # the service manager starts it again.
+    assert (code, ran, held) == (RESTART, ["workstation"], [True])
 
 
 def test_launcher_start_fails_at_once_for_a_bad_credential(

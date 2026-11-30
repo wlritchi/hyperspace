@@ -377,6 +377,11 @@ take a list of values; see "At boot: the launcher" in
 the wake request then stays pending until you resume the session, or until a
 launcher with `--stay` runs.
 
+After an upgrade of the client, a launcher that runs replaces its process with
+the new version within two heartbeat intervals. You do not have to restart the
+service. The restart does not stop sessions, and it does not lose launches or
+wakes.
+
 Only one launcher runs for each host and harness config directory, so a
 launcher from a hook and one from a service manager do not conflict.
 `HYPERSPACE_LAUNCHER=off` turns off the launcher and the heartbeats; set it

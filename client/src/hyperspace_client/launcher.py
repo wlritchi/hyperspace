@@ -6,13 +6,16 @@ has run for a time. At each tick it sends the host's heartbeat, stops the
 idle processes of background jobs (see "Idle stop" in the follow-ups spec),
 and closes the background jobs of `done` sessions. In runner mode, it also
 restores the sessions whose lease the host holds, and resumes those that need
-a process.
+a process. After an upgrade of the client, the launcher replaces its process
+with the new version (see "A new client version" in the session status spec).
 """
 
 from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib
+import importlib.metadata
 import json
 import logging
 import os
@@ -132,6 +135,14 @@ LIST_TIMEOUT = 30.0
 # The most output of `claude --bg` that the launcher reads.
 _MAX_OUTPUT = 64 * 1024
 
+DISTRIBUTION = "hyperspace-client"
+# The exit code of `Launcher.run` when a new version of the client is
+# installed. It is also the exit code of the process if `reexec` fails.
+RESTART = 75
+# The environment variable with the descriptor of the host lock, so that the
+# process that `reexec` starts keeps the lock.
+LOCK_FD_ENV = "HYPERSPACE_LAUNCHER_LOCK_FD"
+
 RunRm = Callable[[list[str]], tuple[int, str]]
 Detach = Callable[[list[str]], None]
 
@@ -210,22 +221,82 @@ def run_bg(
 
 
 @contextmanager
-def host_lock(state_dir: Path, host: str, config_dir: Path) -> Iterator[bool]:
+def host_lock(state_dir: Path, host: str, config_dir: Path) -> Iterator[int | None]:
     """Hold the launcher lock of this host and harness config directory for
-    the `with` body. The value is False if another launcher holds it."""
+    the `with` body. The value is the descriptor of the lock file, or None if
+    another launcher holds the lock. A process that `reexec` started keeps
+    the lock of the process before it."""
     locks = state_dir / "locks"
     locks.mkdir(parents=True, exist_ok=True)
-    name = f"launcher--{host}--{source_id(config_dir)}.lock"
-    fd = os.open(locks / name, os.O_RDWR | os.O_CREAT)
-    try:
+    path = locks / f"launcher--{host}--{source_id(config_dir)}.lock"
+    fd = _inherited_lock(path)
+    if fd is None:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            yield False
+            os.close(fd)
+            yield None
             return
-        yield True
+    try:
+        yield fd
     finally:
         os.close(fd)
+
+
+def _inherited_lock(path: Path) -> int | None:
+    """The descriptor in `LOCK_FD_ENV`, if it is a descriptor of the lock file
+    `path` and it gets the lock. Remove the variable, so that no child process
+    gets it."""
+    value = os.environ.pop(LOCK_FD_ENV, None)
+    if value is None:
+        return None
+    try:
+        fd = int(value)
+        held, here = os.fstat(fd), path.stat()
+    except (ValueError, OSError):
+        return None
+    if (held.st_dev, held.st_ino) != (here.st_dev, here.st_ino):
+        return None
+    try:
+        # A flock belongs to the open file, so this process gets it at once.
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    os.set_inheritable(fd, False)
+    return fd
+
+
+def installed_version() -> str | None:
+    """The version of the client that is installed now. After an upgrade, it
+    is not the version that this process runs."""
+    # Without this, `importlib.metadata` can use an old directory listing and
+    # not see a new install.
+    importlib.invalidate_caches()
+    try:
+        return importlib.metadata.version(DISTRIBUTION)
+    except (importlib.metadata.PackageNotFoundError, OSError):
+        return None
+
+
+def reexec(lock: int) -> None:
+    """Replace this process with a new start of the same command, so that the
+    installed client runs. The new process keeps the host lock, so that no
+    other launcher can start between the two. Return only if the start
+    failed."""
+    # `--unlock` can read the keyring, which can ask for a passphrase. The
+    # token cache has the token, because each tick reads it.
+    argv = [arg for arg in sys.orig_argv if arg != "--unlock"]
+    for stream in (sys.stdout, sys.stderr):
+        stream.flush()
+    os.set_inheritable(lock, True)
+    os.environ[LOCK_FD_ENV] = str(lock)
+    try:
+        os.execv(sys.executable, argv)
+    except OSError as exc:
+        log.warning("launcher: start of the new client version: %s", exc)
+    del os.environ[LOCK_FD_ENV]
+    os.set_inheritable(lock, False)
 
 
 def load_unclosed(state: State, adapter: ClaudeCode) -> dict[str, dict[str, Any]]:
@@ -656,6 +727,10 @@ class Launcher:
     idle_stop: float = IDLE_STOP_OPEN
     # The workspace for a held session that has no workspace of its own.
     workspace: str = ""
+    # The installed version of the client, read at each tick. None: unknown.
+    installed: Callable[[], str | None] = installed_version
+    # The version that this process runs. None: no restart for a new version.
+    version: str | None = None
     run_claude: BgRunner = run_bg
     # Starts a CLI command in the background, for a trailing checkpoint.
     start: Detach = detach
@@ -696,6 +771,8 @@ class Launcher:
     # restore with no failure.
     _restore_at: float | None = float("-inf")
     _restore_wait: float = 0.0
+    # A new installed version that the last tick found.
+    _upgrade: str | None = None
 
     def sweep(self, live: list[str]) -> None:
         """Close the stopped jobs of `done` sessions. A job whose session is
@@ -1427,5 +1504,22 @@ class Launcher:
                     log.warning("launcher: last heartbeat: %s", exc)
                 log.info("launcher: no live session; stopping")
                 return 0
+            if self.upgraded():
+                return RESTART
             self.sleep(self.interval)
         return 0
+
+    def upgraded(self) -> bool:
+        """True if the installed version is not the version that this
+        process runs, and the tick before found the same installed version.
+        Thus an install that is not complete does not cause a restart."""
+        found = self.installed()
+        if self.version is None or found is None or found == self.version:
+            self._upgrade = None
+            return False
+        if found != self._upgrade:
+            self._upgrade = found
+            log.info("launcher: client %s is installed", found)
+            return False
+        log.info("launcher: restart from client %s to %s", self.version, found)
+        return True
