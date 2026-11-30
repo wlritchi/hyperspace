@@ -416,6 +416,21 @@ _MIGRATIONS: list[str] = [
     CREATE INDEX launches_by_session ON launches (account, harness, session)
     WHERE session IS NOT NULL;
     """,
+    # Follow-up sessions. `origin` is a copy of `links.origin` of the latest
+    # metadata, as `parent` is a copy of `links.parent`. An origin does not
+    # change `top_level`.
+    """
+    ALTER TABLE sessions ADD COLUMN origin TEXT;
+    UPDATE sessions SET origin = json_extract(metadata, '$.links.origin')
+    WHERE json_valid(metadata)
+        AND json_type(metadata, '$.links.origin') = 'text'
+        AND NOT EXISTS (
+            SELECT 1 FROM json_each(metadata, '$.links') WHERE type != 'text'
+        );
+    CREATE INDEX sessions_origin ON sessions (
+        account, origin, COALESCE(last_activity, created)
+    ) WHERE origin IS NOT NULL;
+    """,
 ]
 
 # `recheck_conflict` compares two branches in pieces of this size.
@@ -459,6 +474,17 @@ _FILL_COPIES = {
                     WHERE type != 'text'
                 )
             THEN json_extract(metadata, '$.links.parent')
+        END WHERE {where}
+        """,
+        """
+        UPDATE sessions SET origin = CASE
+            WHEN json_valid(metadata)
+                AND json_type(metadata, '$.links.origin') = 'text'
+                AND NOT EXISTS (
+                    SELECT 1 FROM json_each(metadata, '$.links')
+                    WHERE type != 'text'
+                )
+            THEN json_extract(metadata, '$.links.origin')
         END WHERE {where}
         """,
         """
@@ -1477,7 +1503,8 @@ class Store:
     ) -> None:
         validate_metadata(dict(metadata))
         body = json.dumps(metadata)
-        parent = metadata.get("links", {}).get("parent")
+        links = metadata.get("links", {})
+        parent = links.get("parent")
         top_level = parent is None and "automation" not in metadata
         with self._tx():
             session = self._ensure_session(key, writer.host)
@@ -1487,9 +1514,9 @@ class Store:
                 (session["id"], writer.host, self.now(), body),
             ).lastrowid
             self._db.execute(
-                "UPDATE sessions SET metadata = ?, parent = ?, top_level = ? "
-                "WHERE id = ?",
-                (body, parent, int(top_level), session["id"]),
+                "UPDATE sessions SET metadata = ?, parent = ?, origin = ?, "
+                "top_level = ? WHERE id = ?",
+                (body, parent, links.get("origin"), int(top_level), session["id"]),
             )
             self._advance_copies("metadata_events", written)
 
@@ -2575,9 +2602,10 @@ class Store:
         A request id that the store keeps gives the first response again if
         the harness and all fields are the same, and records nothing. Raise
         `StoreError` with `request_used` if they differ, with `bad_request`
-        if the parent is not a session of the account, and `NotFound` if the
-        host is not registered. This method does not check read access: the
-        caller can name each session of its account as the parent.
+        if the parent or the origin is not a session of the account, and
+        `NotFound` if the host is not registered. This method does not check
+        read access: the caller can name each session of its account as the
+        parent or the origin.
         """
         known = {k: v for k, v in request.items() if k != "request"}
         digest = hashlib.sha256(
@@ -2601,13 +2629,14 @@ class Store:
                     if row["request_sha256"] != digest:
                         raise StoreError("request_used", "request id used")
                     return {"launch": row["id"], "verdict": row["verdict"]}
-            parent = request.get("parent")
-            if parent is not None and (
-                self._session_row(SessionKey(account, harness, parent)) is None
-            ):
-                raise StoreError(
-                    "bad_request", "parent is not a session in the account"
-                )
+            for link in ("parent", "origin"):
+                sid = request.get(link)
+                if sid is not None and (
+                    self._session_row(SessionKey(account, harness, sid)) is None
+                ):
+                    raise StoreError(
+                        "bad_request", f"{link} is not a session in the account"
+                    )
             host = request["host"]
             if self.get_host(account, host) is None:
                 raise NotFound("no such host")
@@ -3177,6 +3206,7 @@ class Store:
         before: ListPosition | None = None,
         top_level: bool = False,
         parent: str | None = None,
+        origin: str | None = None,
         wake_pending: bool = False,
     ) -> list[SessionSummary]:
         """List readable sessions, newest first. See `list_sessions_page`."""
@@ -3197,6 +3227,7 @@ class Store:
             before=before,
             top_level=top_level,
             parent=parent,
+            origin=origin,
             wake_pending=wake_pending,
         )[0]
 
@@ -3219,6 +3250,7 @@ class Store:
         before: ListPosition | None = None,
         top_level: bool = False,
         parent: str | None = None,
+        origin: str | None = None,
         wake_pending: bool = False,
     ) -> tuple[list[SessionSummary], ListPosition | None]:
         """List readable sessions, newest first, after the position `before`.
@@ -3233,7 +3265,8 @@ class Store:
         sessions whose latest status is not `done`.
 
         `top_level` keeps the sessions with no parent and no `automation`
-        metadata. `parent` keeps the children of the session with that id.
+        metadata. `parent` keeps the children of the session with that id,
+        and `origin` the sessions that it started.
         `wake_pending` keeps the sessions with a pending wake request.
 
         SQL applies all filters except `title` and `liveness`, and sorts with
@@ -3261,6 +3294,9 @@ class Store:
         if parent is not None:
             where.append("s.parent = :parent")
             params["parent"] = parent
+        if origin is not None:
+            where.append("s.origin = :origin")
+            params["origin"] = origin
         if since is not None:
             where.append(f"{_SORT_KEY} >= :since")
             params["since"] = since

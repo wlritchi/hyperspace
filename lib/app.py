@@ -743,6 +743,9 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
         parent = q.get("parent")
         if parent is not None:
             validate_session_id(parent)
+        origin = q.get("origin")
+        if origin is not None:
+            validate_session_id(origin)
         wake = choices(q.getlist("wake"), ("pending",), "wake")
         sessions, position = await run_in_threadpool(
             store.snapshot,
@@ -763,6 +766,7 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
                 before=before,
                 top_level=q.get("top_level") == "1",
                 parent=parent,
+                origin=origin,
                 wake_pending=wake is not None,
             ),
         )
@@ -1087,13 +1091,14 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
 
         def log_request(result: str, launch: str = "-") -> None:
             log.info(
-                "launch %s/%s/%s request host=%s by=%s parent=%s result=%s",
+                "launch %s/%s/%s request host=%s by=%s parent=%s origin=%s result=%s",
                 principal.account,
                 harness,
                 launch,
                 body["host"],
                 principal.host,
                 body.get("parent", "-"),
+                body.get("origin", "-"),
                 result,
             )
 
