@@ -116,8 +116,8 @@ sessions as a backlog of tasks:
   session, load the skill hyperspace:followups.
 - When the work of this session is complete (pushed, merged, or in a PR that
   does not need this session), and each follow-up has started, run
-  `hyperspace done --note '<one-line outcome>'`. If a follow-up did not start,
-  do not mark the session done.
+  `hyperspace done --note '<one-line outcome>'`. If a follow-up failed to
+  start, do not mark the session done.
 - To wait for an event (CI, a review, a message), load the skill
   hyperspace:session-status. While you wait, do not use AskUserQuestion: it
   holds the turn open, so wakes and messages cannot arrive.
@@ -192,7 +192,7 @@ hyperspace launch --name '<short task name>' --workspace <repository root> '<bri
 - The command prints the new session id. Tell the user each follow-up, with
   its name and session id, in the final message of the turn.
 - If the command fails, the follow-up did not start. Do not mark the session
-  done. Say in the final message which follow-ups did not start, and why, so
+  done. Say in the final message which follow-ups failed to start, and why, so
   that the session waits for the user.
 
 ### Changes to the status skill
@@ -200,7 +200,7 @@ hyperspace launch --name '<short task name>' --workspace <repository root> '<bri
 - "The work is finished" uses the rule of the brief: the work is pushed,
   merged or in a PR that does not need the session, and each follow-up has
   started. The sentence "work with open follow-ups is not finished" changes to
-  "work with a follow-up that did not start is not finished".
+  "work with a follow-up that failed to start is not finished".
 - The description names the events that load it: a push, a merge or a PR; the
   start of a wait for CI, a review, a message, a cron or a Monitor.
 - A new rule: while the session waits for an event, it does not use
@@ -291,7 +291,7 @@ Recorded on 2026-11-30:
   so that the brief stays short.
 - An agent starts a follow-up when it is not sure that the user wants it. The
   follow-up asks first.
-- A session with a follow-up that did not start does not become `done`.
+- A session with a follow-up that failed to start does not become `done`.
 - On a workstation, the idle stop waits 65 minutes, which is more than the
   prompt cache lifetime.
 
