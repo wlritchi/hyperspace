@@ -26,8 +26,9 @@ complete. Today, four things prevent this:
    this model, a session is finished when its own unit is complete and each
    follow-up has started.
 4. Each session in the backlog keeps a Claude Code process, also when it only
-   waits for the user. On a workstation, these processes use memory and count
-   against `launcher_max_sessions`, so a large backlog stops new launches.
+   waits for the user. These processes use memory and count against
+   `launcher_max_sessions`, so a large backlog stops new launches. Only a
+   runner stops idle processes, and only of `done` sessions.
 
 ## Goals
 
@@ -39,9 +40,10 @@ complete. Today, four things prevent this:
   from with no other context.
 - An agent marks its session `done` when its unit is complete and each
   follow-up has started, and not before.
-- On a workstation, the launcher stops the process of a session that has
-  waited for 65 minutes with no activity. The session stays in the list, and
-  `hyperspace attach` or a wake starts it again.
+- The launcher stops the process of a `done` session soon, and of a session
+  that has waited for 65 minutes with no activity. The session stays in the
+  list, and `hyperspace attach` or a wake starts it again. The rule is the
+  same on a runner and on a workstation.
 
 ## Non-goals
 
@@ -118,9 +120,13 @@ sessions as a backlog of tasks:
   does not need this session), and each follow-up has started, run
   `hyperspace done --note '<one-line outcome>'`. If a follow-up failed to
   start, do not mark the session done.
-- To wait for an event (CI, a review, a message), load the skill
-  hyperspace:session-status. While you wait, do not use AskUserQuestion: it
-  holds the turn open, so wakes and messages cannot arrive.
+- Before you end a turn to wait for an event, run
+  `hyperspace status waiting --wake <kind> --note '<what you wait for>'`.
+  The kind is `local` if the event comes from inside this process (a cron, a
+  Monitor, a background task), else `message` (a message, a PR notification).
+  While you wait, do not use AskUserQuestion: it holds the turn open, so
+  wakes and messages cannot arrive. The skill hyperspace:session-status has
+  the details.
 ```
 
 ### The follow-ups skill
@@ -213,41 +219,52 @@ The list now shows follow-ups. The skill says that a session with
 `links.origin` is a task of its own, and that the overview can group
 follow-ups with their origin.
 
-## Idle stop on a workstation
+## Idle stop
 
 Today, only a launcher in runner mode stops idle processes, and only of `done`
 sessions (`IDLE_STOP`, 2 minutes). On a workstation, the launcher does not
-stop a process, because a user can be attached to the job. This spec adds an
-idle stop for workstations:
+stop a process, because a user can be attached to the job. This spec gives
+both modes one rule.
 
-- The launcher looks at each live background job, at each sweep, as runner
-  mode does. Foreground sessions are not background jobs, so the launcher
-  never stops them.
-- The job is idle when its turn ended at least `idle_stop_minutes` ago
-  (default 65). The prompt cache of Claude Code expires after one hour, so a
-  later resume does not cost more than a continued session, and a compaction
-  that Claude Code does before the cache expires has occurred.
+- The launcher looks at each live background job, at each sweep. Foreground
+  sessions are not background jobs, so the launcher never stops them.
 - The launcher reads the status of the session from the server, once for each
-  idle period, and again after `RECHECK`, as runner mode does.
+  idle period, and again after `RECHECK`, as runner mode does today.
+- The time that a job is idle starts when its turn ended.
 
-| Status                    | The launcher                                                     |
-| ------------------------- | ---------------------------------------------------------------- |
-| `done`                    | Stops the process.                                               |
-| `ready`                   | Stops the process.                                               |
-| `waiting`, wake `message` | Stops the process only if the launcher acts on wakes (`--stay`). |
-| `waiting`, wake `local`   | Does not stop it: the event comes from inside the process.       |
-| `working`, or no status   | Does not stop it.                                                |
+| Status                    | The launcher stops the process when                                       |
+| ------------------------- | ------------------------------------------------------------------------- |
+| `done`                    | The job is idle for `IDLE_STOP`.                                          |
+| `ready`                   | The job is idle for `idle_stop_minutes`.                                  |
+| `waiting`, wake `message` | The job is idle for `idle_stop_minutes`, and this launcher acts on wakes. |
+| `waiting`, wake `local`   | Never: the event comes from inside the process.                           |
+| `working`, or no status   | Never.                                                                    |
 
-- The launcher stops the process with `claude stop <job>`, as runner mode
-  does. The job stays. `hyperspace attach` attaches a stopped job, and that
-  starts it again (attach spec, A-3). A wake resumes it (wake spec).
+- `idle_stop_minutes` is 65 by default. The prompt cache of Claude Code
+  expires after one hour. Thus a later resume does not cost more than a
+  continued session, and a compaction that Claude Code does before the cache
+  expires has occurred. `idle_stop_minutes = 0` turns off the stops of `ready`
+  and `waiting` sessions.
+- A launcher acts on wakes in runner mode, and on a workstation with `--stay`.
+  A stopped `waiting` session needs a wake to continue, so a launcher that
+  does not act on wakes does not stop it.
 - A message to a stopped `ready` session takes the wake path. If no launcher
   acts on wakes, the message waits until the user attaches the session. The
   session waits for the user in either case, so this is not a loss.
-- The launcher does not stop a job that a user is attached to (see M-1), or a
-  job whose process runs a background task (see M-2).
-- `idle_stop_minutes = 0` turns off the idle stop on a workstation. Runner
-  mode keeps its own rule for `done` sessions.
+- The launcher does not stop a job that a client is attached to (see M-1), or
+  a job whose process runs a background task (see M-2). In runner mode, no
+  client is attached, so the first rule has no effect there.
+- The launcher stops the process with `claude stop <job>`, as runner mode does
+  today. The job stays. `hyperspace attach` attaches a stopped job, and that
+  starts it again (attach spec, A-3). A wake resumes it (wake spec).
+- Runner mode resumes a held session for its status only when the status is
+  `working` or `waiting` with wake `local` (`needs_process`). The launcher
+  never stops a session with those statuses, so a resume does not undo a stop.
+
+The modes keep their other differences, which are not about stops: a runner
+restores its held sessions after a restart, resumes interrupted work, and
+never exits; a workstation launcher exits when no session runs (without
+`--stay`), and restores nothing.
 
 ## Measurements to take
 
@@ -259,7 +276,9 @@ is written. Each one records the Claude Code version and the date.
   (for example in the registry record or the job state)? If it can, the
   launcher does not stop an attached job. If it cannot, the plan decides
   between the idle time alone and an idle stop only for jobs that no client
-  attached during the idle period.
+  attached during the idle period. If the launcher cannot see an attached
+  client, a workstation also needs a longer wait than `IDLE_STOP` for a `done`
+  session, so that a user who reads its last answer keeps the job.
 - **M-2. Background tasks.** While a background Bash task or a Monitor runs
   after the end of a turn, is the `status` of the registry record `idle`? If
   it is, the launcher needs a different sign of a running task (for example
@@ -279,6 +298,8 @@ is written. Each one records the Claude Code version and the date.
 - Status spec: the SessionStart hook adds the brief.
 - Attach spec: the list shows sessions with an origin.
 - `docs/deploy.md`: the settings `brief` and `idle_stop_minutes`.
+- `docs/runners.md`: a runner stops `ready` and `waiting` sessions after the
+  idle time.
 
 ## Decisions
 
@@ -292,8 +313,11 @@ Recorded on 2026-11-30:
 - An agent starts a follow-up when it is not sure that the user wants it. The
   follow-up asks first.
 - A session with a follow-up that failed to start does not become `done`.
-- On a workstation, the idle stop waits 65 minutes, which is more than the
-  prompt cache lifetime.
+- The idle stop is the same in runner mode and on a workstation. It waits 65
+  minutes for a `ready` or `waiting` session, which is more than the prompt
+  cache lifetime.
+- The brief gives the command for a wait, because the idle stop depends on the
+  wake kind.
 
 ## Later
 
