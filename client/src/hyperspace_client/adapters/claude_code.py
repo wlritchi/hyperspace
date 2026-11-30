@@ -1829,3 +1829,29 @@ class ClaudeCode:
             f"Now: host {host}, workspace {workspace}. Earlier messages refer "
             "to paths at the old location."
         )
+
+    @staticmethod
+    def session_brief() -> str:
+        """The text that the SessionStart hook prints before the notices, so
+        that the agent knows the backlog model and the skills that give the
+        details. See "The session brief" in the follow-ups spec."""
+        return (
+            "[hyperspace] Hyperspace tracks this session. The user reads the "
+            "list of open sessions as a backlog of tasks:\n"
+            "\n"
+            "- One session is one unit of work. Start follow-up work as a new "
+            "session. Before you start one, or when you find work that is not "
+            "the task of this session, load the skill hyperspace:followups.\n"
+            "- When the work of this session is complete (pushed, merged, or "
+            "in a PR that does not need this session), and each follow-up has "
+            "started, run `hyperspace done --note '<one-line outcome>'`. If a "
+            "follow-up failed to start, do not mark the session done.\n"
+            "- Before you end a turn to wait for an event, run "
+            "`hyperspace status waiting --wake <kind> --note '<what you wait "
+            "for>'`. The kind is `local` if the event comes from inside this "
+            "process (a cron, a Monitor, a background task), else `message` "
+            "(a message, a PR notification). While you wait, do not use "
+            "AskUserQuestion: it holds the turn open, so wakes and messages "
+            "cannot arrive. The skill hyperspace:session-status has the "
+            "details."
+        )

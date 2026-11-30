@@ -10,6 +10,7 @@ environment.
 | Host name          | `HYPERSPACE_HOST`         | `host`               |
 | Host kind          | `HYPERSPACE_HOST_KIND`    | `host_kind`          |
 | Excluded cwds      |                           | `exclude_cwd`        |
+| Session brief      |                           | `brief`              |
 | Checkpoint seconds |                           | `checkpoint_interval`|
 | Heartbeat seconds  |                           | `heartbeat_interval` |
 | Launcher idle exit |                           | `launcher_idle_exit` |
@@ -24,6 +25,7 @@ cache or the system keyring (see `credentials`).
 
 from __future__ import annotations
 
+import fnmatch
 import ipaddress
 import json
 import os
@@ -101,6 +103,8 @@ class Config:
     host: str = ""
     host_kind: HostKind = "workstation"
     exclude_cwd: list[str] = field(default_factory=list[str])
+    # True adds the session brief to the agent's context at each session start.
+    brief: bool = True
     checkpoint_interval: float = 10.0
     heartbeat_interval: int = 60
     # Seconds with no live session before the launcher stops.
@@ -120,6 +124,10 @@ class Config:
     # Names from `REMOVED_OPTIONS` that config.toml contains. The client
     # ignores their values.
     removed_options: list[str] = field(default_factory=list[str])
+
+    def excludes(self, workspace: str) -> bool:
+        """True if `exclude_cwd` excludes the workspace."""
+        return any(fnmatch.fnmatch(workspace, pattern) for pattern in self.exclude_cwd)
 
     def require_server(self) -> tuple[str, str]:
         """Return (url, token). Raise `ConfigError` if either is missing."""
@@ -287,6 +295,10 @@ def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
     if not isinstance(excludes, list):
         raise ConfigError("exclude_cwd must be a list of glob patterns")
     cfg.exclude_cwd = [str(e) for e in excludes]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
+    brief = data.get("brief", True)
+    if not isinstance(brief, bool):
+        raise ConfigError("brief must be true or false")
+    cfg.brief = brief
     interval = data.get("checkpoint_interval", 10.0)
     if not isinstance(interval, int | float) or interval < 1:
         raise ConfigError("checkpoint_interval must be a number of seconds >= 1")

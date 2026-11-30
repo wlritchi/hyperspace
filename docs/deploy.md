@@ -197,6 +197,7 @@ cat > ~/.config/hyperspace/config.toml <<'EOF'
 url = "https://hyperspace.example.com"
 # host = "laptop"           # default: the system hostname
 # exclude_cwd = ["/tmp/**"] # workspaces never to upload
+# brief = false             # no session brief for the agent
 EOF
 hyperspace login
 hyperspace whoami
@@ -225,6 +226,13 @@ The plugin only forwards each hook to `hyperspace hook`, so it needs the
 client on PATH (or `HYPERSPACE_CLI` set to a command line that runs it).
 Without the client, the hooks do nothing. Upgrade the client with
 `uv tool upgrade hyperspace-client`; the plugin does not change with it.
+
+At each session start, the plugin also gives the agent a short brief: the list
+of open sessions is a backlog of tasks, follow-up work starts as a new
+session, and a session marks itself `done` when its work is complete. The
+brief names the plugin skills that give the details. To turn it off, set
+`brief = false`. A session in a workspace that `exclude_cwd` excludes gets no
+brief.
 
 No file in the repository has a plugin version: Claude Code uses the commit,
 so each new commit on the branch that the marketplace follows is an update. To

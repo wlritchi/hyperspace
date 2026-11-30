@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import getpass
 import json
 import logging
@@ -130,10 +129,6 @@ def _context(cfg: Config, state: State) -> Context:
     )
 
 
-def _excluded(cfg: Config, workspace: str) -> bool:
-    return any(fnmatch.fnmatch(workspace, pattern) for pattern in cfg.exclude_cwd)
-
-
 def resolve_workspace(
     ctx: Context, session: LocalSession, cwd: str | None, event: str | None
 ) -> str:
@@ -156,7 +151,7 @@ def _sync_one(
     session: LocalSession,
     workspace: str,
 ) -> None:
-    if _excluded(cfg, workspace):
+    if cfg.excludes(workspace):
         log.info("%s: workspace %s is excluded", session.session_id, workspace)
         return
     if ctx.state.cursor(
@@ -1017,7 +1012,7 @@ def cmd_backfill_status(args: argparse.Namespace, cfg: Config) -> int:
             now,
             retry=args.retry,
             limit=args.limit,
-            excluded=lambda ws: _excluded(cfg, ws),
+            excluded=cfg.excludes,
         )
         skipped = ", ".join(
             f"{reason} {count}" for reason, count in sorted(selection.skipped.items())

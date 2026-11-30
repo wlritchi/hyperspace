@@ -11,11 +11,15 @@ from typing import Any
 
 import pytest
 
-from hyperspace_client.config import Config
+from hyperspace_client.adapters.claude_code import ClaudeCode
+from hyperspace_client.backfill import SELF_ONLY_ENV
+from hyperspace_client.config import Config, ConfigError, load
 from hyperspace_client.hooks import handle, notices
 from hyperspace_client.state import State
 
 SID = "11111111-1111-1111-1111-111111111111"
+SPEC = Path(__file__).resolve().parent.parent / "docs/specs/2026-11-30-followups.md"
+BRIEF = ClaudeCode.session_brief()
 TRANSCRIPT = f"/home/u/.claude/projects/-w/{SID}.jsonl"
 
 
@@ -93,6 +97,92 @@ def test_only_a_start_or_resume_reads_the_keyring(
     assert all(("--unlock" in args) == unlock for args in started)
     _, started = run(cfg, hook_event_name="UserPromptSubmit")
     assert "--unlock" not in started[0]
+
+
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact"])
+def test_session_start_prints_the_brief_before_the_notices(
+    cfg: Config, source: str
+) -> None:
+    state = State(cfg.state_dir)
+    state.add_notice("claude-code", SID, "lease", "[hyperspace] a notice")
+    state.close()
+    out, _ = run(cfg, hook_event_name="SessionStart", source=source)
+    assert out == f"{BRIEF}\n\n[hyperspace] a notice"
+    # The brief comes at each start, also when no notice is pending.
+    out, _ = run(cfg, hook_event_name="SessionStart", source=source)
+    assert out == BRIEF
+
+
+def test_only_session_start_prints_the_brief(cfg: Config) -> None:
+    for event in ("UserPromptSubmit", "Stop"):
+        out, _ = run(cfg, hook_event_name=event)
+        assert "Hyperspace tracks this session" not in out
+
+
+def test_the_brief_is_the_text_of_the_spec() -> None:
+    # The spec wraps the text at 78 columns. The brief has one line for each
+    # paragraph and bullet.
+    spec = SPEC.read_text()
+    block = spec.split("before the notices. Its text:\n\n```\n", 1)[1]
+    block = block.split("\n```\n", 1)[0]
+
+    def paragraphs(text: str) -> list[str]:
+        out: list[str] = []
+        for line in text.splitlines():
+            if line.startswith("- ") or not line or not out or not out[-1]:
+                out.append(line)
+            else:
+                out[-1] += " " + line.strip()
+        return out
+
+    assert paragraphs(block) == BRIEF.splitlines()
+    assert BRIEF.startswith("[hyperspace] ")
+
+
+def test_no_brief_when_the_setting_is_off(cfg: Config) -> None:
+    cfg.brief = False
+    out, _ = run(cfg, hook_event_name="SessionStart", source="startup")
+    assert out == ""
+
+
+def test_no_brief_in_an_excluded_workspace(cfg: Config) -> None:
+    cfg.exclude_cwd = ["/w*"]
+    out, _ = run(cfg, hook_event_name="SessionStart", source="startup")
+    assert out == ""
+    out, _ = run(cfg, hook_event_name="SessionStart", source="startup", cwd="/x")
+    assert out == BRIEF
+
+
+def test_no_brief_in_an_excluded_workspace_from_local_state(cfg: Config) -> None:
+    # With no cwd in the payload, the workspace is the one in local state.
+    state = State(cfg.state_dir)
+    try:
+        record = state.session("claude-code", SID)
+        record.workspace = "/w"
+        state.save_session(record)
+    finally:
+        state.close()
+    cfg.exclude_cwd = ["/w"]
+    out, _ = run(cfg, hook_event_name="SessionStart", source="resume", cwd=None)
+    assert out == ""
+
+
+def test_no_brief_in_a_backfill_turn(
+    cfg: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(SELF_ONLY_ENV, "1")
+    out, _ = run(cfg, hook_event_name="SessionStart", source="resume")
+    assert out == ""
+
+
+def test_brief_config(tmp_path: Path) -> None:
+    toml = tmp_path / "config.toml"
+    assert load({}, toml).brief is True
+    toml.write_text("brief = false\n")
+    assert load({}, toml).brief is False
+    toml.write_text('brief = "no"\n')
+    with pytest.raises(ConfigError, match="brief"):
+        load({}, toml)
 
 
 def test_launcher_off_switch(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> None:

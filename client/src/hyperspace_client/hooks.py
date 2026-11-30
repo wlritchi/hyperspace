@@ -6,7 +6,7 @@ client. See "Plugin" in the spec.
 
 | Event                      | Action                                        |
 | -------------------------- | --------------------------------------------- |
-| SessionStart               | Print notices (no network); start a checkpoint, the launcher if it does not run, and a sweep at most once an hour; at a start or resume, these can read the keyring, and the timer records go away |
+| SessionStart               | Print the session brief and the notices (no network); start a checkpoint, the launcher if it does not run, and a sweep at most once an hour; at a start or resume, these can read the keyring, and the timer records go away |
 | UserPromptSubmit           | Start a checkpoint; at the first prompt after a resume, print a block decision if the session lives elsewhere |
 | PostToolUse                | Start a checkpoint; record a cron or a scheduled wakeup that the tool made or removed |
 | SessionEnd                 | Start a checkpoint with no wait; for a `done` background job, start the close of the job; remove the timer records |
@@ -37,7 +37,7 @@ from typing import Any
 
 import httpx
 
-from hyperspace_client import launcher
+from hyperspace_client import backfill, launcher
 from hyperspace_client.adapters import LocalSession
 from hyperspace_client.adapters.claude_code import ClaudeCode, timer_change
 from hyperspace_client.api import Api, ApiError
@@ -158,7 +158,8 @@ def handle(
             start(run + ["--unlock"] if unlock else run)
         state = State(cfg.state_dir)
         try:
-            return session_start_notice(
+            brief = _brief(cfg, adapter, state, session, cwd)
+            text = session_start_notice(
                 state,
                 adapter,
                 session,
@@ -169,6 +170,7 @@ def handle(
             )
         finally:
             state.close()
+        return "\n\n".join(t for t in (brief, text) if t)
 
     if event == "UserPromptSubmit":
         state = State(cfg.state_dir)
@@ -199,6 +201,24 @@ def handle(
             return json.dumps(decision)
         return "\n\n".join(notices)
     return ""
+
+
+def _brief(
+    cfg: Config,
+    adapter: ClaudeCode,
+    state: State,
+    session: LocalSession,
+    cwd: str | None,
+) -> str:
+    """The session brief for the SessionStart hook, or "" if the setting
+    `brief` is off, if `exclude_cwd` excludes the workspace, or in a backfill
+    turn."""
+    if not cfg.brief or os.environ.get(backfill.SELF_ONLY_ENV) == "1":
+        return ""
+    workspace = cwd or state.session(session.harness, session.session_id).workspace
+    if workspace and cfg.excludes(workspace):
+        return ""
+    return adapter.session_brief()
 
 
 def _resolve(
