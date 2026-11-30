@@ -23,6 +23,7 @@ from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
 from hyperspace_client.api import ApiError
 from hyperspace_client.launcher import Launcher
 from hyperspace_client.state import State
+from hyperspace_client.status import printable
 from hyperspace_client.sync import Context
 from hyperspace_client.teleport import TeleportError, restore
 from hyperspace_protocol import SessionSummary
@@ -187,6 +188,13 @@ class Actions:
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
 
+    def tell(self, text: str) -> None:
+        """Write a line. Text from the server can hold escape sequences."""
+        self.say(printable(text))
+
+    def query(self, question: str) -> str:
+        return self.ask(printable(question))
+
     def message(self, row: Row) -> str | None:
         """The message of a row whose action needs no terminal, else None."""
         sid = row.session_id
@@ -208,7 +216,7 @@ class Actions:
         try:
             return self._do(row)
         except (EOFError, KeyboardInterrupt):
-            self.say("")
+            self.tell("")
             return "cancelled"
         except TeleportError as exc:
             return str(exc)
@@ -223,11 +231,11 @@ class Actions:
         if row.action == ATTACH:
             assert row.local is not None and row.local.short is not None
             if row.holder is not None:
-                self.say(
+                self.tell(
                     f"{row.holder} holds the lease of {sid}. This host has a "
                     "stale copy: what you do here can conflict with it."
                 )
-                if self.ask("attach to the stale copy? [y/N] ").strip() != "y":
+                if self.query("attach to the stale copy? [y/N] ").strip() != "y":
                     return "cancelled"
             return self._attach(row, row.local.short)
         if row.action == RESUME:
@@ -235,8 +243,8 @@ class Actions:
         if row.action == RESTORE:
             return self._restore_and_attach(row, steal=False)
         if row.action == BRING_HERE:
-            self.say(f"{sid} {row.title}")
-            self.say("Restore it on this host, then attach to it.")
+            self.tell(f"{sid} {row.title}")
+            self.tell("Restore it on this host, then attach to it.")
             return self._restore_and_attach(row, steal=False)
         assert row.action == REMOTE
         return self._remote(row)
@@ -296,21 +304,21 @@ class Actions:
             self.cwd,
         )
         while True:
-            answer = self.ask(f"workspace on this host [{default}] (q: back): ")
+            answer = self.query(f"workspace on this host [{default}] (q: back): ")
             answer = answer.strip()
             if answer == "q":
                 return None
             path = os.path.expanduser(answer or default)
             if os.path.isabs(path) and os.path.isdir(path):
                 return str(Path(path).resolve())
-            self.say(f"{path}: not an absolute path of a directory on this host")
+            self.tell(f"{path}: not an absolute path of a directory on this host")
 
     def _restore_and_attach(self, row: Row, steal: bool) -> str | None:
         workspace = self._workspace(row)
         if workspace is None:
             return "cancelled"
         result = restore(self.ctx, self.adapter, row.session_id, workspace, steal=steal)
-        self.say(f"restored {result.files} files into {result.transcript.parent}")
+        self.tell(f"restored {result.files} files into {result.transcript.parent}")
         return self._resume_and_attach(row, workspace)
 
     def _remote(self, row: Row) -> str | None:
@@ -320,28 +328,28 @@ class Actions:
         holder = row.holder or lease.get("host") or "?"
         has = "holds" if lease["state"] == "held" else "has a reservation for"
         live = state.get("liveness")
-        self.say(f"{sid} {row.title}")
-        self.say(f"{holder} {has} the lease.")
+        self.tell(f"{sid} {row.title}")
+        self.tell(f"{holder} {has} the lease.")
         if live is not None:
-            self.say(
+            self.tell(
                 f"liveness: {live['state']} on {live['host']} since {live['since']}"
             )
-        self.say(f"To bring it here, run on {holder}:")
-        self.say(f"    hyperspace teleport {sid} --to {self.ctx.host}")
+        self.tell(f"To bring it here, run on {holder}:")
+        self.tell(f"    hyperspace teleport {sid} --to {self.ctx.host}")
         if live is not None and live["state"] == "live":
-            self.ask("press Enter to go back ")
+            self.query("press Enter to go back ")
             return None
-        self.say("")
-        self.say(
+        self.tell("")
+        self.tell(
             f"Or steal the lease, if {holder} is gone. When {holder} appends "
             "again, it learns that it lost the lease and moves its copy aside."
         )
         if live is None or live["state"] == "unknown":
-            self.say(
+            self.tell(
                 f"The liveness is not known: a process can still run on "
                 f"{holder}, and the session then becomes conflicted."
             )
-        answer = self.ask(f"type {holder} to steal the lease, or Enter to go back: ")
+        answer = self.query(f"type {holder} to steal the lease, or Enter to go back: ")
         if answer.strip() != holder:
             return None
         return self._restore_and_attach(row, steal=True)
@@ -490,12 +498,12 @@ class Picker:
         example `less -F`), and the list then covers the text."""
         with self._outside(scr):
             try:
-                self.actions.say(self.tail(row.session_id))
+                self.actions.tell(self.tail(row.session_id))
             except (ApiError, httpx.HTTPError, OSError) as exc:
                 self.status = f"cannot read the transcript: {exc}"
                 return
             try:
-                self.actions.ask("press Enter to go back ")
+                self.actions.query("press Enter to go back ")
             except (EOFError, KeyboardInterrupt):
                 pass
 
@@ -557,8 +565,10 @@ class Picker:
 
 
 def _put(scr: Any, y: int, x: int, text: str, attr: int, width: int) -> None:
-    """Write text that fits the line. Curses raises an error for a write to
-    the last cell of the screen, after it writes the text."""
+    """Write one line of text that fits the screen. Text from the server can
+    hold escape sequences and line breaks. Curses raises an error for a write
+    to the last cell of the screen, after it writes the text."""
+    text = " ".join(printable(text).split("\n")).replace("\t", " ")
     try:
         scr.addnstr(y, x, text, max(0, width - x - 1), attr)
     except curses.error:

@@ -568,3 +568,20 @@ def test_the_filter_keeps_the_rows_whose_title_matches() -> None:
     assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
     assert [r.title for r in p.visible()] == ["Deploy fix", "Review"]
     assert recorder.done == [next(r for r in found if r.title == "Review").session_id]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_escape_sequences_from_the_server_do_not_reach_the_terminal(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    title = "\x1b]0;owned\x07evil\x1b[2J\ntitle"
+    s = summary({"state": "held", "host": "agent-1"}, title=title)
+    row = Row(s, OTHER, REMOTE, None, "agent-\x1b[31m1")
+    term = Terminal("")
+    actions(ctx, fake, term, tmp_path).do(row)
+    assert not any("\x1b" in line or "\x07" in line for line in term.said)
+
+    screen = Screen(ord("q"))
+    picker([row], Recorder())._main(screen)  # pyright: ignore[reportPrivateUsage]
+    assert not any("\x1b" in line or "\n" in line for line in screen.lines.values())
+    assert any("evil title" in line for line in screen.lines.values())
