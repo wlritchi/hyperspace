@@ -1247,6 +1247,11 @@ has `child-sessions`, `ls` shows only top-level sessions (`top_level=1`), and
 `ls --all` shows every session. The internal lists above do not hide child
 sessions.
 
+`hyperspace attach` lists the open sessions of the account, and connects the
+terminal to the session that the user selects, in Claude Code. It resumes or
+restores the session first if necessary. See the
+[attach spec](2026-11-29-attach.md).
+
 ### Checkpoint scheduling
 
 Hooks fire often during a turn: before and after each tool call, also inside

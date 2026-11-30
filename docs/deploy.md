@@ -391,6 +391,16 @@ not done, with their status, and `hyperspace done <session id>` marks a
 session done. If a host is gone and cannot surrender its lease,
 `hyperspace restore --steal` takes it.
 
+`hyperspace attach` shows the open sessions in a list: those of this host
+first, then those that you can bring here, then those of other hosts. Select a
+session with the arrow keys and press Enter. The command connects the terminal
+to the session with `claude attach`, and resumes or restores the session first
+if necessary. For a session of another host, it shows the teleport command to
+run there, or lets you steal the lease if that host is gone. In Claude Code,
+Ctrl+Z (or ← and then Esc) goes back to the list, and the session continues in
+the background. `hyperspace attach <session id>` does the same for one session
+with no list.
+
 Sessions from before the session status have no status. To ask each one to set
 its own status, run the backfill on each host that has the sessions:
 
