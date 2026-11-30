@@ -523,6 +523,7 @@ def test_migration_adds_the_session_index_of_launches(tmp_path: Path) -> None:
         assert version == (len(_MIGRATIONS),)
         plan = db.execute(
             "EXPLAIN QUERY PLAN SELECT caller FROM launches "
+            "INDEXED BY launches_by_session "
             "WHERE account = ? AND harness = ? AND session = ? "
             "AND state = 'started' AND host = ?",
             (ACCOUNT, HARNESS, "new-1", "agent-1"),

@@ -1087,8 +1087,12 @@ class Store:
         )
         row = self._session_row(key)
         assert row is not None
+        # A session has few launches, but a host can have many started
+        # launches. With no statistics, SQLite 3.54 uses launches_by_host,
+        # because it matches four terms of the query, and reads all of them.
+        # This query fails if launches_by_session is dropped.
         launches = self._db.execute(
-            "SELECT caller FROM launches "
+            "SELECT caller FROM launches INDEXED BY launches_by_session "
             "WHERE account = ? AND harness = ? AND session = ? "
             "AND state = 'started' AND host = ?",
             (key.account, key.harness, key.session_id, host),
