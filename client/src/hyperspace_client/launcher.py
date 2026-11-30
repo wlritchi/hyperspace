@@ -43,6 +43,7 @@ from hyperspace_protocol import (
     MAX_HEARTBEAT_SESSIONS,
     HeartbeatRequest,
     Launch,
+    LaunchRequest,
     SessionSummary,
     UnclosedSession,
     ValidationError,
@@ -593,17 +594,29 @@ def launch_session(config: Path, job: str, workspace: str) -> str | None:
 
 
 def save_launch_links(
-    state: State, harness: str, sid: str, launch: str, parent: str | None
+    state: State, harness: str, sid: str, launch: str | None, parent: str | None
 ) -> None:
-    """Keep launch links outside the transcript for every metadata upload."""
+    """Keep launch links outside the transcript for every metadata upload. A
+    direct launch has no launch id."""
     record = state.session(harness, sid)
     links = dict(record.metadata.get("links") or {})
-    links["launch"] = launch
+    if launch:
+        links["launch"] = launch
     if parent:
         links["parent"] = parent
     record.metadata["links"] = links
     state.save_session(record, ("metadata",))
     state.put(f"launch_links:{harness}:{sid}", json.dumps(links))
+
+
+@dataclass
+class DirectLaunch:
+    """The result of a direct launch: `session` when it started, else
+    `reason`, and `job` if Claude Code made one."""
+
+    session: str | None = None
+    job: str | None = None
+    reason: str | None = None
 
 
 @dataclass
@@ -910,6 +923,49 @@ class Launcher:
                 )
             else:
                 log.error("launch %s: no session reported; do not retry", lid)
+
+    def launch_direct(self, item: LaunchRequest) -> DirectLaunch:
+        """Start a session on this host with no launch record. See "The
+        start" in the direct launch spec. It has no environment marker, so
+        only this method links the parent."""
+        if not self.launches:
+            return DirectLaunch(reason="launches are off on this host")
+        workspace = item.get("workspace") or self.workspace
+        if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
+            return DirectLaunch(
+                reason="workspace must be an absolute existing directory"
+            )
+        if not item.get("prompt"):
+            return DirectLaunch(reason="launch prompt is empty")
+        running = len(
+            self.adapter.live_processes(
+                self.ctx.state.continued_from(self.adapter.harness)
+            )
+        )
+        if running >= self.max_sessions:
+            return DirectLaunch(reason="the host is at its process limit")
+        try:
+            # A request has no launch id, so the argv has no marker.
+            result = self.run_claude(
+                launch_argv(self.claude, self.claude_args, cast(Launch, item)),
+                workspace,
+                RESUME_TIMEOUT,
+                {},
+            )
+        except OSError as exc:
+            return DirectLaunch(reason=str(exc).splitlines()[0])
+        job = launch_job_id(result.output)
+        sid = launch_session(self.adapter.config_dir, job, workspace) if job else None
+        if sid:
+            save_launch_links(
+                self.ctx.state, self.adapter.harness, sid, None, item.get("parent")
+            )
+            return DirectLaunch(session=sid, job=job)
+        if result.returncode is not None and result.returncode != 0 and job is None:
+            return DirectLaunch(reason=_reason(result.returncode, result.output))
+        return DirectLaunch(
+            job=job, reason="no session reported; the session can run, do not retry"
+        )
 
     def resume(self, sid: str, prompt: str | None, home: str | None = None) -> bool:
         """Resume a session as a background job, with `prompt` as its first

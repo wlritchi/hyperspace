@@ -1065,6 +1065,13 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
     ctx = _context(cfg, state)
     harness = "claude-code"
     try:
+        if (
+            not args.show
+            and not args.cancel
+            and (args.host or cfg.host) == cfg.host
+            and "launch" not in ctx.api.whoami().get("scopes", [])
+        ):
+            return _direct_launch(args, cfg, ctx)
         ctx.api.require_capability(CAP_LAUNCH)
         if args.show and args.cancel:
             raise Exit(1, "--show cannot have --cancel")
@@ -1144,6 +1151,50 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
     finally:
         ctx.api.close()
         state.close()
+
+
+def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
+    """Start the session in this process, with no launch record. See the
+    direct launch spec."""
+    if args.prompt is None:
+        raise Exit(1, "a prompt is required")
+    item: LaunchRequest = {"host": cfg.host, "prompt": args.prompt}
+    for key in ("workspace", "model", "effort", "name"):
+        value = getattr(args, key)
+        if value is not None:
+            item[key] = value
+    parent = os.environ.get(SESSION_ENV)
+    if parent:
+        try:
+            item["parent"] = validate_session_id(parent)
+        except ValidationError as exc:
+            raise Exit(1, f"{SESSION_ENV} is not a session id: {exc}") from None
+    print("direct launch: no launch record", file=sys.stderr)
+    result = launcher.Launcher(
+        ctx,
+        cast(ClaudeCode, ctx.adapter),
+        cfg.claude_bin,
+        cfg.heartbeat_interval,
+        None,
+        launches=cfg.launches,
+        claude_args=cfg.launcher_claude_args,
+        max_sessions=cfg.launcher_max_sessions,
+        workspace=str(Path.cwd().resolve()),
+    ).launch_direct(item)
+    record: dict[str, str] = {"state": "started" if result.session else "failed"}
+    record["host"] = cfg.host
+    for key in ("session", "job", "reason"):
+        value = getattr(result, key)
+        if value is not None:
+            record[key] = value
+    if args.json:
+        print(json.dumps(record))
+    elif result.session:
+        print(result.session)
+    else:
+        job = f" (job {result.job})" if result.job else ""
+        print(f"hyperspace: not started{job}: {result.reason}", file=sys.stderr)
+    return 0 if result.session else 1
 
 
 def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:

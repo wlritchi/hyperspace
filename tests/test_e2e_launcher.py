@@ -65,7 +65,7 @@ from hyperspace_client.notices import session_start_notice
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
 from hyperspace_client.teleport import HeldRestore, TeleportError, restore
-from hyperspace_protocol import Launch, SessionStateBody, SessionSummary
+from hyperspace_protocol import Launch, LaunchRequest, SessionStateBody, SessionSummary
 from store import SessionKey
 
 WS = "/home/wlritchi/hyperspace"
@@ -2587,6 +2587,175 @@ def test_launch_cli_local(
     api.close()
     assert main(["launch", "--cancel", queued["launch"], "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["state"] == "cancelled"
+
+
+def _direct_cli(
+    server: Server,
+    fake: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config: str = "",
+) -> list[tuple[list[str], str]]:
+    """Run `hyperspace launch` as the host `agent-1`, whose credential does not
+    have `launch`. Return the argv and the session of each `claude --bg`."""
+    (tmp_path / "direct.toml").write_text(config)
+    values = {
+        "XDG_STATE_HOME": str(tmp_path / "xdg"),
+        "HYPERSPACE_CONFIG": str(tmp_path / "direct.toml"),
+        "HYPERSPACE_URL": "http://127.0.0.1:9",
+        "HYPERSPACE_TOKEN": "unused",
+        "HYPERSPACE_HOST": "agent-1",
+        "CLAUDE_CONFIG_DIR": str(fake.root),
+    }
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        "hyperspace_client.cli._context",
+        lambda cfg, state: Context(
+            api=server.api("agent"), state=state, adapter=ClaudeCode(), host=cfg.host
+        ),
+    )
+    calls: list[tuple[list[str], str]] = []
+    original = Launcher.launch_direct
+
+    def start(run: Launcher, item: LaunchRequest) -> launcher_mod.DirectLaunch:
+        def bg(
+            argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
+        ) -> RunResult:
+            path = fake.transcript(cwd)
+            calls.append((argv, path.stem))
+            fake.write(path, prompt("hello", cwd=cwd))
+            job = fake.root / "jobs" / path.stem[:8] / "state.json"
+            job.parent.mkdir(parents=True)
+            job.write_text(json.dumps({"sessionId": path.stem, "cwd": cwd}))
+            return RunResult(0, f"backgrounded · {path.stem[:8]}")
+
+        run.run_claude = bg
+        return original(run, item)
+
+    monkeypatch.setattr(Launcher, "launch_direct", start)
+    return calls
+
+
+def test_direct_launch_cli(
+    server: Server,
+    fake: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls = _direct_cli(server, fake, tmp_path, monkeypatch)
+    parent = str(uuid.uuid4())
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", parent)
+    monkeypatch.chdir(tmp_path)
+    assert main(["launch", "--json", "--model", "m1", "hello"]) == 0
+    captured = capsys.readouterr()
+    assert "direct launch: no launch record" in captured.err
+    result = json.loads(captured.out)
+    sid = result["session"]
+    assert result["state"] == "started" and result["host"] == "agent-1"
+    assert "launch" not in result
+    argv, started = calls[0]
+    assert started == sid and len(calls) == 1
+    assert "--settings" not in argv and "--model=m1" in argv
+    assert argv[-3:] == ["--bg", "--", "hello"]
+    state = State(tmp_path / "xdg" / "hyperspace")
+    ctx = Context(
+        api=server.api("agent"),
+        state=state,
+        adapter=ClaudeCode(fake.root),
+        host="agent-1",
+    )
+    try:
+        assert json.loads(state.get(f"launch_links:{HARNESS}:{sid}") or "{}") == {
+            "parent": parent
+        }
+        assert ctx.api.pending_launches(HARNESS) == []
+        found = ctx.adapter.session_for_transcript(fake.transcript(str(tmp_path), sid))
+        assert found is not None
+        Syncer(ctx, found, str(tmp_path)).run()
+        links = ctx.api.manifest(HARNESS, sid)["metadata"]["links"]
+        assert links == {"parent": parent}
+    finally:
+        ctx.api.close()
+        state.close()
+    assert main(["launch", "--wait", "again"]) == 0
+    assert capsys.readouterr().out == calls[1][1] + "\n"
+
+
+@pytest.mark.parametrize("case", ["off", "parent", "remote"])
+def test_direct_launch_cli_refusals(
+    server: Server,
+    fake: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    calls = _direct_cli(
+        server,
+        fake,
+        tmp_path,
+        monkeypatch,
+        "launches = false\n" if case == "off" else "",
+    )
+    monkeypatch.chdir(tmp_path)
+    if case == "parent":
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "not a session")
+    argv = ["launch", "--json", "hi"]
+    if case == "remote":
+        argv[1:1] = ["--host", "laptop"]
+    assert main(argv) == 1
+    captured = capsys.readouterr()
+    assert not calls
+    if case == "off":
+        assert json.loads(captured.out) == {
+            "state": "failed",
+            "host": "agent-1",
+            "reason": "launches are off on this host",
+        }
+    elif case == "parent":
+        assert "CLAUDE_CODE_SESSION_ID is not a session id" in captured.err
+    else:
+        assert "direct launch" not in captured.err
+        with server.api("laptop") as api:
+            assert api.pending_launches(HARNESS) == []
+
+
+@pytest.mark.parametrize("mode", ["error", "missing", "cwd", "workspace", "capped"])
+def test_direct_launch_failures(
+    ctx: Context, host: Host, tmp_path: Path, mode: str
+) -> None:
+    calls: list[list[str]] = []
+    sid = str(uuid.uuid4())
+
+    def bg(
+        argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
+    ) -> RunResult:
+        calls.append(argv)
+        if mode == "error":
+            return RunResult(1, "start failed\nmore detail")
+        if mode == "cwd":
+            path = host.config_dir / "jobs" / "job1" / "state.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"sessionId": sid, "cwd": "/wrong"}))
+        return RunResult(0, "backgrounded · job1")
+
+    if mode == "capped":
+        host.live = ["running"]
+    workspace = str(tmp_path / "missing") if mode == "workspace" else str(tmp_path)
+    run = Launcher(ctx, host, FAKE, 60, None, run_claude=bg, max_sessions=1)
+    result = run.launch_direct(
+        {"host": ctx.host, "prompt": "hi", "workspace": workspace, "parent": sid}
+    )
+    assert result.session is None and result.reason
+    assert len(calls) == (0 if mode in ("workspace", "capped") else 1)
+    if mode == "error":
+        assert result.reason == "start failed" and result.job is None
+    if mode in ("missing", "cwd"):
+        assert result.job == "job1"
+        assert "do not retry" in result.reason
+    assert ctx.state.get(f"launch_links:{HARNESS}:{sid}") is None
 
 
 def test_launch_claim_race(
