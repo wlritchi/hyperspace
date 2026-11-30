@@ -561,8 +561,9 @@ def launch_argv(claude: str, options: list[str], item: Launch) -> list[str]:
         "launch"
     ):
         marker = {"HYPERSPACE_LAUNCH": item["launch"]}
-        if item.get("parent"):
-            marker["HYPERSPACE_LAUNCH_PARENT"] = item.get("parent", "")
+        for link in ("parent", "origin"):
+            if item.get(link):
+                marker["HYPERSPACE_LAUNCH_" + link.upper()] = item.get(link, "")
         argv.extend(["--settings", json.dumps({"env": marker})])
     return [*argv, "--bg", "--", item.get("prompt", "")]
 
@@ -594,16 +595,20 @@ def launch_session(config: Path, job: str, workspace: str) -> str | None:
 
 
 def save_launch_links(
-    state: State, harness: str, sid: str, launch: str | None, parent: str | None
+    state: State,
+    harness: str,
+    sid: str,
+    launch: str | None,
+    parent: str | None,
+    origin: str | None,
 ) -> None:
     """Keep launch links outside the transcript for every metadata upload. A
     direct launch has no launch id."""
     record = state.session(harness, sid)
     links = dict(record.metadata.get("links") or {})
-    if launch:
-        links["launch"] = launch
-    if parent:
-        links["parent"] = parent
+    for key, value in (("launch", launch), ("parent", parent), ("origin", origin)):
+        if value:
+            links[key] = value
     record.metadata["links"] = links
     state.save_session(record, ("metadata",))
     state.put(f"launch_links:{harness}:{sid}", json.dumps(links))
@@ -907,7 +912,12 @@ class Launcher:
             )
             if sid:
                 save_launch_links(
-                    self.ctx.state, self.adapter.harness, sid, lid, item.get("parent")
+                    self.ctx.state,
+                    self.adapter.harness,
+                    sid,
+                    lid,
+                    item.get("parent"),
+                    item.get("origin"),
                 )
                 try:
                     self.ctx.api.link_launch(self.adapter.harness, lid, sid)
@@ -927,7 +937,7 @@ class Launcher:
     def launch_direct(self, item: LaunchRequest) -> DirectLaunch:
         """Start a session on this host with no launch record. See "The
         start" in the direct launch spec. It has no environment marker, so
-        only this method links the parent."""
+        only this method saves the links."""
         if not self.launches:
             return DirectLaunch(reason="launches are off on this host")
         workspace = item.get("workspace") or self.workspace
@@ -958,7 +968,12 @@ class Launcher:
         sid = launch_session(self.adapter.config_dir, job, workspace) if job else None
         if sid:
             save_launch_links(
-                self.ctx.state, self.adapter.harness, sid, None, item.get("parent")
+                self.ctx.state,
+                self.adapter.harness,
+                sid,
+                None,
+                item.get("parent"),
+                item.get("origin"),
             )
             return DirectLaunch(session=sid, job=job)
         if result.returncode is not None and result.returncode != 0 and job is None:

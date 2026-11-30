@@ -54,6 +54,7 @@ from hyperspace_protocol import (
     CAP_LAUNCH,
     CAP_LIST_CURSOR,
     CAP_LIVENESS,
+    CAP_SESSION_ORIGIN,
     CAP_SESSION_STATUS,
     STATUSES,
     Launch,
@@ -546,6 +547,11 @@ def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
             if not args.json and api.has_capability(CAP_CHILD_SESSIONS)
             else []
         )
+        started = (
+            list(api.all_sessions(harness=ClaudeCode.harness, origin=args.session))
+            if not args.json and api.has_capability(CAP_SESSION_ORIGIN)
+            else []
+        )
     if args.json:
         print(json.dumps(manifest, indent=2))
         return 0
@@ -554,9 +560,10 @@ def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
     lease = state["lease"]
     print(f"session   {manifest['session_id']}")
     print(f"title     {printable(meta.get('title', '-'))}")
-    parent = meta.get("links", {}).get("parent")
-    if parent:
-        print(f"parent    {printable(parent)}")
+    for link in ("parent", "origin"):
+        linked = meta.get("links", {}).get(link)
+        if linked:
+            print(f"{link:<9} {printable(linked)}")
     automation = meta.get("automation")
     if automation:
         print(f"automation {printable(automation)}")
@@ -599,6 +606,17 @@ def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
             meta = child["metadata"]
             line = (
                 f"  {child['session_id']}  {meta.get('automation', '-')}  "
+                f"{(meta.get('first_timestamp') or '-')[:16]}  "
+                f"{(meta.get('title') or '')[:50]}"
+            )
+            print(printable(line.rstrip()))
+    if started:
+        print("started sessions:")
+        for s in started:
+            meta = s["metadata"]
+            status = s["state"].get("status")
+            line = (
+                f"  {s['session_id']}  {status['status'] if status else '-'}  "
                 f"{(meta.get('first_timestamp') or '-')[:16]}  "
                 f"{(meta.get('title') or '')[:50]}"
             )
@@ -1098,7 +1116,11 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
                 if value is not None:
                     body[key] = value
             if os.environ.get(SESSION_ENV):
-                body["parent"] = os.environ[SESSION_ENV]
+                # A server without `session-origin` ignores `origin`.
+                link = (
+                    "origin" if ctx.api.has_capability(CAP_SESSION_ORIGIN) else "parent"
+                )
+                body[link] = os.environ[SESSION_ENV]
             try:
                 response = ctx.api.launch(harness, body)
             except httpx.TransportError:
@@ -1163,10 +1185,10 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
         value = getattr(args, key)
         if value is not None:
             item[key] = value
-    parent = os.environ.get(SESSION_ENV)
-    if parent:
+    origin = os.environ.get(SESSION_ENV)
+    if origin:
         try:
-            item["parent"] = validate_session_id(parent)
+            item["origin"] = validate_session_id(origin)
         except ValidationError as exc:
             raise Exit(1, f"{SESSION_ENV} is not a session id: {exc}") from None
     print("direct launch: no launch record", file=sys.stderr)

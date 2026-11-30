@@ -579,7 +579,11 @@ def test_restore_keeps_launch_links(
     transcript = start_session(laptop, LAPTOP_WS)
     sid = transcript.stem
     record = laptop.ctx.state.session("claude-code", sid)
-    record.metadata["links"] = {"parent": "12345678-parent", "launch": "l_restored"}
+    record.metadata["links"] = {
+        "parent": "12345678-parent",
+        "origin": "12345678-origin",
+        "launch": "l_restored",
+    }
     laptop.ctx.state.save_session(record, ("metadata",))
     laptop.fake.write(transcript, text_reply("more"))
     sync(laptop, transcript, LAPTOP_WS)
@@ -599,5 +603,24 @@ def test_restore_keeps_launch_links(
     sync(agent, result.transcript, AGENT_WS)
     assert manifest(server, sid)["metadata"]["links"] == {
         "parent": "12345678-parent",
+        "origin": "12345678-origin",
         "launch": "l_restored",
     }
+
+
+def test_fork_keeps_the_origin(server: Server, laptop: Host) -> None:
+    transcript = start_session(laptop, LAPTOP_WS)
+    sid = transcript.stem
+    record = laptop.ctx.state.session("claude-code", sid)
+    record.metadata["links"] = {"origin": "12345678-origin"}
+    laptop.ctx.state.save_session(record, ("metadata",))
+    laptop.fake.write(transcript, text_reply("more"))
+    sync(laptop, transcript, LAPTOP_WS)
+    result = fork(laptop.ctx, laptop.adapter, sid, LAPTOP_WS)
+    expected = {"origin": "12345678-origin"}
+    assert manifest(server, result.new_id)["metadata"]["links"] == expected
+    assert manifest(server, result.new_id)["forked_from"]["session_id"] == sid
+    # The next sync of the fork keeps the origin.
+    laptop.fake.write(result.transcript, prompt("continue"))
+    sync(laptop, result.transcript, LAPTOP_WS)
+    assert manifest(server, result.new_id)["metadata"]["links"] == expected

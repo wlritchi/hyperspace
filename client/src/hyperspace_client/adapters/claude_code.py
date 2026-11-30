@@ -1662,7 +1662,10 @@ class ClaudeCode:
     @staticmethod
     def launch_marker(
         source: str | None, env: Mapping[str, str], session_id: str
-    ) -> tuple[str, str | None] | None:
+    ) -> tuple[str, str | None, str | None] | None:
+        """The launch id, the parent and the origin of the environment
+        marker of a launch, or None if this start is not the start of the
+        launched session."""
         if (
             source != "startup"
             or not env.get("HYPERSPACE_LAUNCH")
@@ -1670,7 +1673,11 @@ class ClaudeCode:
             or Path(env["CLAUDE_JOB_DIR"]).name != session_id[:8]
         ):
             return None
-        return env["HYPERSPACE_LAUNCH"], env.get("HYPERSPACE_LAUNCH_PARENT")
+        return (
+            env["HYPERSPACE_LAUNCH"],
+            env.get("HYPERSPACE_LAUNCH_PARENT"),
+            env.get("HYPERSPACE_LAUNCH_ORIGIN"),
+        )
 
     @staticmethod
     def arrival_notice(arrival: dict[str, Any]) -> str:

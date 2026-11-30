@@ -548,7 +548,7 @@ def _restore(
     # Metadata for later syncs comes from the restored transcript.
     record.metadata = adapter.update_metadata({}, TRANSCRIPT, target.read_bytes())
     server_links = manifest.get("metadata", {}).get("links", {})
-    for key in ("parent", "launch"):
+    for key in ("parent", "origin", "launch"):
         if key in server_links:
             record.metadata.setdefault("links", {})[key] = server_links[key]
     if server_links.get("launch"):
@@ -729,6 +729,11 @@ def fork(
                 metadata = syncer.sync_log(local, metadata)
             else:
                 syncer.sync_blob(local)
+        # The fork continues the task of the source, so it has the same
+        # origin. The transcript does not hold the origin.
+        origin = manifest.get("metadata", {}).get("links", {}).get("origin")
+        if origin:
+            metadata["links"] = {**(metadata.get("links") or {}), "origin": origin}
         ctx.api.add_metadata(
             harness,
             new_id,

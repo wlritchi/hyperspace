@@ -2493,36 +2493,50 @@ def test_launch_hook_marker(source: str) -> None:
     env = {
         "HYPERSPACE_LAUNCH": "l_one",
         "HYPERSPACE_LAUNCH_PARENT": "parent",
+        "HYPERSPACE_LAUNCH_ORIGIN": "origin",
         "CLAUDE_JOB_DIR": "/jobs/12345678",
     }
     assert ClaudeCode.launch_marker(source, env, "12345678-session") == (
-        ("l_one", "parent") if source == "startup" else None
+        ("l_one", "parent", "origin") if source == "startup" else None
     )
 
 
-def test_launch_hook_sync_links(ctx: Context, fake: FakeClaude, host: Host) -> None:
+@pytest.mark.parametrize("link", ["parent", "origin"])
+def test_launch_hook_sync_links(
+    ctx: Context, fake: FakeClaude, host: Host, link: str
+) -> None:
 
     register_host(ctx, "workstation")
     parent = session(ctx, fake)
-    response = ctx.api.launch(
-        HARNESS, {"host": ctx.host, "prompt": "hi", "parent": parent}
-    )
+    response = ctx.api.launch(HARNESS, {"host": ctx.host, "prompt": "hi", link: parent})
     lid = response["launch"]
     ctx.api.claim_launch(HARNESS, lid)
     path = fake.transcript(WS)
     fake.write(path, prompt("hi"), text_reply())
     found = host.session_for_transcript(path)
     assert found is not None
-    save_launch_links(ctx.state, HARNESS, found.session_id, lid, parent)
+    item = ctx.api.get_launch(HARNESS, lid)
+    save_launch_links(
+        ctx.state,
+        HARNESS,
+        found.session_id,
+        lid,
+        item.get("parent"),
+        item.get("origin"),
+    )
     ctx.api.link_launch(HARNESS, lid, found.session_id)
     Syncer(ctx, found, WS).run()
     fake.write(path, prompt("again"), text_reply())
     Syncer(ctx, found, WS).run()
     assert ctx.api.get_launch(HARNESS, lid)["session"] == found.session_id
-    assert (
-        ctx.api.manifest(HARNESS, found.session_id)["metadata"]["links"]["parent"]
-        == parent
-    )
+    links = ctx.api.manifest(HARNESS, found.session_id)["metadata"]["links"]
+    assert links == {"launch": lid, link: parent}
+    # Only a parent hides the session from the top-level list.
+    top = {s["session_id"] for s in ctx.api.sessions(top_level="1")}
+    assert (found.session_id in top) == (link == "origin")
+    assert [s["session_id"] for s in ctx.api.sessions(**{link: parent})] == [
+        found.session_id
+    ]
 
 
 @pytest.mark.parametrize("policy", ["true", '"own"'])
@@ -2645,8 +2659,8 @@ def test_direct_launch_cli(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     calls = _direct_cli(server, fake, tmp_path, monkeypatch)
-    parent = str(uuid.uuid4())
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", parent)
+    origin = str(uuid.uuid4())
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", origin)
     monkeypatch.chdir(tmp_path)
     assert main(["launch", "--json", "--model", "m1", "hello"]) == 0
     captured = capsys.readouterr()
@@ -2668,14 +2682,17 @@ def test_direct_launch_cli(
     )
     try:
         assert json.loads(state.get(f"launch_links:{HARNESS}:{sid}") or "{}") == {
-            "parent": parent
+            "origin": origin
         }
         assert ctx.api.pending_launches(HARNESS) == []
         found = ctx.adapter.session_for_transcript(fake.transcript(str(tmp_path), sid))
         assert found is not None
         Syncer(ctx, found, str(tmp_path)).run()
         links = ctx.api.manifest(HARNESS, sid)["metadata"]["links"]
-        assert links == {"parent": parent}
+        assert links == {"origin": origin}
+        # A follow-up is a task of its own, so the list of open work shows it.
+        listed = ctx.api.sessions(open="1", top_level="1")
+        assert [s["session_id"] for s in listed] == [sid]
     finally:
         ctx.api.close()
         state.close()
@@ -2920,8 +2937,10 @@ def test_launch_timeout_and_cap(
 def test_launch_marker_child_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HYPERSPACE_LAUNCH", "l_one")
     monkeypatch.setenv("HYPERSPACE_LAUNCH_PARENT", "parent")
+    monkeypatch.setenv("HYPERSPACE_LAUNCH_ORIGIN", "origin")
     assert "HYPERSPACE_LAUNCH" not in launcher_mod.child_env()
     assert "HYPERSPACE_LAUNCH_PARENT" not in launcher_mod.child_env()
+    assert "HYPERSPACE_LAUNCH_ORIGIN" not in launcher_mod.child_env()
     assert (
         ClaudeCode.launch_marker(
             "startup",
@@ -2942,14 +2961,16 @@ def test_sync_first_launch_link(
     rejection: int | None,
 ) -> None:
     register_host(ctx, "workstation")
-    parent = session(ctx, fake)
-    item = ctx.api.launch(HARNESS, {"host": ctx.host, "prompt": "hi", "parent": parent})
+    origin = session(ctx, fake)
+    item = ctx.api.launch(HARNESS, {"host": ctx.host, "prompt": "hi", "origin": origin})
     ctx.api.claim_launch(HARNESS, item["launch"])
     path = fake.transcript(WS)
     fake.write(path, prompt("hi"))
     found = host.session_for_transcript(path)
     assert found is not None
-    save_launch_links(ctx.state, HARNESS, found.session_id, item["launch"], parent)
+    save_launch_links(
+        ctx.state, HARNESS, found.session_id, item["launch"], None, origin
+    )
     calls: list[str] = []
     original = ctx.api.link_launch
 
@@ -2966,7 +2987,7 @@ def test_sync_first_launch_link(
     assert calls == [found.session_id]
     links = ctx.state.session(HARNESS, found.session_id).metadata.get("links", {})
     if rejection == 409:
-        assert "launch" not in links and "parent" not in links
+        assert "launch" not in links and "origin" not in links
         assert ctx.state.get(f"launch_links:{HARNESS}:{found.session_id}") is None
     if rejection:
         assert (
@@ -2988,6 +3009,7 @@ def test_handle_launch_marker(
     monkeypatch.setenv("CLAUDE_JOB_DIR", str(fake.root / "jobs" / path.stem[:8]))
     monkeypatch.setenv("HYPERSPACE_LAUNCH", "l_marker")
     monkeypatch.setenv("HYPERSPACE_LAUNCH_PARENT", "parent")
+    monkeypatch.setenv("HYPERSPACE_LAUNCH_ORIGIN", "origin")
     cfg = Config(state_dir=tmp_path / "marker-state")
     handle(
         {
@@ -3003,14 +3025,17 @@ def test_handle_launch_marker(
     try:
         links = state.session(HARNESS, path.stem).metadata.get("links", {})
         assert links == (
-            {"launch": "l_marker", "parent": "parent"} if source == "startup" else {}
+            {"launch": "l_marker", "parent": "parent", "origin": "origin"}
+            if source == "startup"
+            else {}
         )
     finally:
         state.close()
 
 
+@pytest.mark.parametrize("link", ["parent", "origin"])
 def test_launch_parent_env(
-    ctx: Context, fake: FakeClaude, host: Host, tmp_path: Path
+    ctx: Context, fake: FakeClaude, host: Host, tmp_path: Path, link: str
 ) -> None:
     register_host(ctx, "workstation")
     parent = session(ctx, fake)
@@ -3019,21 +3044,19 @@ def test_launch_parent_env(
         {
             "host": ctx.host,
             "prompt": "hi",
-            "parent": parent,
+            link: parent,
             "workspace": str(tmp_path),
         },
     )
+    var = "HYPERSPACE_LAUNCH_" + link.upper()
 
     def bg(
         argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
     ) -> RunResult:
-        assert "HYPERSPACE_LAUNCH_PARENT" not in env
-        assert (
-            json.loads(argv[argv.index("--settings") + 1])["env"][
-                "HYPERSPACE_LAUNCH_PARENT"
-            ]
-            == parent
-        )
+        assert var not in env
+        marker = json.loads(argv[argv.index("--settings") + 1])["env"]
+        assert marker[var] == parent
+        assert len(marker) == 2
         return RunResult(None, "")
 
     Launcher(ctx, host, FAKE, 60, None, run_claude=bg).launch_pending()
@@ -3247,13 +3270,13 @@ def test_fake_launch_settings_marker(
     argv = launch_argv(
         FAKE,
         [],
-        cast(Launch, {"launch": "l_right", "parent": "parent", "prompt": "hi"}),
+        cast(Launch, {"launch": "l_right", "origin": "origin", "prompt": "hi"}),
     )
     result = run_bg(argv, str(tmp_path), 10, {})
     assert result.returncode == 0
     env = json.loads((tmp_path / "jobs" / sid[:8] / "environment.json").read_text())
     env["CLAUDE_JOB_DIR"] = str(tmp_path / "jobs" / sid[:8])
-    assert ClaudeCode.launch_marker("startup", env, sid) == ("l_right", "parent")
+    assert ClaudeCode.launch_marker("startup", env, sid) == ("l_right", None, "origin")
 
 
 @pytest.mark.parametrize(

@@ -612,6 +612,7 @@ class Syncer:
                     state.delete(f"launch_links:{self._h}:{self._sid}")
                     metadata.get("links", {}).pop("launch", None)
                     metadata.get("links", {}).pop("parent", None)
+                    metadata.get("links", {}).pop("origin", None)
             state.put(linked_key, "1")
         server_meta = server_metadata(self.workspace, metadata)
         if server_meta != record.sent_metadata and self.result.files:

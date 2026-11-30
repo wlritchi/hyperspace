@@ -104,7 +104,13 @@ def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if k not in (*SESSION_VARS, "HYPERSPACE_LAUNCH", "HYPERSPACE_LAUNCH_PARENT")
+        if k
+        not in (
+            *SESSION_VARS,
+            "HYPERSPACE_LAUNCH",
+            "HYPERSPACE_LAUNCH_PARENT",
+            "HYPERSPACE_LAUNCH_ORIGIN",
+        )
     }
     env.update(extra or {})
     return env
