@@ -226,4 +226,4 @@ hyperspace launch --host runner-1 --workspace /workspace --wait "Review the chan
 Use this command instead of a command inside the runner container. The
 launcher claims the request and starts one new session. `--wait` prints its
 session id. In a Claude Code session, the new session records the current
-session as its parent.
+session as its origin.

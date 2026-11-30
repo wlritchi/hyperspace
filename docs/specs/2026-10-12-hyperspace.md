@@ -324,9 +324,9 @@ A _child session_ is a session that a tool starts for the work of another
 session, its _parent_. Its metadata has `links.parent = <parent sid>`, next to
 `continued_in` and `forked_from`. A session that a launch started also has
 `links.launch = <launch id>` (see the [launch spec](2026-11-10-launch.md)),
-and `links.parent` if the launch named a parent. A session that a tool
-started, with or without a known parent, also has `automation`: the name of
-the tool. Lists show only the _top-level_ sessions (no parent and no
+and `links.origin` or `links.parent` if the launch named one. A session that a
+tool started, with or without a known parent, also has `automation`: the name
+of the tool. Lists show only the _top-level_ sessions (no parent and no
 `automation`) when the client asks for them, and `hyperspace show <sid>` lists
 the children of a session.
 
@@ -367,6 +367,16 @@ once. A review that the server already has, for example from an older client,
 gets its new metadata in the same sweep, for at most 200 sessions in each
 sweep. Thus the reviews on a host get their links at the first sweeps after
 the host gets the new client.
+
+A _follow-up session_ is a session that another session started as a task of
+its own, for example with `hyperspace launch` (see the
+[follow-ups spec](2026-11-30-followups.md)). Its metadata has
+`links.origin = <origin sid>`. An origin does not make a session a child: a
+session with an origin and no parent is top-level, so the lists show it. A
+session can have both links. `hyperspace show <sid>` prints the origin of a
+session, and lists the sessions that it started under "started sessions". A
+restore keeps `links.origin` from the server metadata, as it keeps
+`links.parent`, and a fork copies the origin of its source.
 
 If subagents and child sessions are ever made into one model, subagents will
 change toward the model of the parent link, and not the reverse. Subagents are
@@ -774,7 +784,8 @@ $HYPERSPACE_DATA_DIR/
   the copy in the same transaction. The session list filters and sorts in SQL
   with these copies, and reads the other data only for the sessions that it
   returns. The event tables stay the source of truth. The copies are also the
-  parent link and the top-level state (see "Child sessions").
+  parent link, the origin link, and the top-level state (see "Child
+  sessions").
 - A server before these copies writes events and does not update them, for
   example after a rollback. Thus the server keeps a mark of the newest status
   event and the newest metadata event whose copies are current. At start, and
@@ -815,7 +826,7 @@ uncompressed data. The client splits larger appends.
 | `PUT /hosts/self`                                             | `append`           | Register or update the host's kind and attributes                                                                                                                                                                                                                                    |
 | `PUT /hosts/self/heartbeat`                                   | `append`           | Replace the live sessions of one config directory of the host (see the session status spec). `wakes: true` marks a launcher that acts on wakes (see the wake spec), and `launches: true` a launcher that acts on launches (see the launch spec)                                      |
 | `GET /hosts`, `GET /workspaces`                               | `read`             | List hosts and workspaces                                                                                                                                                                                                                                                            |
-| `GET /sessions?harness=&host=&workspace=&since=&title=`       | `read`             | List readable sessions with their latest metadata and placement, newest first. Status filters: `status=`, `open=1`, `lease_host=`, `liveness=`, `wake=pending`. Pages: `limit=`, `cursor=` (the `next` of the previous page). Children: `top_level=1`, `parent=`                     |
+| `GET /sessions?harness=&host=&workspace=&since=&title=`       | `read`             | List readable sessions with their latest metadata and placement, newest first. Status filters: `status=`, `open=1`, `lease_host=`, `liveness=`, `wake=pending`. Pages: `limit=`, `cursor=` (the `next` of the previous page). Children: `top_level=1`, `parent=`, `origin=`          |
 | `GET /sessions/{harness}/{sid}`                               | `read`             | Manifest: metadata, placements, files, generation tree, heads, blob versions                                                                                                                                                                                                         |
 | `POST /sessions/{harness}/{sid}/meta`                         | `append`           | Add a metadata event                                                                                                                                                                                                                                                                 |
 | `GET /sessions/{harness}/{sid}/state`                         | `read`             | Lease holder, state (`normal` or `conflicted`), branches, status, and liveness. Small, for hooks                                                                                                                                                                                     |
@@ -885,6 +896,15 @@ The server also advertises `launch`, for the launch routes, the `launch`
 scope, and the `launches` field of a heartbeat (see the
 [launch spec](2026-11-10-launch.md)). The client sends a launch, and a
 launcher sends `launches`, only to a server with the capability.
+
+The server also advertises `session-origin`. `GET /sessions` then takes
+`origin=<sid>`, which keeps the sessions with that `links.origin`, and a
+launch takes `origin` (see the [follow-ups spec](2026-11-30-followups.md)).
+The server keeps a copy of `links.origin` in the session row, as it does for
+`links.parent`, with an index for the filter. An origin does not change
+whether a session is top-level. An older server ignores `origin`, so the
+client sends a launch with `origin` only to a server with the capability, and
+else sends `parent`.
 
 The list order is the time of the last activity (or the creation time, for a
 session with no activity), newest first, then the harness and the session id.
@@ -1089,10 +1109,10 @@ server is on the open internet from the first release.
   same `404` as a session that does not exist. The wake endpoint is the
   exception: a `wake` credential learns whether a session id exists in its
   account. The launch endpoint is the other exception: a `launch` credential
-  learns whether a session id exists in its account (the `parent` of a
-  launch), and whether a host is registered. A generation id or a teleport id
-  of another session gives the same answer as an id that does not exist; a
-  teleport id is unique in its session, not in the index.
+  learns whether a session id exists in its account (the `parent` or the
+  `origin` of a launch), and whether a host is registered. A generation id or
+  a teleport id of another session gives the same answer as an id that does
+  not exist; a teleport id is unique in its session, not in the index.
 - **Limits.** A body limit, a limit on the decompressed size (protection from
   zstd bombs), strict validation of session ids and file paths (no `..`, no
   absolute paths, no empty segments, bounded length), per-credential storage

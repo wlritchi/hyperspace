@@ -2,7 +2,9 @@
 
 Status: accepted. Date: 2026-11-30. This spec extends the
 [launch spec](2026-11-10-launch.md) and uses its terms, and those of the
-[main spec](2026-10-12-hyperspace.md).
+[main spec](2026-10-12-hyperspace.md). The
+[follow-ups spec](2026-11-30-followups.md) changed the link of the new session
+from `links.parent` to `links.origin`.
 
 ## Problem
 
@@ -11,7 +13,7 @@ launch on the caller's own host. A workstation credential often has only
 `append`, `read` and `grant`. A session on such a host cannot use Hyperspace
 to start a session for a follow-up task. It can run
 `claude --bg -- "<prompt>"`, and the hooks back up the new session as usual.
-But the new session then has no parent link, and the caller must find the
+But the new session then has no origin link, and the caller must find the
 session id in the output of Claude Code itself.
 
 The server must not accept a launch without `launch`, also when the target is
@@ -25,7 +27,7 @@ from the credential, so a rule that accepts only the caller's own host does
 not stop this. `launches = "own"` has the same limit.
 
 A local launch does not need the queue. The command runs on the target host,
-and it can start the session itself, as `claude --bg` does. Only the parent
+and it can start the session itself, as `claude --bg` does. Only the origin
 link goes to the server, and it is session metadata, which `append` already
 uploads.
 
@@ -33,7 +35,7 @@ uploads.
 
 - In a session, a command starts a new session with a prompt on the same host,
   with a credential that does not have `launch`.
-- The new session records the session that started it as its parent.
+- The new session records the session that started it as its origin.
 - The command prints the new session id when it exits.
 - A stolen credential without `launch` cannot start a session on any host.
 - No change to the server.
@@ -88,13 +90,15 @@ command does not start a session, and it exits with an error. With `true` or
    checks the workspace of the job, as the launcher does (launch spec, "Which
    session a launch made").
 4. In a Claude Code session (`CLAUDE_CODE_SESSION_ID`), it saves
-   `links.parent` in the local state of the new session, as the launcher does
+   `links.origin` in the local state of the new session, as the launcher does
    for a launch, but with no `links.launch`. The sync of the new session keeps
-   the link in each metadata upload (launch spec, "Parent").
+   the link in each metadata upload (launch spec, "Origin and parent"). Only
+   the session metadata holds the link, so this does not need the capability
+   `session-origin`.
 5. It prints the session id.
 
 The SessionStart hook of the new session can sync before step 4. Then the
-first metadata upload has no parent, and the next upload with transcript data
+first metadata upload has no origin, and the next upload with transcript data
 has it, at the end of the first turn at the latest. Metadata is "the latest
 event wins", so the server then shows the link.
 
@@ -102,30 +106,30 @@ The command does not start Claude Code again after step 2, for any result:
 
 | Result                                         | The command                                                                          |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Session id found                               | Saves the parent link, prints the session id, exit code 0.                           |
+| Session id found                               | Saves the origin link, prints the session id, exit code 0.                           |
 | `claude` exits with an error and makes no job  | Prints the first line of its output, exit code 1.                                    |
 | No session id (no job id, no state, other cwd) | Prints the job id if it has one, and that the session can run, exit code 1. No link. |
 | `claude` does not exit in time                 | As for no session id.                                                                |
 
 ## No environment marker
 
-The launcher puts the launch id and the parent in the `env` of `--settings`,
+The launcher puts the launch id and the origin in the `env` of `--settings`,
 so that the hook of the new session can report the link (launch spec, "The
 environment marker"). The tools of the new session get the same environment. A
 `claude --bg` or a `/background` copy that the session starts gets its own job
-directory, so the hook check accepts it, and it reports the same parent. If
+directory, so the hook check accepts it, and it reports the same origin. If
 that `claude --bg` starts the Claude Code daemon, the daemon keeps the
 variables, and each later background job on the host reports them.
 
 For a launch, the launch id limits this. The server links one session to a
 launch, and gives `409` for a second one. Then the sync of that second session
-removes its `launch` and `parent` links. A direct launch has no launch id, so
-nothing would remove a wrong parent. A wrong parent also hides a session:
-`hyperspace ls` does not show a child session without `--all`.
+removes its `launch`, `origin` and `parent` links. A direct launch has no
+launch id, so nothing would remove a wrong origin. A wrong origin puts the
+session in the "started sessions" of a session that did not start it.
 
 Thus a direct launch has no marker. Only the command links the session, from
 the output of its own `claude --bg`. If the command cannot read that output,
-the session has no parent, and the command tells the caller.
+the session has no origin, and the command tells the caller.
 
 ## Output
 
@@ -142,14 +146,14 @@ them.
 
 ## What a direct launch does not have
 
-| Launch feature                                 | Direct launch                                                      |
-| ---------------------------------------------- | ------------------------------------------------------------------ |
-| Launch id, `--show`, `--cancel`                | None. The command gives the result when it exits.                  |
-| The state `failed` with a reason on the server | The command prints the reason.                                     |
-| `request`, to send a lost request again        | No request goes to the server before the start.                    |
-| The server checks that the parent exists       | No check. The parent is the caller's `CLAUDE_CODE_SESSION_ID`.     |
-| A read grant to the caller                     | Not necessary: a host can read its own sessions.                   |
-| `links.launch`                                 | None. `links.parent` alone shows that a session started the child. |
+| Launch feature                                 | Direct launch                                                  |
+| ---------------------------------------------- | -------------------------------------------------------------- |
+| Launch id, `--show`, `--cancel`                | None. The command gives the result when it exits.              |
+| The state `failed` with a reason on the server | The command prints the reason.                                 |
+| `request`, to send a lost request again        | No request goes to the server before the start.                |
+| The server checks that the origin exists       | No check. The origin is the caller's `CLAUDE_CODE_SESSION_ID`. |
+| A read grant to the caller                     | Not necessary: a host can read its own sessions.               |
+| `links.launch`                                 | None. `links.origin` alone shows that a session started it.    |
 
 ## Security
 
@@ -167,8 +171,8 @@ them.
 - Launch spec, "Client": the direct launch, for a local launch with a
   credential that does not have `launch`. "Decisions": the rule that a local
   launch has no start path of its own applies only to a credential with
-  `launch`. "Later", "A note to the parent": the note uses `links.parent`, so
-  that it applies to each child session, with or without a launch.
+  `launch`. "Later", "A note to the origin": the note uses `links.origin`, so
+  that it applies to each started session, with or without a launch.
 - `docs/deploy.md`, "The `launch` scope": a host without `launch` can start
   sessions on itself.
 
@@ -181,7 +185,7 @@ Recorded on 2026-11-30:
 - A direct launch occurs only when the credential does not have `launch`. A
   credential with `launch` uses the server path, so that one path starts
   launches on runners and in their validation.
-- A direct launch has no environment marker. The command links the parent from
+- A direct launch has no environment marker. The command links the origin from
   the output of its own `claude --bg`.
 - `launches = false` also stops a direct launch.
 - A direct launch uses the launcher options. It does not use the permissions
