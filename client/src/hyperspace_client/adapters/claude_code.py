@@ -62,6 +62,18 @@ class Job:
         return self.own_id if self.candidates == (self.own_id,) else None
 
 
+@dataclass(frozen=True)
+class LocalRun:
+    """The local state of a session on this host, for `hyperspace attach`."""
+
+    # "running": a live background job; "stopped": a job with no live
+    # process; "terminal": a live process that is not a background job.
+    kind: str
+    # The short id that `claude attach` takes, for a job.
+    short: str | None = None
+    pid: int | None = None
+
+
 # Claude Code 2.1.301 writes the state.json of a new job with this state and
 # detail. When the job's process starts, or fails before it starts, Claude
 # Code changes them.
@@ -980,6 +992,49 @@ class ClaudeCode:
                     ids.append(sid)
             if ids:
                 out.append(ids)
+        return out
+
+    def local_runs(
+        self, continued_from: ContinuedFrom | None = None
+    ) -> dict[str, LocalRun]:
+        """The `LocalRun` of each session that a live process or a job on this
+        host can write (the rule of `live_processes`). If more than one
+        applies to a session, a live background job comes before a live
+        process of another kind, and both come before a job with no live
+        process."""
+        out: dict[str, LocalRun] = {}
+        sessions = self.config_dir / "sessions"
+        paths = sorted(sessions.glob("*.json")) if sessions.is_dir() else []
+        for path in paths:
+            try:
+                record: dict[str, Any] = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(record, dict) or not _alive(record):  # pyright: ignore[reportUnnecessaryIsInstance]
+                continue
+            own = record.get("sessionId")
+            job = record.get("jobId")
+            pid = record.get("pid")
+            if record.get("kind") in _BG_KINDS and isinstance(job, str):
+                if not _JOB_NAME.fullmatch(job):
+                    continue
+                run = LocalRun("running", job, pid)
+            else:
+                run = LocalRun("terminal", None, pid)
+            candidates: list[object] = [own, *sorted(self._job_sessions(job))]
+            if isinstance(own, str):
+                candidates += sorted((continued_from or {}).get(own, ()))
+            for candidate in candidates:
+                sid = _session_id(candidate)
+                if sid is None:
+                    continue
+                if sid not in out or (
+                    run.kind == "running" and out[sid].kind != "running"
+                ):
+                    out[sid] = run
+        for found in self.jobs(continued_from):
+            for sid in found.candidates:
+                out.setdefault(sid, LocalRun("stopped", found.short))
         return out
 
     def live_sessions(self, continued_from: ContinuedFrom | None = None) -> list[str]:

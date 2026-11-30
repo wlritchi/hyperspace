@@ -911,9 +911,11 @@ class Launcher:
             else:
                 log.error("launch %s: no session reported; do not retry", lid)
 
-    def resume(self, sid: str, prompt: str, home: str | None = None) -> bool:
-        """Resume a session as a background job. Start `claude` in `home` (the
-        lease workspace) if it is here, else in the recorded workspace.
+    def resume(self, sid: str, prompt: str | None, home: str | None = None) -> bool:
+        """Resume a session as a background job, with `prompt` as its first
+        message. With no prompt, the job waits for the user and runs no turn
+        (A-1 in the attach spec). Start `claude` in `home` (the lease
+        workspace) if it is here, else in the recorded workspace.
         Claude Code 2.1.301 refuses to start in a directory that the user did
         not trust, and `--resume` then moves the session to its last
         directory, which can be an untrusted worktree. Do not resume while
@@ -1016,7 +1018,9 @@ class Launcher:
             if prepared is None:
                 return False
             options, kept = prepared
-            argv = [self.claude, *options, "--bg", "--resume", sid, prompt]
+            argv = [self.claude, *options, "--bg", "--resume", sid]
+            if prompt is not None:
+                argv.append(prompt)
             before = self.adapter.job_names()
             recent.append(self.clock())
             result = self.run_claude(argv, workspace, RESUME_TIMEOUT, {})

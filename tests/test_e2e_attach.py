@@ -1,0 +1,570 @@
+# vim: filetype=python
+"""`hyperspace attach`: the rows of the list, the local state of sessions,
+the actions, and the keys of the list."""
+
+from __future__ import annotations
+
+import curses
+import json
+import os
+import uuid
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from _hs import FakeClaude, Server, context, make_server, prompt, text_reply
+from hyperspace_client import attach
+from hyperspace_client.adapters.claude_code import LocalRun
+from hyperspace_client.attach import (
+    ATTACH,
+    BRING,
+    BRING_HERE,
+    CONFLICTED,
+    HERE,
+    OTHER,
+    REMOTE,
+    RESTORE,
+    RESUME,
+    TERMINAL,
+    Actions,
+    Picker,
+    Row,
+    rows,
+)
+from hyperspace_client.backfill import RunResult
+from hyperspace_client.cli import status_row
+from hyperspace_client.launcher import Launcher
+from hyperspace_client.sync import Context, Syncer
+from hyperspace_client.teleport import send
+from hyperspace_protocol import SessionSummary
+
+H = "claude-code"
+WS = "/home/user/project"
+needs_proc = pytest.mark.skipif(
+    not Path("/proc/self/stat").exists(), reason="needs /proc"
+)
+
+
+def summary(
+    lease: dict[str, Any], state: str = "normal", **metadata: Any
+) -> SessionSummary:
+    lease.setdefault("since", "2026-11-29T10:00:00Z")
+    return {
+        "harness": H,
+        "session_id": str(uuid.uuid4()),
+        "metadata": {"workspace": WS, **metadata},
+        "state": {"state": state, "lease": lease},  # pyright: ignore[reportReturnType]
+    }
+
+
+# --- Rows ------------------------------------------------------------------------
+
+
+def test_rows_give_each_session_its_group_and_action() -> None:
+    held = summary({"state": "held", "host": "laptop"})
+    gone = summary({"state": "held", "host": "laptop"})
+    running = summary({"state": "held", "host": "laptop"})
+    stopped = summary({"state": "held", "host": "laptop"})
+    terminal = summary({"state": "held", "host": "laptop"})
+    free = summary({"state": "free"})
+    reserved = summary({"state": "reserved", "host": "laptop"})
+    elsewhere = summary({"state": "reserved", "host": "agent-1"})
+    remote = summary({"state": "held", "host": "agent-1"})
+    stale = summary({"state": "held", "host": "agent-1"})
+    conflicted = summary({"state": "held", "host": "laptop"}, state="conflicted")
+    local = {
+        running["session_id"]: LocalRun("running", "aaaa1111", 10),
+        stopped["session_id"]: LocalRun("stopped", "bbbb2222"),
+        terminal["session_id"]: LocalRun("terminal", None, 12),
+        stale["session_id"]: LocalRun("running", "cccc3333", 13),
+    }
+    transcripts = {held["session_id"]}
+    found = rows(
+        [
+            held,
+            gone,
+            running,
+            stopped,
+            terminal,
+            free,
+            reserved,
+            elsewhere,
+            remote,
+            stale,
+            conflicted,
+        ],
+        local,
+        transcripts,
+        "laptop",
+    )
+    got = {r.session_id: (r.group, r.action, r.holder) for r in found}
+    assert got == {
+        held["session_id"]: (HERE, RESUME, None),
+        gone["session_id"]: (HERE, RESTORE, None),
+        running["session_id"]: (HERE, ATTACH, None),
+        stopped["session_id"]: (HERE, ATTACH, None),
+        terminal["session_id"]: (HERE, TERMINAL, None),
+        free["session_id"]: (BRING, BRING_HERE, None),
+        reserved["session_id"]: (BRING, BRING_HERE, None),
+        elsewhere["session_id"]: (OTHER, REMOTE, "agent-1"),
+        remote["session_id"]: (OTHER, REMOTE, "agent-1"),
+        stale["session_id"]: (HERE, ATTACH, "agent-1"),
+        conflicted["session_id"]: (HERE, CONFLICTED, None),
+    }
+    labels = {r.session_id: r.local_label() for r in found}
+    assert labels[held["session_id"]] == "no job"
+    assert labels[gone["session_id"]] == "no local copy"
+    assert labels[terminal["session_id"]] == "in terminal (pid 12)"
+    assert labels[stale["session_id"]] == (
+        "job running; stale: agent-1 holds the lease"
+    )
+
+
+def test_rows_are_ordered_by_group_then_as_ls() -> None:
+    other = summary({"state": "held", "host": "agent-1"})
+    bring = summary({"state": "free"})
+    older = summary({"state": "held", "host": "laptop"})
+    newer = summary({"state": "held", "host": "laptop"})
+    older["state"]["last_append"] = "2026-11-29T09:00:00Z"
+    newer["state"]["last_append"] = "2026-11-29T10:00:00Z"
+    found = rows([other, bring, older, newer], {}, set(), "laptop")
+    order = attach.ordered(found, lambda s: status_row(s, 0.0, 1800))
+    assert [r.session_id for r in order] == [
+        newer["session_id"],
+        older["session_id"],
+        bring["session_id"],
+        other["session_id"],
+    ]
+
+
+# --- Local runs --------------------------------------------------------------------
+
+
+def proc_start(pid: int) -> str:
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    return stat[stat.rfind(")") + 2 :].split()[19]
+
+
+def register(root: Path, **record: Any) -> None:
+    """Register this test process as a live Claude Code process."""
+    sessions = root / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    record.setdefault("procStart", proc_start(os.getpid()))
+    (sessions / f"{os.getpid()}.json").write_text(
+        json.dumps({"pid": os.getpid(), **record})
+    )
+
+
+def job(root: Path, short: str, sid: str, **extra: Any) -> Path:
+    directory = root / "jobs" / short
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "state.json"
+    path.write_text(json.dumps({"sessionId": sid, **extra}))
+    return path
+
+
+def conversation(fake: FakeClaude, sid: str | None = None) -> str:
+    path = fake.transcript(WS, sid)
+    fake.write(path, prompt("hi"), text_reply())
+    return path.stem
+
+
+@needs_proc
+def test_local_runs_tell_running_stopped_and_terminal(tmp_path: Path) -> None:
+    fake = FakeClaude(tmp_path / "claude")
+    running = conversation(fake)
+    stopped = conversation(fake)
+    job(fake.root, running[:8], running)
+    job(fake.root, stopped[:8], stopped)
+    register(fake.root, sessionId=running, kind="bg", jobId=running[:8])
+    runs = fake.adapter.local_runs()
+    assert runs[running] == LocalRun("running", running[:8], os.getpid())
+    assert runs[stopped] == LocalRun("stopped", stopped[:8])
+
+    terminal = conversation(fake)
+    register(fake.root, sessionId=terminal, kind="interactive")
+    assert fake.adapter.local_runs()[terminal] == LocalRun(
+        "terminal", None, os.getpid()
+    )
+
+
+# --- Actions -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def server(tmp_path: Path) -> Iterator[Server]:
+    s = make_server(tmp_path / "server")
+    yield s
+    s.close()
+
+
+@pytest.fixture
+def fake(tmp_path: Path) -> FakeClaude:
+    return FakeClaude(tmp_path / "claude")
+
+
+@pytest.fixture
+def ctx(server: Server, fake: FakeClaude, tmp_path: Path) -> Iterator[Context]:
+    c = context(server.api("laptop"), tmp_path / "state", fake, "laptop")
+    yield c
+    c.state.close()
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, seconds: float) -> None:
+        self.t += seconds
+
+
+class Bg:
+    """A fake `claude --bg --resume`: it makes the job and registers this
+    test process as the job's process, as Claude Code 2.1.301 does (A-1)."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.calls: list[list[str]] = []
+
+    def __call__(
+        self, argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
+    ) -> RunResult:
+        self.calls.append(argv)
+        sid = argv[argv.index("--resume") + 1]
+        job(self.root, sid[:8], sid, state="blocked", detail="idle")
+        register(self.root, sessionId=sid, kind="bg", jobId=sid[:8])
+        return RunResult(0, f"backgrounded · {sid[:8]}")
+
+
+class Terminal:
+    """The answers of the user, the output, and the `claude attach` runs."""
+
+    def __init__(self, *answers: str) -> None:
+        self.answers = list(answers)
+        self.said: list[str] = []
+        self.attached: list[tuple[list[str], str]] = []
+
+    def ask(self, question: str) -> str:
+        self.said.append(question)
+        return self.answers.pop(0)
+
+    def say(self, text: str) -> None:
+        self.said.append(text)
+
+    def run(self, argv: list[str], cwd: str) -> int:
+        self.attached.append((argv, cwd))
+        return 0
+
+
+def actions(ctx: Context, fake: FakeClaude, term: Terminal, cwd: Path) -> Actions:
+    clock = Clock()
+    return Actions(
+        ctx,
+        fake.adapter,
+        Launcher(
+            ctx,
+            fake.adapter,
+            "claude",
+            60,
+            None,
+            run_claude=Bg(fake.root),
+            sleep=clock.sleep,
+            clock=clock,
+        ),
+        "claude",
+        str(cwd),
+        ask=term.ask,
+        say=term.say,
+        run=term.run,
+        sleep=clock.sleep,
+        clock=clock,
+    )
+
+
+def synced(ctx: Context, fake: FakeClaude, workspace: Path | None = None) -> str:
+    ws = str(workspace) if workspace else WS
+    path = fake.transcript(ws)
+    fake.write(path, prompt("hi", cwd=ws), text_reply())
+    found = fake.adapter.session_for_transcript(path)
+    assert found is not None
+    Syncer(ctx, found, ws).run()
+    return found.session_id
+
+
+def row_of(ctx: Context, fake: FakeClaude, sid: str) -> Row:
+    found = attach.load_rows(
+        ctx.state,
+        fake.adapter,
+        ctx.host,
+        lambda: list(ctx.api.all_sessions(None, open="1")),
+    )
+    return next(r for r in found if r.session_id == sid)
+
+
+@needs_proc
+def test_a_session_with_no_job_resumes_with_no_prompt_and_attaches(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sid = synced(ctx, fake, workspace)
+    row = row_of(ctx, fake, sid)
+    assert row.action == RESUME
+    term = Terminal()
+    a = actions(ctx, fake, term, tmp_path)
+    assert a.do(row) is None
+    bg = a.launcher.run_claude
+    assert isinstance(bg, Bg)
+    assert bg.calls[0][-3:] == ["--bg", "--resume", sid]
+    assert term.attached == [(["claude", "attach", sid[:8]], str(workspace))]
+
+
+def test_a_failed_resume_shows_the_launcher_reason(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sid = synced(ctx, fake, workspace)
+    bad = fake.root / "jobs" / sid[:8] / "state.json"
+    bad.parent.mkdir(parents=True)
+    bad.write_bytes(b"\0" * 32)
+    term = Terminal()
+    message = actions(ctx, fake, term, tmp_path).do(row_of(ctx, fake, sid))
+    assert message is not None
+    assert message.startswith(f"{sid[:8]}: not resumed: the job state {bad}")
+    assert term.attached == []
+
+
+@needs_proc
+def test_a_stopped_job_is_attached_not_resumed(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sid = synced(ctx, fake, workspace)
+    job(fake.root, sid[:8], sid, state="stopped")
+    row = row_of(ctx, fake, sid)
+    assert row.action == ATTACH
+    term = Terminal()
+    a = actions(ctx, fake, term, tmp_path)
+    assert a.do(row) is None
+    assert a.launcher.run_claude.calls == []  # pyright: ignore[reportFunctionMemberAccess]
+    assert term.attached == [(["claude", "attach", sid[:8]], str(workspace))]
+
+
+def other_host(server: Server, tmp_path: Path) -> tuple[Context, FakeClaude]:
+    fake = FakeClaude(tmp_path / "agent-claude")
+    return context(server.api("agent"), tmp_path / "agent-state", fake, "agent-1"), fake
+
+
+@needs_proc
+def test_a_free_session_is_restored_into_the_chosen_workspace(
+    ctx: Context, fake: FakeClaude, server: Server, tmp_path: Path
+) -> None:
+    agent, agent_fake = other_host(server, tmp_path)
+    sid = synced(agent, agent_fake)
+    agent.api.grant(H, sid, "laptop")
+    send(agent, agent_fake.adapter, sid, None)
+    row = row_of(ctx, fake, sid)
+    assert (row.group, row.action) == (BRING, BRING_HERE)
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    term = Terminal(str(workspace))
+    assert actions(ctx, fake, term, tmp_path).do(row) is None
+    assert ctx.api.state(H, sid)["lease"]["host"] == "laptop"
+    assert fake.adapter.find_transcripts(sid)
+    assert term.attached[0][0] == ["claude", "attach", sid[:8]]
+    agent.state.close()
+
+
+def test_a_live_session_of_another_host_shows_the_teleport_command(
+    ctx: Context, fake: FakeClaude, server: Server, tmp_path: Path
+) -> None:
+    agent, agent_fake = other_host(server, tmp_path)
+    sid = synced(agent, agent_fake)
+    agent.api.grant(H, sid, "laptop")
+    agent.api.heartbeat(
+        {"sessions": [{"harness": H, "session_id": sid}], "interval": 60}
+    )
+    row = row_of(ctx, fake, sid)
+    assert row.action == REMOTE
+    term = Terminal("")
+    assert actions(ctx, fake, term, tmp_path).do(row) is None
+    assert f"    hyperspace teleport {sid} --to laptop" in term.said
+    assert not any("steal" in line for line in term.said)
+    assert ctx.api.state(H, sid)["lease"]["host"] == "agent-1"
+    agent.state.close()
+
+
+@needs_proc
+def test_a_session_of_a_host_that_is_gone_can_be_stolen(
+    ctx: Context, fake: FakeClaude, server: Server, tmp_path: Path
+) -> None:
+    agent, agent_fake = other_host(server, tmp_path)
+    sid = synced(agent, agent_fake)
+    agent.api.grant(H, sid, "laptop")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    term = Terminal("agent-1", str(workspace))
+    assert actions(ctx, fake, term, tmp_path).do(row_of(ctx, fake, sid)) is None
+    assert ctx.api.state(H, sid)["lease"]["host"] == "laptop"
+    assert term.attached[0][0] == ["claude", "attach", sid[:8]]
+    agent.state.close()
+
+
+def test_a_steal_needs_the_name_of_the_host(
+    ctx: Context, fake: FakeClaude, server: Server, tmp_path: Path
+) -> None:
+    agent, agent_fake = other_host(server, tmp_path)
+    sid = synced(agent, agent_fake)
+    agent.api.grant(H, sid, "laptop")
+    term = Terminal("y")
+    assert actions(ctx, fake, term, tmp_path).do(row_of(ctx, fake, sid)) is None
+    assert ctx.api.state(H, sid)["lease"]["host"] == "agent-1"
+    assert term.attached == []
+    agent.state.close()
+
+
+def test_a_stale_copy_needs_a_confirmation(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    run = LocalRun("running", "aaaa1111", 10)
+    row = rows([summary({"state": "held", "host": "agent-1"})], {}, set(), "laptop")[0]
+    row = Row(row.summary, HERE, ATTACH, run, "agent-1")
+    term = Terminal("n")
+    assert actions(ctx, fake, term, tmp_path).do(row) == "cancelled"
+    assert term.attached == []
+
+
+def test_rows_with_no_action_give_a_message(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    s = summary({"state": "held", "host": "laptop"})
+    a = actions(ctx, fake, Terminal(), tmp_path)
+    terminal = Row(s, HERE, TERMINAL, LocalRun("terminal", None, 42))
+    assert "pid 42" in (a.message(terminal) or "")
+    conflicted = Row(s, HERE, CONFLICTED)
+    assert f"hyperspace show {s['session_id']}" in (a.message(conflicted) or "")
+    assert a.do(conflicted) == a.message(conflicted)
+
+
+def test_an_end_of_input_cancels_an_action(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    def eof(question: str) -> str:
+        raise EOFError
+
+    row = Row(summary({"state": "free"}), BRING, BRING_HERE)
+    a = actions(ctx, fake, Terminal(), tmp_path)
+    a.ask = eof
+    assert a.do(row) == "cancelled"
+
+
+# --- The list ----------------------------------------------------------------------
+
+
+class Screen:
+    """A curses window that gives keys from a list."""
+
+    def __init__(self, *keys: int | str) -> None:
+        self.keys = list(keys)
+        self.lines: dict[int, str] = {}
+
+    def getmaxyx(self) -> tuple[int, int]:
+        return 24, 120
+
+    def erase(self) -> None:
+        self.lines = {}
+
+    def clear(self) -> None:
+        self.lines = {}
+
+    def refresh(self) -> None:
+        pass
+
+    def timeout(self, delay: int) -> None:
+        pass
+
+    def clrtoeol(self) -> None:
+        pass
+
+    def addnstr(self, y: int, x: int, text: str, n: int, attr: int = 0) -> None:
+        self.lines[y] = text[:n]
+
+    def getch(self) -> int:
+        key = self.keys.pop(0)
+        assert isinstance(key, int)
+        return key
+
+    def get_wch(self) -> int | str:
+        return self.keys.pop(0)
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.done: list[str] = []
+
+    def message(self, row: Row) -> str | None:
+        return None
+
+    def do(self, row: Row) -> str | None:
+        self.done.append(row.session_id)
+        return "done"
+
+
+@pytest.fixture
+def no_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The curses calls that need a real terminal."""
+    for name in ("curs_set", "set_escdelay", "endwin"):
+        monkeypatch.setattr(curses, name, lambda *_: None)
+
+
+def picker(found: list[Row], recorder: Recorder) -> Picker:
+    return Picker(
+        lambda: found,
+        recorder,  # pyright: ignore[reportArgumentType]
+        lambda s: status_row(s, 0.0, 1800),
+        lambda sid: sid,
+    )
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_the_list_moves_and_acts_on_the_selected_row() -> None:
+    found = rows(
+        [summary({"state": "held", "host": "laptop"}, title=t) for t in ("a", "b")],
+        {},
+        set(),
+        "laptop",
+    )
+    recorder = Recorder()
+    p = picker(found, recorder)
+    shown = attach.ordered(found, p.cells)
+    screen = Screen(curses.KEY_DOWN, 10, ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    assert recorder.done == [shown[1].session_id]
+    assert p.status == "done"
+    assert screen.lines[1] == "This host"
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_the_filter_keeps_the_rows_whose_title_matches() -> None:
+    found = rows(
+        [
+            summary({"state": "held", "host": "laptop"}, title=t)
+            for t in ("Deploy fix", "Review")
+        ],
+        {},
+        set(),
+        "laptop",
+    )
+    recorder = Recorder()
+    p = picker(found, recorder)
+    screen = Screen(ord("/"), "r", "e", "v", "\n", 10, 27, 27)
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    assert [r.title for r in p.visible()] == ["Deploy fix", "Review"]
+    assert recorder.done == [next(r for r in found if r.title == "Review").session_id]

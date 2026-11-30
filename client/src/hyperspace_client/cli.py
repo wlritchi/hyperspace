@@ -20,7 +20,7 @@ from typing import Any, cast
 
 import httpx
 
-from hyperspace_client import backfill, credentials, launcher
+from hyperspace_client import attach, backfill, credentials, launcher
 from hyperspace_client import config as config_mod
 from hyperspace_client.adapters import LocalSession
 from hyperspace_client.adapters.claude_code import ClaudeCode
@@ -88,6 +88,8 @@ TAIL_WINDOW = 512 * 1024
 _RANK = {"ready": 0, "interrupted": 1, "stalled": 1, "working": 2, "waiting": 3}
 # The values of `ls --status`.
 _LS_STATUSES = (*STATUSES, "none")
+# The default of `ls --stalled-after`, in minutes.
+STALLED_AFTER = 30
 # The page size of `ls` with no `--limit`.
 LS_LIMIT = 50
 # The CLI's message for a timeout of a request.
@@ -443,37 +445,41 @@ def _note(summary: SessionSummary) -> str:
     return lines[0][:80] if lines else ""
 
 
+def status_row(
+    s: SessionSummary, now: float, stalled_after: float
+) -> tuple[int, float, list[str]]:
+    """The sort key and the cells of a row of `ls --open`: session, status,
+    where, age, title and note."""
+    state = s["state"]
+    label = status_label(state, now, stalled_after)
+    if state.get("wake_request") is not None:
+        label += ", wake pending"
+    live = state.get("liveness")
+    lease = state["lease"]
+    host = (
+        live["host"]
+        if live is not None and live["state"] == "live"
+        else lease.get("host", "-")
+    )
+    last = state.get("last_append")
+    when = _time(last) if last else 0.0
+    return (
+        _rank(s, label),
+        -when,
+        [
+            s["session_id"],
+            label,
+            f"{host}:{s['metadata'].get('workspace', '-')}",
+            _age(now - when) if last else "-",
+            (s["metadata"].get("title") or "")[:40],
+            _note(s),
+        ],
+    )
+
+
 def _print_status_table(sessions: list[SessionSummary], stalled_after: float) -> None:
     now = time.time()
-    rows: list[tuple[int, float, list[str]]] = []
-    for s in sessions:
-        state = s["state"]
-        label = status_label(state, now, stalled_after)
-        if state.get("wake_request") is not None:
-            label += ", wake pending"
-        live = state.get("liveness")
-        lease = state["lease"]
-        host = (
-            live["host"]
-            if live is not None and live["state"] == "live"
-            else lease.get("host", "-")
-        )
-        last = state.get("last_append")
-        when = _time(last) if last else 0.0
-        rows.append(
-            (
-                _rank(s, label),
-                -when,
-                [
-                    s["session_id"],
-                    label,
-                    f"{host}:{s['metadata'].get('workspace', '-')}",
-                    _age(now - when) if last else "-",
-                    (s["metadata"].get("title") or "")[:40],
-                    _note(s),
-                ],
-            )
-        )
+    rows = [status_row(s, now, stalled_after) for s in sessions]
     rows.sort(key=lambda r: (r[0], r[1]))
     header = ["SESSION", "STATUS", "WHERE", "AGE", "TITLE", "NOTE"]
     _print_table([header] + [r[2] for r in rows])
@@ -905,6 +911,74 @@ def cmd_tail(args: argparse.Namespace, cfg: Config) -> int:
     with Api(url, token) as api:
         print(printable(tail(api, sid, args.n)))
     return 0
+
+
+def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
+    state = State(cfg.state_dir)
+    ctx = _context(cfg, state)
+    adapter = cast(ClaudeCode, ctx.adapter)
+    cwd = str(Path.cwd().resolve())
+    stalled_after = STALLED_AFTER * 60
+    try:
+        ctx.api.require_capability(CAP_SESSION_STATUS)
+        filters: dict[str, str | list[str]] = {"open": "1"}
+        # A session id names the session, also a child session.
+        if (
+            not args.all
+            and not args.session
+            and ctx.api.has_capability(CAP_CHILD_SESSIONS)
+        ):
+            filters["top_level"] = "1"
+
+        def sessions() -> list[SessionSummary]:
+            return list(ctx.api.all_sessions(None, **filters))
+
+        def load() -> list[attach.Row]:
+            return attach.load_rows(state, adapter, cfg.host, sessions)
+
+        def cells(s: SessionSummary) -> attach.Cells:
+            return status_row(s, time.time(), stalled_after)
+
+        actions = attach.Actions(
+            ctx,
+            adapter,
+            launcher.Launcher(
+                ctx,
+                adapter,
+                cfg.claude_bin,
+                cfg.heartbeat_interval,
+                None,
+                claude_args=cfg.launcher_claude_args,
+                max_sessions=cfg.launcher_max_sessions,
+                workspace=cwd,
+            ),
+            cfg.claude_bin,
+            cwd,
+        )
+        if args.session:
+            found = [r for r in load() if r.session_id.startswith(args.session)]
+            if not found:
+                raise Exit(1, f"no open session matches {args.session}")
+            if len(found) > 1:
+                raise Exit(2, f"more than one open session matches {args.session}")
+            message = actions.message(found[0]) or actions.do(found[0])
+            if message:
+                raise Exit(1, message)
+            return 0
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            _print_status_table(sessions(), stalled_after)
+            raise Exit(2, "the list needs a terminal")
+
+        def last_turns(sid: str) -> str:
+            try:
+                return printable(tail(ctx.api, sid, 3))
+            except Exit as exc:
+                return exc.message
+
+        return attach.Picker(load, actions, cells, last_turns).run()
+    finally:
+        ctx.api.close()
+        state.close()
 
 
 def cmd_backfill_status(args: argparse.Namespace, cfg: Config) -> int:
@@ -1362,7 +1436,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--stalled-after",
         type=float,
-        default=30,
+        default=STALLED_AFTER,
         metavar="MINUTES",
         help="show a live working session with no append for this long as stalled",
     )
@@ -1395,6 +1469,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--note", help="one line: why")
     p.add_argument("--by-user", action="store_true")
     p.set_defaults(func=cmd_reopen)
+
+    p = sub.add_parser(
+        "attach",
+        help="list the open sessions, and connect the terminal to one in Claude Code",
+    )
+    p.add_argument("session", nargs="?", help="an open session, or a prefix of its id")
+    p.add_argument("--all", action="store_true", help="also show child sessions")
+    p.set_defaults(func=cmd_attach)
 
     p = sub.add_parser("tail", help="print the last turns of a session")
     p.add_argument("session", nargs="?")
