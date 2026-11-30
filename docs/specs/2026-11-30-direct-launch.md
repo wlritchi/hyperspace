@@ -1,6 +1,6 @@
 # Hyperspace: direct launch on the caller's own host
 
-Status: proposed. Date: 2026-11-30. This spec extends the
+Status: accepted. Date: 2026-11-30. This spec extends the
 [launch spec](2026-11-10-launch.md) and uses its terms, and those of the
 [main spec](2026-10-12-hyperspace.md).
 

@@ -118,6 +118,13 @@ account. A `launch` credential cannot also have `wake`. A host whose
 credentials must stay apart gets no `launch` credential in its account, or its
 launcher turns off `launches`.
 
+A host does not need `launch` to start a session on itself.
+`hyperspace launch` with no `--host` and a credential without `launch` makes a
+direct launch: the command starts `claude --bg` itself, and the new session
+records its parent, but the server keeps no launch record (see the
+[direct launch spec](specs/2026-11-30-direct-launch.md)). `launches = false`
+also stops a direct launch.
+
 ### Credentials from a provisioner
 
 A provisioner (for example, OpenTofu) can make credentials with no step in the
