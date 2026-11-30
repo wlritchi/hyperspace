@@ -36,6 +36,9 @@ CAP_WAKE = "wake"
 # `POST /launch/{harness}` and the routes under it, the `launch` scope, and
 # `launches` in a heartbeat (see the launch spec).
 CAP_LAUNCH = "launch"
+# `origin=` for `GET /sessions`, a column copy of `links.origin`, and `origin`
+# in a launch (see the follow-ups spec).
+CAP_SESSION_ORIGIN = "session-origin"
 CAPABILITIES = [
     CAP_WORKSPACE_UTF8,
     CAP_RESTORE_PRECONDITION,
@@ -45,6 +48,7 @@ CAPABILITIES = [
     CAP_CHILD_SESSIONS,
     CAP_WAKE,
     CAP_LAUNCH,
+    CAP_SESSION_ORIGIN,
 ]
 
 # One request carries at most this much uncompressed file data. The client
@@ -474,11 +478,12 @@ def validate_launch_request(value: dict[str, Any]) -> LaunchRequest:
             )
         _utf8_length(name, "name")
         request["name"] = name
-    parent = value.get("parent")
-    if parent is not None:
-        if not isinstance(parent, str):
-            raise ValidationError("parent must be a string")
-        request["parent"] = validate_session_id(parent)
+    for link in ("parent", "origin"):
+        sid = value.get(link)
+        if sid is not None:
+            if not isinstance(sid, str):
+                raise ValidationError(f"{link} must be a string")
+            request[link] = validate_session_id(sid)
     return cast(LaunchRequest, request)
 
 
@@ -683,7 +688,8 @@ class SessionMetadata(TypedDict, total=False):
     harness_version: str
     record_count: int
     # Links to other sessions, for example {"forked_from": "<sid>"}. A child
-    # session has {"parent": "<sid>"}.
+    # session has {"parent": "<sid>"}. A session that another session started
+    # as a task of its own has {"origin": "<sid>"}.
     links: dict[str, str]
     # The tool that started the session for the work of another session,
     # for example "security-review". Such a session is not top-level, also
@@ -871,6 +877,8 @@ class LaunchRequest(TypedDict):
     name: NotRequired[str]
     # A session of the account. The new session gets it as `links.parent`.
     parent: NotRequired[str]
+    # A session of the account. The new session gets it as `links.origin`.
+    origin: NotRequired[str]
 
 
 class LaunchResponse(TypedDict):
@@ -896,6 +904,7 @@ class Launch(TypedDict):
     effort: NotRequired[str]
     name: NotRequired[str]
     parent: NotRequired[str]
+    origin: NotRequired[str]
     # Only in the launcher's routes, and only while the launch is `pending`
     # or `claimed`.
     prompt: NotRequired[str]

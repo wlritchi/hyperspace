@@ -141,6 +141,7 @@ def test_auth(env: Env) -> None:
             "child-sessions",
             "wake",
             "launch",
+            "session-origin",
         ],
     }
 
