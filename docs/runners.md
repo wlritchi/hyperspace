@@ -118,6 +118,18 @@ runner's workspace, in place of its own supervisor. See "Launcher" in the
    on the runner (`HYPERSPACE_LAUNCHER_MAX_SESSIONS`), so that many wakes at a
    time do not use all of the pod's memory. It logs a warning, and the resume
    waits until a process stops.
+6. At each tick, stops the process of an idle background job with
+   `claude stop <job>`: a `done` session after 2 minutes, and a `ready`
+   session or a session that waits for a message (`waiting`, wake `message`)
+   after 65 minutes (`HYPERSPACE_IDLE_STOP_MINUTES`, 0 turns it off). The idle
+   time starts when the turn of the job ends. While a background task or a
+   Monitor runs, the job is not idle. A session that is `working` or waits
+   with wake `local`, or that has a cron or a scheduled wakeup, never stops.
+   The job stays: a wake resumes it (see "Wakes"). Step 3 resumes only a
+   session that is `working`, or `waiting` with wake `local`. A session that
+   the idle stop stopped has a different status, so only a wake resumes it.
+   The rule is the same on a workstation (see "Idle stop" in the session
+   status spec).
 
 The launcher never stops when no session runs. A runner with no session that
 needs a process runs only the launcher.

@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -284,3 +285,90 @@ def test_notices_skip_a_subagent(cfg: Config) -> None:
     main = {"hook_event_name": "PostToolUse", "transcript_path": TRANSCRIPT}
     out = json.loads(notices(main, cfg))
     assert out["hookSpecificOutput"]["additionalContext"] == "[hyperspace] marked done"
+
+
+def _timers(cfg: Config) -> list[str]:
+    state = State(cfg.state_dir)
+    try:
+        return state.timers("claude-code", SID, time.time())
+    finally:
+        state.close()
+
+
+def test_post_tool_use_records_crons_and_wakeups(cfg: Config) -> None:
+    run(
+        cfg,
+        hook_event_name="PostToolUse",
+        tool_name="CronCreate",
+        tool_input={"cron": "17,47 * * * *", "prompt": "tick"},
+        tool_response={"id": "7aaf9d08", "recurring": True},
+    )
+    run(
+        cfg,
+        hook_event_name="PostToolUse",
+        tool_name="ScheduleWakeup",
+        tool_input={"delaySeconds": 1200, "prompt": "again"},
+    )
+    assert _timers(cfg) == ["cron:7aaf9d08", "wakeup"]
+    # A failed tool call records nothing.
+    run(
+        cfg,
+        hook_event_name="PostToolUseFailure",
+        tool_name="CronCreate",
+        tool_response={"id": "bbbb0000"},
+    )
+    assert _timers(cfg) == ["cron:7aaf9d08", "wakeup"]
+    run(
+        cfg,
+        hook_event_name="PostToolUse",
+        tool_name="CronDelete",
+        tool_input={"id": "7aaf9d08"},
+    )
+    run(
+        cfg,
+        hook_event_name="PostToolUse",
+        tool_name="ScheduleWakeup",
+        tool_input={"stop": True},
+    )
+    assert _timers(cfg) == []
+
+
+def test_a_wakeup_record_ends_after_its_fire_time(cfg: Config) -> None:
+    run(
+        cfg,
+        hook_event_name="PostToolUse",
+        tool_name="ScheduleWakeup",
+        tool_input={"delaySeconds": 99999},
+    )
+    state = State(cfg.state_dir)
+    try:
+        now = time.time()
+        # The delay is at most one hour, and the record has a margin.
+        assert state.timers("claude-code", SID, now + 3600) == ["wakeup"]
+        assert state.timers("claude-code", SID, now + 3600 + 600) == []
+    finally:
+        state.close()
+
+
+@pytest.mark.parametrize(
+    ("event", "fields", "kept"),
+    [
+        ("SessionEnd", {"reason": "other"}, False),
+        ("SessionEnd", {"reason": "clear"}, True),
+        ("SessionStart", {"source": "startup"}, False),
+        ("SessionStart", {"source": "resume"}, False),
+        ("SessionStart", {"source": "compact"}, True),
+        ("SessionStart", {"source": "clear"}, True),
+    ],
+)
+def test_a_new_or_ended_process_has_no_timers(
+    cfg: Config, event: str, fields: dict[str, str], kept: bool
+) -> None:
+    run(
+        cfg,
+        hook_event_name="PostToolUse",
+        tool_name="CronCreate",
+        tool_response={"id": "7aaf9d08"},
+    )
+    run(cfg, hook_event_name=event, **fields)
+    assert _timers(cfg) == (["cron:7aaf9d08"] if kept else [])

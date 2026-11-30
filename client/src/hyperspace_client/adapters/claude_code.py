@@ -98,6 +98,73 @@ class JobStart:
         return self.state == "failed"
 
 
+@dataclass(frozen=True)
+class TimerChange:
+    """A cron or a scheduled wakeup that a tool call made or removed in the
+    Claude Code process of a session (see `timer_change`)."""
+
+    timer: str
+    # True if the tool call made the timer, False if it removed it.
+    add: bool
+    # The end of the record, in seconds since the epoch; None: no end.
+    until: float | None = None
+
+
+# Claude Code 2.1.301 clamps the delay of ScheduleWakeup to this range.
+_WAKEUP_DELAY = (60.0, 3600.0)
+# A wakeup fires when the session is idle, so it can fire a short time after
+# its delay.
+_WAKEUP_SLACK = 300.0
+# The text result of CronCreate, for example "Scheduled recurring job
+# 7aaf9d08 (17,47 * * * *). ...".
+_CRON_JOB = re.compile(r"\bjob ([A-Za-z0-9_-]+)")
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def timer_change(payload: Mapping[str, Any], now: float) -> TimerChange | None:
+    """The timer that the tool call of a PostToolUse payload made or removed,
+    or None. A cron of CronCreate stays until CronDelete or the end of the
+    process. A wakeup of ScheduleWakeup fires once, so its record ends a
+    short time after its fire time. Claude Code 2.1.301 gives the job id of
+    CronCreate in `id` of the tool result."""
+    tool = payload.get("tool_name")
+    raw_input = payload.get("tool_input")
+    tool_input: Mapping[str, Any] = (
+        cast(Mapping[str, Any], raw_input) if isinstance(raw_input, dict) else {}
+    )
+    if tool == "CronCreate":
+        response = payload.get("tool_response")
+        cron: object = None
+        if isinstance(response, dict):
+            cron = cast(dict[str, Any], response).get("id")
+        elif isinstance(response, str):
+            match = _CRON_JOB.search(response)
+            cron = match[1] if match else None
+        if not isinstance(cron, str) or not cron:
+            # A record that CronDelete cannot remove is better than no
+            # record: it ends with the process.
+            cron = f"?{payload.get('tool_use_id') or now}"
+        return TimerChange(f"cron:{cron}", add=True)
+    if tool == "CronDelete":
+        cron = tool_input.get("id")
+        if isinstance(cron, str) and cron:
+            return TimerChange(f"cron:{cron}", add=False)
+        return None
+    if tool == "ScheduleWakeup":
+        if tool_input.get("stop") is True:
+            return TimerChange("wakeup", add=False)
+        low, high = _WAKEUP_DELAY
+        delay = _number(tool_input.get("delaySeconds"))
+        delay = high if delay is None else min(max(delay, low), high)
+        return TimerChange("wakeup", add=True, until=now + delay + _WAKEUP_SLACK)
+    return None
+
+
 # A job directory name that cannot be read as an option.
 _JOB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
@@ -1107,6 +1174,29 @@ class ClaudeCode:
             ):
                 found.append(path)
         return found
+
+    def attached(self, names: Collection[str]) -> bool:
+        """True if a `claude attach` client of the job runs in this pid
+        domain: a process whose command line has `attach` and then one of
+        `names` (the job name or a session id of the job). Claude Code 2.1.301
+        records an attached client nowhere else. Off Linux, the client cannot
+        read the command lines, and an attached client cannot be excluded."""
+        if sys.platform != "linux":
+            return True
+        try:
+            pids = [p for p in os.listdir("/proc") if p.isdigit()]
+        except OSError:
+            return True
+        wanted = set(names)
+        for pid in pids:
+            try:
+                args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            for i, arg in enumerate(args[:-1]):
+                if arg == b"attach" and args[i + 1].decode(errors="replace") in wanted:
+                    return True
+        return False
 
     def idle_since(self, session_id: str) -> tuple[str, float] | None:
         """The job name of the session's own live background process, and the

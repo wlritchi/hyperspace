@@ -1272,6 +1272,7 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                     launches=cfg.launches,
                     claude_args=cfg.launcher_claude_args,
                     max_sessions=cfg.launcher_max_sessions,
+                    idle_stop=cfg.idle_stop_minutes * 60.0,
                     workspace=str(Path.cwd().resolve()),
                 ).run()
             finally:

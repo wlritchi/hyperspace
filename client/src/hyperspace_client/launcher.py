@@ -2,9 +2,11 @@
 
 See "Launcher" in the session status spec. In workstation mode, the
 SessionStart hook starts the launcher, and the launcher stops when no session
-has run for a time. At each tick it sends the host's heartbeat and closes the
-background jobs of `done` sessions. In runner mode, it also restores the
-sessions whose lease the host holds, and resumes those that need a process.
+has run for a time. At each tick it sends the host's heartbeat, stops the
+idle processes of background jobs (see "Idle stop" in the follow-ups spec),
+and closes the background jobs of `done` sessions. In runner mode, it also
+restores the sessions whose lease the host holds, and resumes those that need
+a process.
 """
 
 from __future__ import annotations
@@ -64,6 +66,11 @@ RECHECK = 900.0
 CLOSE_WAIT = 300.0
 # The process of a `done` session stops when its turn ended this long ago.
 IDLE_STOP = 120.0
+# The default idle time before the process of a `ready` session, or of a
+# session that waits for a message, stops. It is more than the one hour of
+# the prompt cache of Claude Code, so a later resume costs no more than a
+# continued session.
+IDLE_STOP_OPEN = 65 * 60.0
 _POLL = 1.0
 # The first message of a session that a runner resumes, by its status.
 RESUME_WORKING = (
@@ -644,6 +651,9 @@ class Launcher:
     # No resume while this many Claude Code processes run on the host, so
     # that many wakes at a time do not use all the memory of a runner.
     max_sessions: int = MAX_SESSIONS
+    # Seconds of idle time before the process of a `ready` session, or of a
+    # session that waits for a message, stops; 0: never.
+    idle_stop: float = IDLE_STOP_OPEN
     # The workspace for a held session that has no workspace of its own.
     workspace: str = ""
     run_claude: BgRunner = run_bg
@@ -657,10 +667,10 @@ class Launcher:
     _checked: dict[str, tuple[float, float]] = field(
         default_factory=dict[str, tuple[float, float]]
     )
-    # Job name to (end of its idle turn, time of the last check), for the
-    # live jobs that `stop_idle` checked.
-    _idle_checked: dict[str, tuple[float, float]] = field(
-        default_factory=dict[str, tuple[float, float]]
+    # Job name to (end of its idle turn, time of the last check, idle time
+    # before a stop or None), for the live jobs that `stop_idle` checked.
+    _idle_checked: dict[str, tuple[float, float, float | None]] = field(
+        default_factory=dict[str, tuple[float, float, float | None]]
     )
     # Session id to the times of its recent resumes.
     _resumes: dict[str, deque[float]] = field(default_factory=dict[str, deque[float]])
@@ -727,9 +737,15 @@ class Launcher:
                 continue
             if job.session_id in live:
                 forget_recheck(state, adapter, job.short)
-                if self.runner:
-                    self.stop_idle(job, job.session_id)
+                self.stop_idle(job, job.session_id)
                 continue
+            # The timers of a process stop with it. The SessionEnd hook
+            # removes their records, but it does not run after a kill. `live`
+            # is from the start of the tick, so read the registry again.
+            if state.timers(
+                adapter.harness, job.session_id, float("-inf")
+            ) and not adapter.is_running(job.session_id):
+                state.drop_timers(adapter.harness, job.session_id)
             if job.short in kept and not kept[job.short].get("recheck"):
                 continue
             seen = self._checked.get(job.short)
@@ -745,37 +761,58 @@ class Launcher:
                 if current is not None:
                     self._checked[job.short] = (current.mtime, now)
 
+    def acts_on_wakes(self) -> bool:
+        """True if this launcher resumes a session for a wake request."""
+        return (self.runner or self.stay) and self.ctx.api.has_capability(CAP_WAKE)
+
     def stop_idle(self, job: Job, sid: str) -> None:
-        """In runner mode, stop the process of a `done` session when its turn
-        ended at least `IDLE_STOP` ago. A message to the session then takes
-        the wake path, and the server refuses it, so that the sender gets a
-        bounce. The sweep closes the job after its process stops. Not on a
-        workstation, where a user can be attached to the job."""
+        """Stop the process of the session's background job when the job is
+        idle for the time that the session's status gives (`stop_after`). A
+        job whose process runs a task or a Monitor is not idle. A job with
+        an attached client, or whose process has a cron or a wakeup, does not
+        stop. The job stays: an attach or a wake starts it again. A message
+        to the session takes the wake path, and for a `done` session the
+        server refuses it, so that the sender gets a bounce. The sweep closes
+        the job of a `done` session after its process stops."""
         idle = self.adapter.idle_since(sid)
         if idle is None or idle[0] != job.short:
             return
-        if self.wall() - idle[1] < IDLE_STOP:
+        idle_for = self.wall() - idle[1]
+        if idle_for < IDLE_STOP:
             return
         # One check of the server for each idle period, and again after
-        # RECHECK, because a `done` can come later from another host.
+        # RECHECK, because the status can change on another host. Between
+        # the checks, the last status gives the time of the stop.
         now = self.clock()
         seen = self._idle_checked.get(job.short)
-        if seen is not None and seen[0] == idle[1] and now - seen[1] < RECHECK:
+        if (
+            seen is not None
+            and seen[0] == idle[1]
+            and now - seen[1] < RECHECK
+            and (seen[2] is None or idle_for < seen[2])
+        ):
             return
-        self._idle_checked[job.short] = (idle[1], now)
         harness = self.adapter.harness
+        if self.ctx.state.timers(harness, sid, self.wall()):
+            return
+        if self.adapter.attached({job.short, job.own_id, sid}):
+            return
         with self.ctx.state.try_lock(harness, sid) as locked:
+            if not locked:
+                return
             try:
-                if not locked or not _done(self.ctx, harness, sid):
-                    return
+                after = self.stop_after(sid)
             except NotFound:
+                after = None
+            self._idle_checked[job.short] = (idle[1], now, after)
+            if after is None or idle_for < after:
                 return
             # A new turn can start while the server answers.
             if self.adapter.idle_since(sid) != idle:
                 return
             code, output = self.run_rm([self.claude, "stop", job.short])
         if code == 0:
-            log.info("%s: stopped the idle job %s of a done session", sid, job.short)
+            log.info("%s: stopped the idle job %s", sid, job.short)
         else:
             log.warning(
                 "%s: claude stop %s exited with status %d: %s",
@@ -784,6 +821,34 @@ class Launcher:
                 code,
                 clean_note(output) or "no output",
             )
+
+    def stop_after(self, sid: str) -> float | None:
+        """The idle time after which the process of the session stops, from
+        its status on the server, or None if it does not stop. A session that
+        waits for a message stops only if this launcher acts on wakes, because
+        only a wake starts it again. A status write that waits in the queue is
+        newer than the server's status, so the process stays while it is not
+        `done`."""
+        harness = self.adapter.harness
+        if queued_reopen(self.ctx.state, harness, sid):
+            return None
+        event = self.ctx.api.state(harness, sid).get("status")
+        if event is None:
+            return None
+        status = event["status"]
+        if status == "done":
+            return IDLE_STOP
+        if self.idle_stop <= 0:
+            return None
+        if status == "ready":
+            return self.idle_stop
+        if (
+            status == "waiting"
+            and event.get("wake") == "message"
+            and self.acts_on_wakes()
+        ):
+            return self.idle_stop
+        return None
 
     def resume_held(self, live: list[str]) -> None:
         """Resume the sessions whose lease this host holds and that need a
@@ -1296,7 +1361,7 @@ class Launcher:
                 self.before_tick()
             # Send the heartbeat before the resumes, so that a stale `live`
             # from before a restart clears.
-            wakes = (self.runner or self.stay) and self.ctx.api.has_capability(CAP_WAKE)
+            wakes = self.acts_on_wakes()
             acts = (self.runner or self.stay) and self.ctx.api.has_capability(
                 CAP_LAUNCH
             )

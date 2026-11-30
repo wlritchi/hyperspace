@@ -6,9 +6,10 @@ client. See "Plugin" in the spec.
 
 | Event                      | Action                                        |
 | -------------------------- | --------------------------------------------- |
-| SessionStart               | Print notices (no network); start a checkpoint, the launcher if it does not run, and a sweep at most once an hour; at a start or resume, these can read the keyring |
+| SessionStart               | Print notices (no network); start a checkpoint, the launcher if it does not run, and a sweep at most once an hour; at a start or resume, these can read the keyring, and the timer records go away |
 | UserPromptSubmit           | Start a checkpoint; at the first prompt after a resume, print a block decision if the session lives elsewhere |
-| SessionEnd                 | Start a checkpoint with no wait; for a `done` background job, start the close of the job |
+| PostToolUse                | Start a checkpoint; record a cron or a scheduled wakeup that the tool made or removed |
+| SessionEnd                 | Start a checkpoint with no wait; for a `done` background job, start the close of the job; remove the timer records |
 | Other events in `CHECKPOINT_EVENTS` | Start a checkpoint                   |
 | Any other event            | Nothing                                       |
 
@@ -30,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +39,7 @@ import httpx
 
 from hyperspace_client import launcher
 from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.claude_code import ClaudeCode
+from hyperspace_client.adapters.claude_code import ClaudeCode, timer_change
 from hyperspace_client.api import Api, ApiError
 from hyperspace_client.config import Config, ConfigError
 from hyperspace_client.notices import (
@@ -111,6 +113,8 @@ def handle(
             )
         finally:
             state.close()
+    if event in ("PostToolUse", "SessionStart", "SessionEnd"):
+        _record_timers(cfg, session, event, payload, known)
     transcript = str(session.transcript)
     if event in STATUS_EVENTS and known:
         try:
@@ -227,6 +231,42 @@ def _resolve(
     if not found:
         return None
     return LocalSession(session.harness, sid, max(found, key=mtime))
+
+
+def _record_timers(
+    cfg: Config,
+    session: LocalSession,
+    event: str,
+    payload: dict[str, Any],
+    known: bool,
+) -> None:
+    """Keep the records of the crons and wakeups in the session's process,
+    for the idle stop of the launcher (Claude Code shows no cron in its
+    registry). A new process, or a process that ends, has no timers. A
+    `/clear` ends the conversation, not the process."""
+    if event == "PostToolUse":
+        change = timer_change(payload, time.time()) if known else None
+        if change is None:
+            return
+    elif event == "SessionStart":
+        if _str(payload, "source") not in UNLOCK_SOURCES:
+            return
+        change = None
+    elif _str(payload, "reason") == "clear":
+        return
+    else:
+        change = None
+    state = State(cfg.state_dir)
+    try:
+        harness, sid = session.harness, session.session_id
+        if change is None:
+            state.drop_timers(harness, sid)
+        elif change.add:
+            state.add_timer(harness, sid, change.timer, change.until)
+        else:
+            state.drop_timer(harness, sid, change.timer)
+    finally:
+        state.close()
 
 
 def _close_if_done(cfg: Config, adapter: ClaudeCode, start: launcher.Detach) -> None:

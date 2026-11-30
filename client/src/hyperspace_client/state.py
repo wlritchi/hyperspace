@@ -760,6 +760,48 @@ class State:
                     (harness, session_id, created),
                 )
 
+    # --- Timers -------------------------------------------------------------------
+
+    @staticmethod
+    def _timer_prefix(harness: str, session_id: str) -> str:
+        return f"timer:{harness}:{session_id}:"
+
+    def add_timer(
+        self, harness: str, session_id: str, timer: str, until: float | None
+    ) -> None:
+        """Record a cron or a scheduled wakeup in the process of a session.
+        With `until` (seconds since the epoch), the record ends then."""
+        key = self._timer_prefix(harness, session_id) + timer
+        self.put(key, json.dumps({"until": until}))
+
+    def drop_timer(self, harness: str, session_id: str, timer: str) -> None:
+        self.delete(self._timer_prefix(harness, session_id) + timer)
+
+    def drop_timers(self, harness: str, session_id: str) -> None:
+        """Remove the timer records of a session whose process stopped."""
+        prefix = self._timer_prefix(harness, session_id)
+        with self._db:
+            self._db.execute(
+                "DELETE FROM kv WHERE substr(key, 1, ?) = ?", (len(prefix), prefix)
+            )
+
+    def timers(self, harness: str, session_id: str, now: float) -> list[str]:
+        """The timers of a session that did not end at `now`."""
+        prefix = self._timer_prefix(harness, session_id)
+        rows = self._db.execute(
+            "SELECT key, value FROM kv WHERE substr(key, 1, ?) = ?",
+            (len(prefix), prefix),
+        ).fetchall()
+        found: list[str] = []
+        for key, value in rows:
+            try:
+                until = json.loads(value).get("until")
+            except (ValueError, AttributeError):
+                until = None
+            if not isinstance(until, int | float) or until > now:
+                found.append(str(key)[len(prefix) :])
+        return sorted(found)
+
     # --- Key-value ---------------------------------------------------------------
 
     def get(self, key: str) -> str | None:

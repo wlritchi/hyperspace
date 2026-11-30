@@ -251,6 +251,7 @@ The adapter maps harness events to status writes. For Claude Code:
 | SessionStart with `source: startup` and `HYPERSPACE_LAUNCH`                                                            | Save `links.launch` and `links.parent` from the environment marker. The next sync links the launch.                                                                                                 |
 | SessionStart with `source: resume`                                                                                     | No write. A resume alone does not reopen a `done` session (U5).                                                                                                                                     |
 | SessionEnd                                                                                                             | No write. Liveness records that the process stopped.                                                                                                                                                |
+| PostToolUse for CronCreate, CronDelete or ScheduleWakeup                                                               | No write. Record or remove a timer of the process (see "Idle stop").                                                                                                                                |
 
 A question or a permission prompt after a declaration still writes `ready`,
 reason `asked`, because the session needs the user while the prompt shows. The
@@ -473,17 +474,11 @@ stop. The Claude Code daemon stops an idle job after a grace period if no
 terminal is attached and no task runs. The client must not stop its own job at
 the end of a turn, because the user can be attached.
 
-A runner is different: a user is almost never attached, and a `done` job can
-keep its process for a long time, for example while a task or a channel plugin
-runs. While the process runs, messages reach the session and do not bounce.
-Thus the launcher in runner mode runs `claude stop <job>` for a live job whose
-session is `done` and beyond doubt, when Claude Code shows the job's process
-as idle for `IDLE_STOP` (2 minutes). The live-session registry record of the
-process gives this: `status` is `idle`, and `statusUpdatedAt` is the end of
-the turn (Claude Code 2.1.301). The launcher asks the server for the status
-once for each idle period, and again every 15 minutes, because a `done` can
-come from another host. It holds the session's sync lock, and it reads the
-record again just before the stop. Then the sweep closes the job as usual.
+A `done` job can keep its process for a long time, for example while a task or
+a channel plugin runs. While the process runs, messages reach the session and
+do not bounce. Thus the launcher stops the idle process of a `done` session
+after `IDLE_STOP` (2 minutes), with the rules of "Idle stop". Then the sweep
+closes the job as usual.
 
 Two triggers do step 4:
 
@@ -532,6 +527,54 @@ state, for example a job of the older shape that writes the session that the
 user sent to the background, or a job that `claude --bg --resume <sid>`
 started under a new id.
 
+## Idle stop
+
+The launcher stops the processes of idle background jobs, in both modes, with
+the rule of "Idle stop" in the [follow-ups spec](2026-11-30-followups.md). It
+looks at each live background job at each sweep, and never at a foreground
+session. The live-session registry record of the process gives the idle time:
+`status` is `idle`, and `statusUpdatedAt` is the end of the turn (Claude Code
+2.1.301). While a task or a Monitor runs, `status` is `shell`, so the job is
+not idle.
+
+| Status                    | The launcher stops the process when                                       |
+| ------------------------- | ------------------------------------------------------------------------- |
+| `done`                    | The job is idle for `IDLE_STOP` (2 minutes).                              |
+| `ready`                   | The job is idle for `idle_stop_minutes`.                                  |
+| `waiting`, wake `message` | The job is idle for `idle_stop_minutes`, and this launcher acts on wakes. |
+| `waiting`, wake `local`   | Never.                                                                    |
+| `working`, or no status   | Never.                                                                    |
+
+`idle_stop_minutes` is 65 by default, and 0 turns off the stops of `ready` and
+`waiting` sessions. A launcher acts on wakes in runner mode and with `--stay`.
+A status write that waits in the local queue and is not `done` keeps the
+process.
+
+The launcher asks the server for the status once for each idle period, and
+again every 15 minutes, because the status can change on another host. Between
+the reads, the last status gives the time of the stop. When the idle time
+reaches that time, the launcher holds the session's sync lock, reads the
+status again, and reads the registry record again. Then it runs
+`claude stop <job>`. The job stays: `hyperspace attach` starts it again, and
+so does a wake.
+
+The launcher does not stop:
+
+- A job that has a `claude attach` client: a process in the same pid domain
+  whose command line has `attach` and then the job name or a session id of the
+  job. `hyperspace attach` runs `claude attach`, so this includes it. An
+  attach from the list of `claude agents` has no such process. Off Linux, the
+  launcher cannot read the command lines, and it does not stop a job.
+- A session with a timer record. Claude Code shows no cron in its registry, so
+  the hooks keep the timers of each process in local state. The PostToolUse
+  hook records a CronCreate by the job id in its result, and removes it for a
+  CronDelete of that id. It records a ScheduleWakeup, and removes it for a
+  ScheduleWakeup with `stop: true`. A wakeup fires once, at most one hour
+  later, so its record ends 5 minutes after its fire time. A SessionStart with
+  `source: startup` or `resume` (a new process), a SessionEnd that is not a
+  `/clear`, and a sweep that finds the job not live remove all records of the
+  session.
+
 ## Launcher
 
 `hyperspace launcher` is a long-running process, one for each host. It
@@ -540,6 +583,7 @@ for later work that starts sessions on a host with no user action, for example
 agent-initiated teleport (main spec, "Later"). It:
 
 - sends the heartbeat;
+- stops the processes of idle background jobs (see "Idle stop");
 - closes `done` jobs (see "Closing a done session");
 - resumes sessions that need a process (runner mode only);
 - resumes a held session that has a pending wake request (see the
@@ -695,9 +739,9 @@ for each resume that it does, on each host kind and in each launcher mode
 A `done` session that is still live (its process did not stop yet) gets
 messages directly, through its relay, and no bounce. A message does not reopen
 the session (U5): the turn that the message starts does not change the status.
-On a runner, the launcher stops the process when the session is `done` and its
-turn ended `IDLE_STOP` (2 minutes) ago (see "Closing a done session"). Later
-messages then take the wake path and bounce.
+The launcher stops the process when the session is `done` and its turn ended
+`IDLE_STOP` (2 minutes) ago (see "Idle stop"). Later messages then take the
+wake path and bounce.
 
 ## Overview
 

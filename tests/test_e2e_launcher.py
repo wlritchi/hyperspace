@@ -13,10 +13,11 @@ import os
 import shlex
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,7 +27,12 @@ import pytest
 from _hs import FakeClaude, Server, make_server, prompt, text_reply
 from hyperspace_client import launcher as launcher_mod
 from hyperspace_client.adapters import claude_code as claude_code_mod
-from hyperspace_client.adapters.claude_code import ClaudeCode, ContinuedFrom
+from hyperspace_client.adapters.claude_code import (
+    ClaudeCode,
+    ContinuedFrom,
+    TimerChange,
+    timer_change,
+)
 from hyperspace_client.api import Api, ApiError
 from hyperspace_client.backfill import Runner, RunResult
 from hyperspace_client.cli import (
@@ -40,6 +46,7 @@ from hyperspace_client.hooks import handle
 from hyperspace_client.launcher import (
     FOREIGN_LAUNCH,
     IDLE_STOP,
+    IDLE_STOP_OPEN,
     MAX_RESUMES,
     RECHECK,
     RESUME_WAITING,
@@ -81,9 +88,14 @@ class Host(ClaudeCode):
         self.live: list[str] = []
         # Session id to (job name, end of its turn) of an idle process.
         self.idle: dict[str, tuple[str, float]] = {}
+        # The job names and session ids of `claude attach` clients.
+        self.clients: set[str] = set()
 
     def idle_since(self, session_id: str) -> tuple[str, float] | None:
         return self.idle.get(session_id)
+
+    def attached(self, names: Collection[str]) -> bool:
+        return bool(self.clients & set(names))
 
     def live_processes(
         self, continued_from: ContinuedFrom | None = None
@@ -360,7 +372,7 @@ def test_the_sweep_stops_the_idle_job_of_a_done_session(
     assert rm.calls[1:] == [["claude", "rm", "aa"]]
 
 
-def test_a_workstation_does_not_stop_an_idle_done_job(
+def test_a_workstation_stops_an_idle_done_job(
     ctx: Context, fake: FakeClaude, host: Host
 ) -> None:
     sid = session(ctx, fake)
@@ -370,7 +382,218 @@ def test_a_workstation_does_not_stop_an_idle_done_job(
     host.idle[sid] = ("aa", 0.0)
     rm = Rm(ctx)
     launcher(ctx, host, rm, Clock(), wall=lambda: IDLE_STOP).sweep(host.live)
+    assert rm.calls == [["claude", "stop", "aa"]]
+
+
+MODES: dict[str, dict[str, bool]] = {
+    "runner": {"runner": True},
+    "stay": {"stay": True},
+    "workstation": {},
+}
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    ("status", "extra", "stops"),
+    [
+        ("ready", {"reason": "idle"}, {"runner", "stay", "workstation"}),
+        ("waiting", {"wake": "message"}, {"runner", "stay"}),
+        ("waiting", {"wake": "local"}, set[str]()),
+        ("working", {}, set[str]()),
+        (None, {}, set[str]()),
+    ],
+)
+def test_the_idle_stop_follows_the_status(
+    ctx: Context,
+    fake: FakeClaude,
+    host: Host,
+    mode: str,
+    status: str | None,
+    extra: dict[str, str],
+    stops: set[str],
+) -> None:
+    sid = session(ctx, fake)
+    if status is not None:
+        set_status(ctx, sid, status, **extra)
+    job(fake, "aa", sid)
+    host.live = [sid]
+    host.idle[sid] = ("aa", 0.0)
+    clock = Clock()
+    rm = Rm(ctx)
+    run = launcher(ctx, host, rm, clock, wall=lambda: clock.t, **MODES[mode])
+    clock.t = IDLE_STOP_OPEN - 1
+    run.sweep(host.live)
     assert rm.calls == []
+    clock.t = IDLE_STOP_OPEN
+    run.sweep(host.live)
+    assert rm.calls == ([["claude", "stop", "aa"]] if mode in stops else [])
+
+
+def test_the_idle_stop_reads_the_status_once_for_each_period(
+    ctx: Context, fake: FakeClaude, host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = session(ctx, fake)
+    set_status(ctx, sid, "ready", reason="idle")
+    job(fake, "aa", sid)
+    host.live = [sid]
+    host.idle[sid] = ("aa", 0.0)
+    reads: list[str] = []
+    original = ctx.api.state
+
+    def counted(harness: str, session_id: str) -> SessionStateBody:
+        reads.append(session_id)
+        return original(harness, session_id)
+
+    monkeypatch.setattr(ctx.api, "state", counted)
+    clock = Clock()
+    rm = Rm(ctx)
+    run = launcher(ctx, host, rm, clock, wall=lambda: clock.t)
+    # No read before IDLE_STOP, one read at IDLE_STOP, and one each RECHECK.
+    while clock.t < IDLE_STOP_OPEN - 60:
+        run.sweep(host.live)
+        clock.t += 60
+    expected = 1 + int((IDLE_STOP_OPEN - 60 - IDLE_STOP) // RECHECK)
+    assert len(reads) == expected
+    assert rm.calls == []
+    # At the idle time of `ready`, the launcher reads the status again before
+    # the stop. The status changed on another host, so the process stays.
+    set_status(ctx, sid, "waiting", wake="local")
+    before = len(reads)
+    clock.t = IDLE_STOP_OPEN
+    run.sweep(host.live)
+    assert len(reads) == before + 1
+    assert rm.calls == []
+    # A new turn starts a new idle period.
+    set_status(ctx, sid, "ready", reason="idle")
+    host.idle[sid] = ("aa", clock.t)
+    clock.t += IDLE_STOP_OPEN
+    run.sweep(host.live)
+    assert rm.calls == [["claude", "stop", "aa"]]
+
+
+def test_idle_stop_minutes_zero_stops_only_done_sessions(
+    ctx: Context, fake: FakeClaude, host: Host
+) -> None:
+    ready, waiting, done = (session(ctx, fake) for _ in range(3))
+    set_status(ctx, ready, "ready", reason="idle")
+    set_status(ctx, waiting, "waiting", wake="message")
+    mark(ctx, done, "done")
+    for short, sid in (("aa", ready), ("bb", waiting), ("cc", done)):
+        job(fake, short, sid)
+        host.idle[sid] = (short, 0.0)
+    host.live = [ready, waiting, done]
+    rm = Rm(ctx)
+    run = launcher(
+        ctx, host, rm, Clock(), runner=True, idle_stop=0, wall=lambda: 86400.0
+    )
+    run.sweep(host.live)
+    assert rm.calls == [["claude", "stop", "cc"]]
+
+
+def test_the_idle_stop_keeps_a_job_with_an_attached_client(
+    ctx: Context, fake: FakeClaude, host: Host
+) -> None:
+    sid = session(ctx, fake)
+    mark(ctx, sid, "done")
+    job(fake, "aa", sid)
+    host.live = [sid]
+    host.idle[sid] = ("aa", 0.0)
+    host.clients = {"aa"}
+    rm = Rm(ctx)
+    run = launcher(ctx, host, rm, Clock(), wall=lambda: IDLE_STOP)
+    run.sweep(host.live)
+    assert rm.calls == []
+    # The client detached.
+    host.clients = set()
+    run.sweep(host.live)
+    assert rm.calls == [["claude", "stop", "aa"]]
+
+
+def test_the_idle_stop_keeps_a_session_with_a_timer(
+    ctx: Context, fake: FakeClaude, host: Host
+) -> None:
+    sid = session(ctx, fake)
+    set_status(ctx, sid, "ready", reason="idle")
+    job(fake, "aa", sid)
+    host.live = [sid]
+    host.idle[sid] = ("aa", 0.0)
+    now = IDLE_STOP_OPEN
+    ctx.state.add_timer(HARNESS, sid, "cron:7aaf9d08", None)
+    ctx.state.add_timer(HARNESS, sid, "wakeup", now - 1)
+    rm = Rm(ctx)
+    run = launcher(ctx, host, rm, Clock(), runner=True, wall=lambda: now)
+    run.sweep(host.live)
+    assert rm.calls == []
+    # CronDelete removed the cron. The wakeup record ended.
+    ctx.state.drop_timer(HARNESS, sid, "cron:7aaf9d08")
+    run.sweep(host.live)
+    assert rm.calls == [["claude", "stop", "aa"]]
+
+
+def test_the_sweep_drops_the_timers_of_a_stopped_process(
+    ctx: Context, fake: FakeClaude, host: Host
+) -> None:
+    sid = session(ctx, fake)
+    set_status(ctx, sid, "ready", reason="idle")
+    job(fake, "aa", sid)
+    ctx.state.add_timer(HARNESS, sid, "cron:7aaf9d08", None)
+    run = launcher(ctx, host, Rm(ctx), Clock())
+    host.live = [sid]
+    run.sweep(host.live)
+    assert ctx.state.timers(HARNESS, sid, 0.0) == ["cron:7aaf9d08"]
+    host.live = []
+    run.sweep(host.live)
+    assert ctx.state.timers(HARNESS, sid, 0.0) == []
+
+
+def test_the_idle_stop_keeps_a_session_with_a_queued_reopen(
+    ctx: Context, fake: FakeClaude, host: Host
+) -> None:
+    sid = session(ctx, fake)
+    set_status(ctx, sid, "ready", reason="idle")
+    seq = state(ctx, sid)["status"]["seq"]
+    ctx.state.want_status(
+        HARNESS,
+        sid,
+        {
+            "status": "working",
+            "source_kind": "hook",
+            "explicit": False,
+            "base_seq": seq,
+        },
+    )
+    job(fake, "aa", sid)
+    host.live = [sid]
+    host.idle[sid] = ("aa", 0.0)
+    rm = Rm(ctx)
+    run = launcher(ctx, host, rm, Clock(), runner=True, wall=lambda: IDLE_STOP_OPEN)
+    run.sweep(host.live)
+    assert rm.calls == []
+
+
+def test_a_runner_does_not_resume_a_session_that_the_idle_stop_stopped(
+    ctx: Context, fake: FakeClaude, host: Host, tmp_path: Path
+) -> None:
+    ready = held_session(ctx, fake, tmp_path / "ws")
+    message = held_session(ctx, fake, tmp_path / "ws")
+    set_status(ctx, ready, "ready", reason="idle")
+    set_status(ctx, message, "waiting", wake="message")
+    for short, sid in (("aa", ready), ("bb", message)):
+        job(fake, short, sid)
+        host.idle[sid] = (short, 0.0)
+    host.live = [ready, message]
+    bg = Bg()
+    clock = Clock()
+    run = runner(ctx, host, bg, clock, wall=lambda: IDLE_STOP_OPEN)
+    run.tick()
+    stops = [argv for argv in cast(Rm, run.run_rm).calls if argv[1] == "stop"]
+    assert stops == [["claude", "stop", "aa"], ["claude", "stop", "bb"]]
+    # The processes stopped. The next ticks resume neither session.
+    host.live, host.idle = [], {}
+    run.tick()
+    clock.t += 60
+    run.tick()
+    assert bg.calls == []
 
 
 def test_the_sweep_does_not_stop_an_open_or_busy_session(
@@ -1178,6 +1401,21 @@ def test_resumes_wait_while_the_host_runs_max_sessions(
     assert sum(len(d) for d in run._resumes.values()) == 4  # pyright: ignore[reportPrivateUsage]
 
 
+def test_idle_stop_minutes_config(tmp_path: Path) -> None:
+    none = tmp_path / "none.toml"
+    assert load({}, none).idle_stop_minutes == 65
+    assert load({"HYPERSPACE_IDLE_STOP_MINUTES": "0"}, none).idle_stop_minutes == 0
+    toml = tmp_path / "config.toml"
+    toml.write_text("idle_stop_minutes = 90\n")
+    assert load({}, toml).idle_stop_minutes == 90
+    for bad in ("idle_stop_minutes = -1\n", "idle_stop_minutes = 1.5\n"):
+        toml.write_text(bad)
+        with pytest.raises(ConfigError, match="idle_stop_minutes"):
+            load({}, toml)
+    with pytest.raises(ConfigError, match="idle_stop_minutes"):
+        load({"HYPERSPACE_IDLE_STOP_MINUTES": "soon"}, none)
+
+
 def test_launcher_max_sessions_config(tmp_path: Path) -> None:
     none = tmp_path / "none.toml"
     assert load({}, none).launcher_max_sessions == 10
@@ -1752,6 +1990,71 @@ def registration(
 
 
 @pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {"tool_name": "CronCreate", "tool_response": {"id": "7aaf9d08"}},
+            TimerChange("cron:7aaf9d08", add=True),
+        ),
+        (
+            {
+                "tool_name": "CronCreate",
+                "tool_response": "Scheduled recurring job 7aaf9d08 (17,47 * * * *).",
+            },
+            TimerChange("cron:7aaf9d08", add=True),
+        ),
+        (
+            {"tool_name": "CronCreate", "tool_use_id": "toolu_1"},
+            TimerChange("cron:?toolu_1", add=True),
+        ),
+        (
+            {"tool_name": "CronDelete", "tool_input": {"id": "7aaf9d08"}},
+            TimerChange("cron:7aaf9d08", add=False),
+        ),
+        ({"tool_name": "CronDelete", "tool_input": {}}, None),
+        (
+            {"tool_name": "ScheduleWakeup", "tool_input": {"delaySeconds": 1}},
+            TimerChange("wakeup", add=True, until=1000.0 + 60 + 300),
+        ),
+        (
+            {"tool_name": "ScheduleWakeup", "tool_input": {"delaySeconds": 1200}},
+            TimerChange("wakeup", add=True, until=1000.0 + 1200 + 300),
+        ),
+        (
+            {"tool_name": "ScheduleWakeup", "tool_input": {}},
+            TimerChange("wakeup", add=True, until=1000.0 + 3600 + 300),
+        ),
+        (
+            {"tool_name": "ScheduleWakeup", "tool_input": {"stop": True}},
+            TimerChange("wakeup", add=False),
+        ),
+        ({"tool_name": "CronList"}, None),
+        ({"tool_name": "Bash"}, None),
+    ],
+)
+def test_timer_change(payload: dict[str, Any], expected: TimerChange | None) -> None:
+    assert timer_change(payload, 1000.0) == expected
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_attached_finds_a_claude_attach_process(tmp_path: Path) -> None:
+    adapter = ClaudeCode(tmp_path / "claude")
+    name = f"zz{uuid.uuid4().hex[:12]}"
+    assert not adapter.attached({name})
+    script = "import sys, time; sys.stdout.write('up\\n'); sys.stdout.flush(); time.sleep(60)"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, "attach", name], stdout=subprocess.PIPE
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline() == b"up\n"
+        assert adapter.attached({name, "other"})
+        assert not adapter.attached({"other"})
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def test_idle_since_reads_the_idle_bg_record_of_a_live_process(
     fake: FakeClaude,
 ) -> None:

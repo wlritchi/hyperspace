@@ -16,6 +16,7 @@ environment.
 | Claude Code binary | `HYPERSPACE_CLAUDE`       | `claude_bin`         |
 | Runner resume args | `HYPERSPACE_LAUNCHER_CLAUDE_ARGS` (JSON) | `launcher_claude_args` |
 | Resume process cap | `HYPERSPACE_LAUNCHER_MAX_SESSIONS` | `launcher_max_sessions` |
+| Idle stop minutes  | `HYPERSPACE_IDLE_STOP_MINUTES` | `idle_stop_minutes` |
 
 With no token in the environment or a file, the token comes from the token
 cache or the system keyring (see `credentials`).
@@ -112,6 +113,9 @@ class Config:
     launches: bool | Literal["own"] = True
     # No resume while this many Claude Code processes run on the host.
     launcher_max_sessions: int = 10
+    # The launcher stops the idle process of a `ready` or `waiting` session
+    # after this many minutes. 0 turns these stops off.
+    idle_stop_minutes: int = 65
     state_dir: Path = field(default_factory=state_dir)
     # Names from `REMOVED_OPTIONS` that config.toml contains. The client
     # ignores their values.
@@ -328,6 +332,14 @@ def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         raise ConfigError("launcher_max_sessions must be a whole number >= 1")
     cfg.launcher_max_sessions = cap
+    stop: object = env.get("HYPERSPACE_IDLE_STOP_MINUTES") or data.get(
+        "idle_stop_minutes", 65
+    )
+    if isinstance(stop, str) and stop.isdigit():
+        stop = int(stop)
+    if not isinstance(stop, int) or isinstance(stop, bool) or stop < 0:
+        raise ConfigError("idle_stop_minutes must be a whole number >= 0")
+    cfg.idle_stop_minutes = stop
     cfg.removed_options = [n for n in REMOVED_OPTIONS if n in data]
     ttl = data.get("token_cache_ttl", 86400)
     if not isinstance(ttl, int) or isinstance(ttl, bool) or ttl < 60:

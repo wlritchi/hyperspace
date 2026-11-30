@@ -253,6 +253,31 @@ shape of a session that you sent to the background) also stays, with the
 reason `job <short> writes another session; close it yourself`. Close such a
 job with `claude rm <short>`.
 
+The launcher also stops the process of an idle background job, so that a
+backlog of open sessions does not keep a Claude Code process for each session.
+The job stays in `claude agents` and in `hyperspace ls`, and
+`hyperspace attach` starts it again with nothing lost. The idle time starts
+when the turn of the job ends:
+
+- A `done` session stops after 2 minutes.
+- A `ready` session stops after `idle_stop_minutes` (default 65, more than the
+  one hour of the Claude Code prompt cache).
+- A session that waits for a message (`waiting`, wake `message`) stops after
+  `idle_stop_minutes`, but only if the launcher acts on wakes (`--stay`), so
+  that the message can start it again.
+- A session that is `working`, or that waits for an event in its own process
+  (wake `local`), never stops.
+
+The launcher does not stop a foreground session, a job while a background task
+or a Monitor runs in it, a job with a `claude attach` client (also from
+`hyperspace attach`), or a session with a cron (CronCreate) or a scheduled
+wakeup (ScheduleWakeup). The launcher cannot see an attach from the list of
+`claude agents`. If it stops such a job, the attached view goes back to the
+list. Set `idle_stop_minutes = 0` in `config.toml` to turn off the stops of
+`ready` and `waiting` sessions. The idle stop works only on Linux, because the
+client reads the process table to find the end of a turn and an attached
+client.
+
 The SessionStart hook starts the launcher if it does not run. It stops after
 10 minutes with no live session. To run it all the time instead, use a service
 manager with `--stay`. Under systemd:
@@ -348,9 +373,9 @@ Only one launcher runs for each host and harness config directory, so a
 launcher from a hook and one from a service manager do not conflict.
 `HYPERSPACE_LAUNCHER=off` turns off the launcher and the heartbeats; set it
 for tests on a real `~/.claude`. The settings `heartbeat_interval` (default
-60), `launcher_idle_exit` (default 600), and `claude_bin` (or
-`HYPERSPACE_CLAUDE`, default `claude`) go in `config.toml`. The client works
-on Linux and macOS.
+60), `launcher_idle_exit` (default 600), `idle_stop_minutes` (default 65), and
+`claude_bin` (or `HYPERSPACE_CLAUDE`, default `claude`) go in `config.toml`.
+The client works on Linux and macOS.
 
 ### Upgrade order
 
