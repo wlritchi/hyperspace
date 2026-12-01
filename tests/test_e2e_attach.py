@@ -551,6 +551,48 @@ def test_the_list_moves_and_acts_on_the_selected_row() -> None:
     assert screen.lines[1] == "This host"
 
 
+def status(
+    status: str, reason: str | None = None, live: str = "live", last: int = 0
+) -> SessionSummary:
+    """A session on this host with a status, a liveness, and an append at
+    `last` minutes past 10:00."""
+    s = summary({"state": "held", "host": "laptop"})
+    event: dict[str, Any] = {"seq": 1, "status": status}
+    if reason is not None:
+        event["reason"] = reason
+    s["state"]["status"] = event  # pyright: ignore[reportGeneralTypeIssues]
+    s["state"]["liveness"] = {  # pyright: ignore[reportGeneralTypeIssues]
+        "state": live,
+        "host": "laptop",
+        "since": "2026-11-29T10:00:00Z",
+    }
+    s["state"]["last_append"] = f"2026-11-29T10:{last:02d}:00Z"
+    return s
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_s_puts_the_time_of_the_last_message_before_the_status() -> None:
+    asked = status("ready", "asked", last=1)
+    plain = status("ready", last=0)
+    working = status("working", last=2)
+    waiting = status("waiting", "pr", last=3)
+    interrupted = status("working", live="stopped", last=4)
+    idle = status("ready", "idle", last=5)
+    found = rows(
+        [idle, interrupted, waiting, working, plain, asked], {}, set(), "laptop"
+    )
+    p = picker(found, Recorder())
+    p.reload()
+    by_status = [asked, plain, working, waiting, interrupted, idle]
+    assert [r.summary for r in p.visible()] == by_status
+    screen = Screen(ord("s"), -1, ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    assert p.by_time
+    by_time = [idle, interrupted, waiting, working, asked, plain]
+    assert [r.summary for r in p.visible()] == by_time
+    assert "by last message" in screen.lines[0]
+
+
 @pytest.mark.usefixtures("no_terminal")
 def test_the_filter_keeps_the_rows_whose_title_matches() -> None:
     found = rows(

@@ -643,10 +643,10 @@ def test_ls_open_columns(
     _print_status_table(sessions, 30 * 60)
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].split() == ["SESSION", "STATUS", "WHERE", "AGE", "TITLE", "NOTE"]
-    # `ready` comes before `interrupted`.
-    assert lines[1].startswith(sid) and "ready:idle" in lines[1]
-    assert "laptop:" + WS in lines[1] and "All set. Shall I push?" in lines[1]
-    assert lines[2].startswith(path2.stem) and "interrupted" in lines[2]
+    # `interrupted` comes before `ready:idle`.
+    assert lines[1].startswith(path2.stem) and "interrupted" in lines[1]
+    assert lines[2].startswith(sid) and "ready:idle" in lines[2]
+    assert "laptop:" + WS in lines[2] and "All set. Shall I push?" in lines[2]
 
 
 def test_status_label() -> None:

@@ -84,8 +84,17 @@ SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 STATUS_LOCK_WAIT = 10.0
 # `tail` reads the end of a transcript in windows that start at this size.
 TAIL_WINDOW = 512 * 1024
-# The order of `ls --open`: sessions that need the user first.
-_RANK = {"ready": 0, "interrupted": 1, "stalled": 1, "working": 2, "waiting": 3}
+# The order of `ls --open`: sessions that need the user first, and sessions
+# that only wait for a next task last. A `ready` with no reason is in the
+# first rank.
+_RANK = {
+    "ready": 0,
+    "working": 1,
+    "waiting": 2,
+    "interrupted": 3,
+    "stalled": 3,
+    "ready:idle": 4,
+}
 # The values of `ls --status`.
 _LS_STATUSES = (*STATUSES, "none")
 # The default of `ls --stalled-after`, in minutes.
@@ -428,10 +437,12 @@ def status_label(state: SessionStateBody, now: float, stalled_after: float) -> s
 
 
 def _rank(summary: SessionSummary, label: str) -> int:
-    word = label.split(":", 1)[0].split(",", 1)[0]
+    word = label.split(",", 1)[0]
     if word == "-":
-        return 4
-    return _RANK.get(word, 5)
+        return 5
+    status, _, rest = word.partition(":")
+    reason = rest.partition(":")[0]
+    return _RANK.get(f"{status}:{reason}", _RANK.get(status, 6))
 
 
 def _note(summary: SessionSummary) -> str:

@@ -797,7 +797,10 @@ The CLI gives the overview stories their commands:
 
 - `hyperspace ls --open [--json]`: every session that is not `done`, with
   status, reason or wake kind, note, source, liveness, host, workspace, title,
-  last activity, and excerpt (O1, U1, U2).
+  last activity, and excerpt (O1, U1, U2). The order is: `ready` (except
+  `ready:idle`), `working`, `waiting`, _interrupted_ and _stalled_,
+  `ready:idle`, no status. In each status, the session with the newest append
+  is first.
 - `hyperspace ls --status STATUS[,STATUS...]`: sessions with one of the
   statuses, for example `done` to find sessions that are done but not closed,
   or `none` for sessions with no status. The option takes a comma-separated

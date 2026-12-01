@@ -137,10 +137,16 @@ def rows(
 
 
 def ordered(
-    found: Sequence[Row], cells: Callable[[SessionSummary], Cells]
+    found: Sequence[Row],
+    cells: Callable[[SessionSummary], Cells],
+    by_time: bool = False,
 ) -> list[Row]:
-    """The rows by group, and in each group in the sequence of `ls --open`."""
-    keys = {r.session_id: cells(r.summary)[:2] for r in found}
+    """The rows by group, and in each group in the sequence of `ls --open`.
+    With `by_time`, the time of the last message comes before the status."""
+    keys: dict[str, tuple[float, ...]] = {}
+    for r in found:
+        rank, when, _ = cells(r.summary)
+        keys[r.session_id] = (when, rank) if by_time else (rank, when)
     return sorted(found, key=lambda r: (GROUPS.index(r.group), *keys[r.session_id]))
 
 
@@ -376,7 +382,8 @@ def _stderr_level(level: int) -> Iterator[None]:
 
 
 FOOTER = (
-    "↑↓ pgup pgdn move · enter attach · t tail · / filter · r refresh · q quit"
+    "↑↓ pgup pgdn move · enter attach · t tail · / filter · s sort · r refresh"
+    " · q quit"
     " · in Claude Code, ctrl+z comes back here"
 )
 
@@ -393,6 +400,8 @@ class Picker:
     selected: str | None = None
     text: str = ""
     status: str = ""
+    # Sort by the time of the last message before the status.
+    by_time: bool = False
     loaded_at: float = float("-inf")
     clock: Callable[[], float] = time.monotonic
 
@@ -407,7 +416,7 @@ class Picker:
             for r in self.found
             if not text or r.session_id.startswith(text) or text in r.title.lower()
         ]
-        return ordered(found, self.cells)
+        return ordered(found, self.cells, self.by_time)
 
     def reload(self) -> None:
         try:
@@ -452,6 +461,8 @@ class Picker:
                 self._enter(scr, current)
             elif key == ord("t") and current is not None:
                 self._tail(scr, current)
+            elif key == ord("s"):
+                self.by_time = not self.by_time
             elif key == ord("r"):
                 self.status = ""
                 self.reload()
@@ -544,6 +555,7 @@ class Picker:
         at = next((i for i, (_, _, r) in enumerate(lines) if r is current), 0)
         top = max(0, at - body + 1)
         head = f"hyperspace attach · {len(self.found)} open sessions"
+        head += " · by last message" if self.by_time else " · by status"
         if self.text:
             head += f" · filter: {self.text}"
         _put(scr, 0, 0, head, curses.A_DIM, width)
