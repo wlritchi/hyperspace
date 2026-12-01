@@ -2337,6 +2337,91 @@ def test_attached_finds_a_claude_attach_process(tmp_path: Path) -> None:
         proc.wait()
 
 
+def fake_ps(
+    monkeypatch: pytest.MonkeyPatch, outputs: Mapping[str, str | None]
+) -> list[list[str]]:
+    """Make the adapter run as on macOS. The fake `ps` returns the output for
+    its arguments (joined with spaces), or fails for None. Return the
+    argument lists of the calls."""
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert argv[0] == "ps"
+        assert kwargs["env"]["LC_ALL"] == "C" and kwargs["env"]["TZ"] == "UTC"
+        calls.append(argv[1:])
+        out = outputs[" ".join(argv[1:])]
+        if out is None:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(claude_code_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(claude_code_mod.subprocess, "run", run)
+    return calls
+
+
+def test_attached_reads_ps_on_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = ClaudeCode(tmp_path / "claude")
+    listing = (
+        "/sbin/launchd\n"
+        "/usr/local/bin/node /opt/claude/cli.js attach aa11\n"
+        "-zsh\n"
+        "vim attach\n"
+    )
+    calls = fake_ps(monkeypatch, {"-axww -o args=": listing})
+    assert adapter.attached({"aa11", "other"})
+    assert not adapter.attached({"other"})
+    assert not adapter.attached({"vim"})
+    assert calls == [["-axww", "-o", "args="]] * 3
+    fake_ps(monkeypatch, {"-axww -o args=": None})
+    assert adapter.attached({"other"})
+
+
+def test_alive_compares_the_ps_start_time_on_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alive = claude_code_mod._alive  # pyright: ignore[reportPrivateUsage]
+    pid = os.getpid()
+    lstart = f"-o lstart= -p {pid}"
+    start = "Tue Dec  1 10:00:00 2026"
+    fake_ps(monkeypatch, {lstart: start + "\n"})
+    record = {"pid": pid, "procStart": start}
+    assert alive(record, proven=True)
+    # A reused pid: the process started after the record.
+    assert not alive({"pid": pid, "procStart": "Mon Nov 30 09:00:00 2026"}, proven=True)
+    assert not alive({"pid": pid}, proven=True)
+    fake_ps(monkeypatch, {lstart: None})
+    assert not alive(record, proven=True)
+    dead = subprocess.Popen([sys.executable, "-c", ""])
+    dead.wait()
+    calls = fake_ps(monkeypatch, {})
+    assert not alive({"pid": dead.pid, "procStart": start}, proven=True)
+    # Without `proven`, a live pid counts, so that it blocks a destructive move.
+    assert alive({"pid": pid, "procStart": "Mon Nov 30 09:00:00 2026"})
+    assert calls == []
+
+    sid = str(uuid.uuid4())
+    sessions = tmp_path / "claude" / "sessions"
+    sessions.mkdir(parents=True)
+    (sessions / f"{pid}.json").write_text(
+        json.dumps(
+            {
+                "pid": pid,
+                "procStart": start,
+                "kind": "bg",
+                "sessionId": sid,
+                "jobId": "aa11",
+                "status": "idle",
+                "statusUpdatedAt": 1_793_954_905_482,
+            }
+        )
+    )
+    fake_ps(monkeypatch, {lstart: start + "\n"})
+    adapter = ClaudeCode(tmp_path / "claude")
+    assert adapter.idle_since(sid) == ("aa11", 1_793_954_905.482)
+
+
 def test_idle_since_reads_the_idle_bg_record_of_a_live_process(
     fake: FakeClaude,
 ) -> None:

@@ -18,12 +18,14 @@ import logging
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import unicodedata
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -525,18 +527,23 @@ def _alive(record: dict[str, Any], proven: bool = False) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
     if sys.platform != "linux":
-        if proven:
-            return False
-        # The registry's procStart format is platform-specific.
-        # Until it can be compared, a live/reused pid must block a
-        # destructive move rather than be treated as stopped.
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
         except OSError:
+            pass
+        if not proven:
+            # Without `proven`, the start time is not compared. A live or
+            # reused pid must block a destructive move rather than count as
+            # stopped.
             return True
-        return True
+        if sys.platform != "darwin":
+            return False
+        # Claude Code 2.1.301 records this output, trimmed, as `procStart`.
+        out = _ps(["-o", "lstart=", "-p", str(pid)])
+        start = out.strip() if out is not None else ""
+        return bool(start) and record.get("procStart") == start
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
     except FileNotFoundError:
@@ -550,6 +557,47 @@ def _alive(record: dict[str, Any], proven: bool = False) -> bool:
     if proven:
         return start is not None and record.get("procStart") == start
     return record.get("procStart") in (None, start)
+
+
+def _ps(args: list[str]) -> str | None:
+    """The output of `ps` with these arguments, in the C locale and with
+    times in UTC, or None if `ps` fails."""
+    try:
+        result = subprocess.run(
+            ["ps", *args],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _command_lines() -> list[list[str]] | None:
+    """The arguments of each process in this pid domain, or None if they
+    cannot be read. On macOS, `ps` joins the arguments with spaces, so an
+    argument that contains a space becomes more than one argument."""
+    if sys.platform == "darwin":
+        out = _ps(["-axww", "-o", "args="])
+        return None if out is None else [line.split() for line in out.splitlines()]
+    if sys.platform != "linux":
+        return None
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return None
+    lines: list[list[str]] = []
+    for pid in pids:
+        try:
+            data = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        lines.append(data.decode(errors="replace").split("\0"))
+    return lines
 
 
 # The kinds of registry records that make `claude --bg --resume` start a copy.
@@ -1227,24 +1275,17 @@ class ClaudeCode:
         """True if a `claude attach` client of the job runs in this pid
         domain: a process whose command line has `attach` and then one of
         `names` (the job name or a session id of the job). Claude Code 2.1.301
-        records an attached client nowhere else. Off Linux, the client cannot
-        read the command lines, and an attached client cannot be excluded."""
-        if sys.platform != "linux":
-            return True
-        try:
-            pids = [p for p in os.listdir("/proc") if p.isdigit()]
-        except OSError:
+        records an attached client nowhere else. If the client cannot read
+        the command lines, an attached client cannot be excluded."""
+        lines = _command_lines()
+        if lines is None:
             return True
         wanted = set(names)
-        for pid in pids:
-            try:
-                args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-            except OSError:
-                continue
-            for i, arg in enumerate(args[:-1]):
-                if arg == b"attach" and args[i + 1].decode(errors="replace") in wanted:
-                    return True
-        return False
+        return any(
+            arg == "attach" and name in wanted
+            for args in lines
+            for arg, name in pairwise(args)
+        )
 
     def idle_since(self, session_id: str) -> tuple[str, float] | None:
         """The job name of the session's own live background process, and the
