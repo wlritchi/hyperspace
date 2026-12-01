@@ -2564,6 +2564,65 @@ def test_alive_compares_the_ps_start_time_on_macos(
     assert adapter.idle_since(sid) == ("aa11", 1_793_954_905.482)
 
 
+def test_ancestors_reads_the_parent_chain_from_ps_on_macos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ancestors = claude_code_mod._ancestors  # pyright: ignore[reportPrivateUsage]
+    me, parent = os.getpid(), os.getppid()
+    listing = (
+        f"    1     0\n"
+        f"  {parent}  4242\n"
+        f" 4242   777\n"
+        f"  777     1\n"
+        f" 5555  4242\n"
+        f"  {me}  {parent}\n"
+        "garbage\n"
+    )
+    calls = fake_ps(monkeypatch, {"-ax -o pid=,ppid=": listing})
+    assert ancestors() == {me, parent, 4242, 777, 1}
+    assert calls == [["-ax", "-o", "pid=,ppid="]]
+    # A loop in the listing ends the walk.
+    fake_ps(monkeypatch, {"-ax -o pid=,ppid=": f"{parent} 4242\n4242 {parent}\n"})
+    assert ancestors() == {me, parent, 4242}
+    # If `ps` fails, only this process and its parent.
+    fake_ps(monkeypatch, {"-ax -o pid=,ppid=": None})
+    assert ancestors() == {me, parent}
+
+
+def test_current_job_finds_the_record_of_a_grandparent_on_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = str(uuid.uuid4())
+    config = tmp_path / "claude"
+    (config / "sessions").mkdir(parents=True)
+    (config / "jobs" / "aa11").mkdir(parents=True)
+    state = {"sessionId": sid, "state": "running"}
+    (config / "jobs" / "aa11" / "state.json").write_text(json.dumps(state))
+    monkeypatch.setenv("CLAUDE_JOB_DIR", str(config / "jobs" / "aa11"))
+    start = "Tue Dec  1 10:00:00 2026"
+    # A live process that the fake `ps` gives as the parent of our parent.
+    job = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        (config / "sessions" / f"{job.pid}.json").write_text(
+            json.dumps(
+                {"pid": job.pid, "procStart": start, "kind": "bg", "jobId": "aa11"}
+            )
+        )
+        tree = f"{os.getpid()} {os.getppid()}\n{os.getppid()} {job.pid}\n{job.pid} 1\n"
+        lstart = f"-o lstart= -p {job.pid}"
+        fake_ps(monkeypatch, {"-ax -o pid=,ppid=": tree, lstart: start + "\n"})
+        assert ClaudeCode(config).current_job() == state
+        # The process is not an ancestor.
+        fake_ps(
+            monkeypatch,
+            {"-ax -o pid=,ppid=": f"{os.getppid()} 1\n", lstart: start + "\n"},
+        )
+        assert ClaudeCode(config).current_job() is None
+    finally:
+        job.kill()
+        job.wait()
+
+
 def test_idle_since_reads_the_idle_bg_record_of_a_live_process(
     fake: FakeClaude,
 ) -> None:

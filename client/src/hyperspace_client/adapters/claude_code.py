@@ -645,6 +645,8 @@ def _pid_domain() -> str:
 
 def _ancestors() -> set[int]:
     """The pids of this process and of its parent processes."""
+    if sys.platform == "darwin":
+        return _ps_ancestors()
     if sys.platform != "linux":
         return {os.getpid(), os.getppid()}
     out: set[int] = set()
@@ -656,6 +658,27 @@ def _ancestors() -> set[int]:
             pid = int(stat[stat.rfind(")") + 2 :].split()[1])
         except (OSError, ValueError, IndexError):
             break
+    return out
+
+
+def _ps_ancestors() -> set[int]:
+    """As `_ancestors`, from the parent pids that `ps` gives. If `ps` fails,
+    only this process and its parent."""
+    out = {os.getpid(), os.getppid()}
+    listing = _ps(["-ax", "-o", "pid=,ppid="])
+    if listing is None:
+        return out
+    parents: dict[int, int] = {}
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and all(f.isdigit() for f in fields):
+            parents[int(fields[0])] = int(fields[1])
+    pid = os.getppid()
+    while pid in parents:
+        pid = parents[pid]
+        if pid <= 0 or pid in out:
+            break
+        out.add(pid)
     return out
 
 
