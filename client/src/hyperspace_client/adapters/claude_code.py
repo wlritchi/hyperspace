@@ -533,17 +533,21 @@ def _alive(record: dict[str, Any], proven: bool = False) -> bool:
             return False
         except OSError:
             pass
-        if not proven:
-            # Without `proven`, the start time is not compared. A live or
-            # reused pid must block a destructive move rather than count as
-            # stopped.
-            return True
         if sys.platform != "darwin":
-            return False
+            # The start time cannot be compared. A live or reused pid must
+            # block a destructive move rather than count as stopped.
+            return not proven
         # Claude Code 2.1.301 records this output, trimmed, as `procStart`.
         out = _ps(["-o", "lstart=", "-p", str(pid)])
         start = out.strip() if out is not None else ""
-        return bool(start) and record.get("procStart") == start
+        if proven:
+            return bool(start) and record.get("procStart") == start
+        recorded = record.get("procStart")
+        if recorded is None or recorded == start:
+            return True
+        # Only a recorded start time in the format of `ps` proves that the
+        # pid is now another process.
+        return not start or not _lstart(recorded)
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
     except FileNotFoundError:
@@ -557,6 +561,18 @@ def _alive(record: dict[str, Any], proven: bool = False) -> bool:
     if proven:
         return start is not None and record.get("procStart") == start
     return record.get("procStart") in (None, start)
+
+
+def _lstart(value: object) -> bool:
+    """True if `value` is a start time in the format of `ps -o lstart=` in
+    the C locale, for example "Tue Dec  1 10:00:00 2026"."""
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.strptime(value, "%a %b %d %H:%M:%S %Y")
+    except ValueError:
+        return False
+    return True
 
 
 def _ps(args: list[str]) -> str | None:
@@ -1236,8 +1252,9 @@ class ClaudeCode:
         session's transcript.
 
         Claude Code writes `<config dir>/sessions/<pid>.json` for each
-        process, with the session id and the process start time (field 22 of
-        /proc/<pid>/stat), so a reused pid does not count. A background job
+        process, with the session id and the process start time (on Linux,
+        field 22 of /proc/<pid>/stat; on macOS, the `ps -o lstart=` output),
+        so a reused pid does not count. A background job
         can register under its own id and write the transcript of the
         session that it continues. Thus a process also counts if its job's
         state names the session, or if the session's transcript records

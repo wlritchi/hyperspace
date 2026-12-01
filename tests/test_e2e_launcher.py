@@ -2539,9 +2539,19 @@ def test_alive_compares_the_ps_start_time_on_macos(
     dead.wait()
     calls = fake_ps(monkeypatch, {})
     assert not alive({"pid": dead.pid, "procStart": start}, proven=True)
-    # Without `proven`, a live pid counts, so that it blocks a destructive move.
-    assert alive({"pid": pid, "procStart": "Mon Nov 30 09:00:00 2026"})
+    assert not alive({"pid": dead.pid, "procStart": start})
     assert calls == []
+    # Without `proven`, a reused pid does not count, but a record with no
+    # start time does.
+    fake_ps(monkeypatch, {lstart: start + "\n"})
+    assert alive(record)
+    assert alive({"pid": pid})
+    assert not alive({"pid": pid, "procStart": "Mon Nov 30 09:00:00 2026"})
+    # If the comparison is not certain, a live pid counts, so that it blocks a
+    # destructive move.
+    assert alive({"pid": pid, "procStart": "2026-11-30T09:00:00Z"})
+    fake_ps(monkeypatch, {lstart: None})
+    assert alive({"pid": pid, "procStart": "Mon Nov 30 09:00:00 2026"})
 
     sid = str(uuid.uuid4())
     sessions = tmp_path / "claude" / "sessions"
