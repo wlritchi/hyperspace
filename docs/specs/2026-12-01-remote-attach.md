@@ -248,11 +248,12 @@ Recorded on 2026-12-01:
   depend on a host kind.
 - The client checks every value of the list, and the local configuration has
   priority.
+- Over SSH, a workstation can have a cold token cache. The remote
+  `hyperspace attach` then reads the keyring as any command that the user runs
+  does (main spec, "Credentials"), and the keyring can ask for its passphrase
+  in the SSH terminal.
 
 ## Open questions
 
 - Do runners always have a service account file? If not, the runner image must
   set `POD_NAMESPACE` with the downward API.
-- Over SSH, a workstation can have a cold token cache, and the keyring can
-  then ask for a passphrase in the SSH terminal. Is that acceptable, or must
-  the remote command fail with a message?
