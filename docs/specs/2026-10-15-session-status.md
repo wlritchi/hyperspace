@@ -628,6 +628,34 @@ resumes it (see the [wake spec](2026-10-28-wake.md)), can run
 `hyperspace launcher --stay` from a systemd user unit or a launchd agent.
 `docs/deploy.md` has examples of both.
 
+#### The launcher lock
+
+One launcher runs for each host and harness config directory. It holds a lock
+file in the client's state directory, and it writes its pid, its mode, and its
+`max_sessions` limit in that file. `hyperspace launch` reads the limit from
+the file if the pid runs (see the [launch spec](2026-11-10-launch.md),
+"Client").
+
+A launcher that the hook started can hold the lock when the service starts the
+launcher with `--stay`, for example after the service restarts. That launcher
+stops only after 10 minutes with no live session. On a busy workstation it can
+run for days, and the service cannot start. So a launcher with `--stay` (or
+`--runner`) takes over the lock:
+
+1. It first gets a second lock, the takeover lock, and holds it while it waits
+   for the launcher lock. If it cannot get the takeover lock, another launcher
+   with `--stay` waits. It then exits, as it does when it cannot get the
+   launcher lock.
+2. If the holder of the launcher lock has `--stay` or `--runner`, it exits.
+3. Otherwise it tries once each second until it gets the launcher lock. Then
+   it writes its pid, mode, and limit to the lock file, and releases the
+   takeover lock.
+
+A launcher without `--stay` checks the takeover lock at the start of each
+tick. If a launcher with `--stay` waits, it stops and sends no last heartbeat.
+The sessions still run, and the new launcher sends the next heartbeat for the
+same source.
+
 ### Runner mode
 
 On a runner, the image's entrypoint runs `hyperspace launcher --runner` as its

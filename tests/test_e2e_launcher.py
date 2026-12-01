@@ -71,7 +71,9 @@ from hyperspace_client.launcher import (
     reexec,
     run_bg,
     run_rm,
+    running_limit,
     save_launch_links,
+    takeover_waits,
 )
 from hyperspace_client.notices import session_start_notice
 from hyperspace_client.state import State
@@ -891,6 +893,104 @@ def test_single_instance_lock(tmp_path: Path) -> None:
         assert again
 
 
+def test_stay_launcher_takes_over_the_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(launcher_mod, "TAKEOVER_POLL", 0.01)
+    got: list[int | None] = []
+    with host_lock(tmp_path, "laptop", tmp_path / "a") as hook:
+        assert hook is not None
+        assert not takeover_waits(tmp_path, "laptop", tmp_path / "a")
+
+        def stay() -> None:
+            with host_lock(tmp_path, "laptop", tmp_path / "a", stays=True) as fd:
+                got.append(fd)
+
+        thread = threading.Thread(target=stay)
+        thread.start()
+        for _ in range(500):
+            if takeover_waits(tmp_path, "laptop", tmp_path / "a"):
+                break
+            thread.join(0.01)
+        # The launcher with --stay waits while the other launcher holds the lock.
+        assert takeover_waits(tmp_path, "laptop", tmp_path / "a")
+        assert got == []
+    thread.join(5)
+    assert len(got) == 1 and got[0] is not None
+    assert not takeover_waits(tmp_path, "laptop", tmp_path / "a")
+
+
+@pytest.mark.parametrize("stays", [False, True])
+def test_stay_launcher_does_not_wait_for_a_stay_launcher(
+    tmp_path: Path, stays: bool
+) -> None:
+    with host_lock(tmp_path, "laptop", tmp_path / "a", stays=True) as first:
+        assert first is not None
+        with host_lock(tmp_path, "laptop", tmp_path / "a", stays=stays) as second:
+            assert second is None
+        assert not takeover_waits(tmp_path, "laptop", tmp_path / "a")
+
+
+def test_running_limit_is_the_limit_of_the_lock_holder(tmp_path: Path) -> None:
+    child = (
+        "import sys; from pathlib import Path\n"
+        "from hyperspace_client.launcher import host_lock\n"
+        "d = Path(sys.argv[1])\n"
+        "with host_lock(d, 'laptop', d / 'a', max_sessions=25) as fd:\n"
+        "    print(fd is not None, flush=True)\n"
+        "    sys.stdin.read()\n"
+    )
+    assert running_limit(tmp_path, "laptop", tmp_path / "a") is None
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child, str(tmp_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        assert proc.stdout.readline().strip() == "True"
+        assert running_limit(tmp_path, "laptop", tmp_path / "a") == 25
+        assert running_limit(tmp_path, "laptop", tmp_path / "b") is None
+    finally:
+        proc.stdin.close()
+        proc.wait(10)
+    # The file still has the limit, but its launcher does not run.
+    assert running_limit(tmp_path, "laptop", tmp_path / "a") is None
+
+
+def test_launcher_stops_for_a_takeover(ctx: Context, host: Host) -> None:
+    run = Launcher(ctx, host, FAKE, 60, None, takeover=lambda: True)
+
+    def tick() -> list[str]:
+        raise AssertionError("no tick after a takeover request")
+
+    run.tick = tick
+    assert run.run(max_ticks=3) == 0
+
+
+@pytest.mark.parametrize(
+    ("argv", "checks"), [([], True), (["--stay"], False), (["--runner"], False)]
+)
+def test_only_a_launcher_without_stay_stops_for_a_takeover(
+    monkeypatch: pytest.MonkeyPatch,
+    server: Server,
+    tmp_path: Path,
+    argv: list[str],
+    checks: bool,
+) -> None:
+    monkeypatch.setenv("HYPERSPACE_LAUNCHER_MAX_SESSIONS", "25")
+    seen: list[Launcher] = []
+    code, _, _ = start_launcher(
+        monkeypatch, server, tmp_path, argv, kind="workstation", seen=seen
+    )
+    assert code == 0
+    assert (seen[0].takeover is not None) == checks
+    (path,) = (tmp_path / "xdg").rglob("launcher--*.lock")
+    holder = json.loads(path.read_text())
+    assert (holder["stays"], holder["max_sessions"]) == (not checks, 25)
+
+
 def test_off_switch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HYPERSPACE_LAUNCHER", "off")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
@@ -920,6 +1020,8 @@ def start_launcher(
     argv: list[str],
     config: str = "",
     result: int = 0,
+    kind: str = "runner",
+    seen: list[Launcher] | None = None,
     **errors: list[Exception],
 ) -> tuple[int, list[float], list[str]]:
     """Run `hyperspace launcher` with the in-process server and the
@@ -935,7 +1037,7 @@ def start_launcher(
         "HYPERSPACE_URL": "http://127.0.0.1:9",
         "HYPERSPACE_TOKEN": "unused",
         "HYPERSPACE_HOST": "laptop",
-        "HYPERSPACE_HOST_KIND": "runner",
+        "HYPERSPACE_HOST_KIND": kind,
         "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
     }.items():
         monkeypatch.setenv(name, value)
@@ -951,6 +1053,8 @@ def start_launcher(
 
     def run(self: Launcher, max_ticks: int | None = None) -> int:
         ran.append("runner" if self.runner else "workstation")
+        if seen is not None:
+            seen.append(self)
         return result
 
     monkeypatch.setattr("hyperspace_client.cli._context", context)
@@ -3370,6 +3474,29 @@ def test_direct_launch_cli(
     assert capsys.readouterr().out == calls[1][1] + "\n"
 
 
+def test_direct_launch_cli_uses_the_running_limit(
+    server: Server,
+    fake: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _direct_cli(server, fake, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        launcher_mod, "running_limit", lambda state_dir, host, config_dir: 7
+    )
+    seen: list[int] = []
+    wrapped = Launcher.launch_direct
+
+    def record(run: Launcher, item: LaunchRequest) -> launcher_mod.DirectLaunch:
+        seen.append(run.max_sessions)
+        return wrapped(run, item)
+
+    monkeypatch.setattr(Launcher, "launch_direct", record)
+    monkeypatch.chdir(tmp_path)
+    assert main(["launch", "hi"]) == 0
+    assert seen == [7] and len(calls) == 1
+
+
 @pytest.mark.parametrize("case", ["off", "parent", "remote"])
 def test_direct_launch_cli_refusals(
     server: Server,
@@ -3440,6 +3567,8 @@ def test_direct_launch_failures(
     assert len(calls) == (0 if mode in ("workspace", "capped") else 1)
     if mode == "error":
         assert result.reason == "start failed" and result.job is None
+    if mode == "capped":
+        assert result.reason == "the host is at its limit of 1 Claude Code processes"
     if mode in ("missing", "cwd"):
         assert result.job == "job1"
         assert "do not retry" in result.reason
@@ -3781,31 +3910,61 @@ def test_launch_cli_wait_failure(
     assert requests[0] == requests[1]
 
 
-@pytest.mark.parametrize("capped", [False, True])
 def test_launch_cli_local_error(
     ctx: Context,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    capped: bool,
+    tmp_path: Path,
 ) -> None:
     register_host(ctx, "workstation")
     monkeypatch.setattr("hyperspace_client.cli._context", lambda cfg, state: ctx)
 
-    original = Launcher.launch_pending
-
-    def broken(run: Launcher, launch_id: str | None = None) -> None:
-        if capped:
-            run.max_sessions = 0
-            original(run, launch_id)
-            return
+    def broken(run: Launcher, launch_id: str | None = None) -> bool:
         raise RuntimeError("local pass failed")
 
     monkeypatch.setattr(Launcher, "launch_pending", broken)
     monkeypatch.setenv("HYPERSPACE_HOST", ctx.host)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
     assert main(["launch", "--json", "hi"]) == 1
     captured = capsys.readouterr()
     assert json.loads(captured.out)["state"] == "cancelled"
     assert "not started; launch was cancelled" in captured.err
+
+
+@pytest.mark.parametrize("running", [None, 2])
+def test_launch_cli_local_limit(
+    ctx: Context,
+    host: Host,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    running: int | None,
+) -> None:
+    """The local pass uses the limit of the running launcher. If none runs,
+    it uses its own limit. The error states the limit and its source."""
+    register_host(ctx, "workstation")
+    monkeypatch.setattr("hyperspace_client.cli._context", lambda cfg, state: ctx)
+    monkeypatch.setenv("HYPERSPACE_HOST", ctx.host)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("HYPERSPACE_LAUNCHER_MAX_SESSIONS", "5")
+    looked: list[tuple[str, Path]] = []
+
+    def limit(state_dir: Path, name: str, config_dir: Path) -> int | None:
+        looked.append((name, config_dir))
+        return running
+
+    monkeypatch.setattr(launcher_mod, "running_limit", limit)
+    host.live = ["a", "b"] if running else ["a", "b", "c", "d", "e"]
+    assert main(["launch", "--json", "hi"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["state"] == "cancelled"
+    assert looked == [(ctx.host, host.config_dir)]
+    source = "the running launcher" if running else "the client configuration"
+    assert (
+        f"not started: this host is at its limit of {running or 5} Claude Code "
+        f"processes (launcher_max_sessions of {source}), and no launcher on it "
+        "takes launches; launch was cancelled"
+    ) in captured.err
 
 
 def test_local_launch_does_not_list(

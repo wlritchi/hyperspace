@@ -288,7 +288,9 @@ client.
 
 The SessionStart hook starts the launcher if it does not run. It stops after
 10 minutes with no live session. To run it all the time instead, use a service
-manager with `--stay`. Under systemd:
+manager with `--stay`. If the hook started a launcher and the service then
+starts, the first launcher stops at its next tick. The service's launcher then
+runs, and the sessions continue. Under systemd:
 
 ```ini
 # ~/.config/systemd/user/hyperspace-launcher.service
@@ -369,7 +371,9 @@ uvx keyring del hyperspace env:RELAY_TOKEN
 
 The launcher does not resume while `launcher_max_sessions` (default 10) Claude
 Code processes run on the host, and your own sessions count. Set a higher
-value if you often run more sessions than that.
+value if you often run more sessions than that. A local `hyperspace launch`
+uses the limit of the launcher that runs on the host. So a limit in the
+environment of the service also applies to a local launch.
 
 The launcher refuses some options in this list, and the last option must not
 take a list of values; see "At boot: the launcher" in

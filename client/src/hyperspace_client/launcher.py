@@ -142,6 +142,11 @@ RESTART = 75
 # The environment variable with the descriptor of the host lock, so that the
 # process that `reexec` starts keeps the lock.
 LOCK_FD_ENV = "HYPERSPACE_LAUNCHER_LOCK_FD"
+# A launcher with --stay that waits checks the host lock every TAKEOVER_POLL
+# seconds.
+TAKEOVER_POLL = 1.0
+TAKEOVER_TRIES = 20
+TAKEOVER_RETRY = 0.05
 
 RunRm = Callable[[list[str]], tuple[int, str]]
 Detach = Callable[[list[str]], None]
@@ -220,25 +225,148 @@ def run_bg(
         return RunResult(code, out.read(_MAX_OUTPUT))
 
 
-@contextmanager
-def host_lock(state_dir: Path, host: str, config_dir: Path) -> Iterator[int | None]:
-    """Hold the launcher lock of this host and harness config directory for
-    the `with` body. The value is the descriptor of the lock file, or None if
-    another launcher holds the lock. A process that `reexec` started keeps
-    the lock of the process before it."""
+def _lock_path(state_dir: Path, host: str, config_dir: Path) -> Path:
     locks = state_dir / "locks"
     locks.mkdir(parents=True, exist_ok=True)
-    path = locks / f"launcher--{host}--{source_id(config_dir)}.lock"
+    return locks / f"launcher--{host}--{source_id(config_dir)}.lock"
+
+
+def _takeover_path(lock: Path) -> Path:
+    # A launcher with --stay holds this lock while it waits for the host lock.
+    return lock.with_suffix(".takeover")
+
+
+def _try_lock(fd: int, operation: int, tries: int = 1) -> bool:
+    for attempt in range(tries):
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if attempt + 1 < tries:
+                time.sleep(TAKEOVER_RETRY)
+            continue
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class Holder:
+    """The launcher that holds the host lock, as its lock file tells."""
+
+    pid: int
+    # True for a launcher with --stay or --runner. It does not stop for
+    # another launcher.
+    stays: bool
+    max_sessions: int
+
+
+def _read_holder(path: Path) -> Holder | None:
+    try:
+        data = json.loads(path.read_text())
+        return Holder(
+            int(data["pid"]), data["stays"] is True, int(data["max_sessions"])
+        )
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _write_holder(fd: int, holder: Holder) -> None:
+    data = {
+        "pid": holder.pid,
+        "stays": holder.stays,
+        "max_sessions": holder.max_sessions,
+    }
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, json.dumps(data).encode(), 0)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def running_limit(state_dir: Path, host: str, config_dir: Path) -> int | None:
+    """The `max_sessions` of the launcher that runs for this host and harness
+    config directory, or None if no launcher runs."""
+    holder = _read_holder(_lock_path(state_dir, host, config_dir))
+    if holder is None or holder.pid == os.getpid() or not _pid_alive(holder.pid):
+        return None
+    return holder.max_sessions
+
+
+def takeover_waits(state_dir: Path, host: str, config_dir: Path) -> bool:
+    """True if a launcher with --stay waits for the host lock."""
+    path = _takeover_path(_lock_path(state_dir, host, config_dir))
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        free = _try_lock(fd, fcntl.LOCK_SH)
+    finally:
+        os.close(fd)
+    return not free
+
+
+def _take_over(fd: int, path: Path) -> int | None:
+    """Wait until the launcher without --stay that holds the host lock stops,
+    then get the lock. Return the descriptor of the held takeover lock, or
+    None if a launcher with --stay holds the host lock or waits for it."""
+    request = os.open(_takeover_path(path), os.O_RDWR | os.O_CREAT)
+    # `takeover_waits` holds a shared lock for a short time to find a waiting
+    # launcher. Try again, so that its check does not stop this launcher.
+    if not _try_lock(request, fcntl.LOCK_EX, TAKEOVER_TRIES):
+        os.close(request)
+        return None
+    logged = False
+    while not _try_lock(fd, fcntl.LOCK_EX):
+        holder = _read_holder(path)
+        if holder is not None and holder.stays:
+            os.close(request)
+            return None
+        if not logged:
+            log.info("launcher: waiting until the launcher without --stay stops")
+            logged = True
+        time.sleep(TAKEOVER_POLL)
+    return request
+
+
+@contextmanager
+def host_lock(
+    state_dir: Path,
+    host: str,
+    config_dir: Path,
+    *,
+    stays: bool = False,
+    max_sessions: int = MAX_SESSIONS,
+) -> Iterator[int | None]:
+    """Hold the launcher lock of this host and harness config directory for
+    the `with` body. The value is the descriptor of the lock file, or None if
+    another launcher holds the lock. With `stays` (--stay or --runner), wait
+    for the lock while a launcher without --stay holds it: that launcher
+    stops at its next tick. A process that `reexec` started keeps the lock of
+    the process before it."""
+    path = _lock_path(state_dir, host, config_dir)
+    request: int | None = None
     fd = _inherited_lock(path)
     if fd is None:
         fd = os.open(path, os.O_RDWR | os.O_CREAT)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            yield None
-            return
+        if not _try_lock(fd, fcntl.LOCK_EX):
+            request = _take_over(fd, path) if stays else None
+            if request is None:
+                os.close(fd)
+                yield None
+                return
     try:
+        # Write the holder before the release of the takeover lock, so that a
+        # second launcher with --stay sees this launcher and does not wait.
+        _write_holder(fd, Holder(os.getpid(), stays, max_sessions))
+        if request is not None:
+            os.close(request)
         yield fd
     finally:
         os.close(fd)
@@ -713,6 +841,9 @@ class Launcher:
     run_rm: RunRm = run_rm
     # Called before each tick, for example to keep the token cache alive.
     before_tick: Callable[[], None] | None = None
+    # Returns True if a launcher with --stay waits for the host lock. This
+    # launcher then stops, so that the waiting launcher gets the lock.
+    takeover: Callable[[], bool] | None = None
     # Runner mode: restore and resume the sessions whose lease the host holds.
     runner: bool = False
     stay: bool = False
@@ -982,10 +1113,11 @@ class Launcher:
                 continue
             log.info("launcher: rejected foreign launch %s", lid)
 
-    def launch_pending(self, launch_id: str | None = None) -> None:
-        """Claim pending launches once, or only the caller's local request."""
+    def launch_pending(self, launch_id: str | None = None) -> bool:
+        """Claim pending launches once, or only the caller's local request.
+        Return True if the process limit held a launch."""
         if not self.launches or not self.ctx.api.has_capability(CAP_LAUNCH):
-            return
+            return False
         running = len(
             self.adapter.live_processes(
                 self.ctx.state.continued_from(self.adapter.harness)
@@ -1075,6 +1207,7 @@ class Launcher:
                 )
             else:
                 log.error("launch %s: no session reported; do not retry", lid)
+        return self._launch_capped
 
     def launch_direct(self, item: LaunchRequest) -> DirectLaunch:
         """Start a session on this host with no launch record. See "The
@@ -1095,7 +1228,10 @@ class Launcher:
             )
         )
         if running >= self.max_sessions:
-            return DirectLaunch(reason="the host is at its process limit")
+            return DirectLaunch(
+                reason=f"the host is at its limit of {self.max_sessions} "
+                "Claude Code processes"
+            )
         try:
             # A request has no launch id, so the argv has no marker.
             result = self.run_claude(
@@ -1490,6 +1626,11 @@ class Launcher:
         ticks = 0
         while max_ticks is None or ticks < max_ticks:
             ticks += 1
+            if self.takeover is not None and self.takeover():
+                # Send no last heartbeat. The sessions still run, and the new
+                # launcher sends the next heartbeat for the same source.
+                log.info("launcher: a launcher with --stay takes over; stopping")
+                return 0
             if self.tick():
                 last_live = self.clock()
             elif (

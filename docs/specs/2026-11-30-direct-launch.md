@@ -72,7 +72,9 @@ command does not start a session, and it exits with an error. With `true` or
    (`--workspace`, else the current directory) must be an absolute path of a
    directory that exists. The command counts the Claude Code processes on the
    host as the launcher does. At the `max_sessions` limit, it starts nothing
-   and exits with an error.
+   and exits with an error. The limit is the limit of the launcher that runs
+   on the host. If no launcher runs, it is the limit in the command's
+   configuration. The local pass does the same (launch spec, "Client").
 2. It starts Claude Code in the workspace, with the launcher options
    (`launcher_claude_args`), and the request options over them, as for a
    launch:

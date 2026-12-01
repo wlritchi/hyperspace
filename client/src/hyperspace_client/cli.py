@@ -1159,27 +1159,36 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
                 and cfg.launches
             )
             if local_pass:
+                adapter = cast(ClaudeCode, ctx.adapter)
+                limit, source = _local_limit(cfg, adapter)
+                capped = False
                 try:
-                    launcher.Launcher(
+                    capped = launcher.Launcher(
                         ctx,
-                        cast(ClaudeCode, ctx.adapter),
+                        adapter,
                         cfg.claude_bin,
                         cfg.heartbeat_interval,
                         None,
                         claude_args=cfg.launcher_claude_args,
-                        max_sessions=cfg.launcher_max_sessions,
+                        max_sessions=limit,
                         workspace=str(Path.cwd().resolve()),
                     ).launch_pending(lid)
                 except Exception as exc:  # noqa: BLE001
                     log.error("launch %s: local pass: %s", lid, exc)
-            if local_pass:
                 try:
                     ctx.api.cancel_launch(harness, lid)
                 except ApiError as exc:
                     if exc.status != 409:
                         raise
                 else:
-                    print("not started; launch was cancelled", file=sys.stderr)
+                    why = (
+                        f": this host is at its limit of {limit} Claude Code "
+                        f"processes (launcher_max_sessions of {source}), and no "
+                        "launcher on it takes launches"
+                        if capped
+                        else ""
+                    )
+                    print(f"not started{why}; launch was cancelled", file=sys.stderr)
             item = ctx.api.get_launch(harness, lid)
             while args.wait and item["state"] not in ("started", "failed", "cancelled"):
                 time.sleep(1)
@@ -1199,6 +1208,17 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
         state.close()
 
 
+def _local_limit(cfg: Config, adapter: ClaudeCode) -> tuple[int, str]:
+    """Return the process limit for a local launch, and its source. Use the
+    limit of the launcher that runs on this host. If none runs, use the limit
+    in this command's configuration. So a limit in the environment of a
+    launcher service also applies to a local launch."""
+    found = launcher.running_limit(cfg.state_dir, cfg.host, adapter.config_dir)
+    if found is not None:
+        return found, "the running launcher"
+    return cfg.launcher_max_sessions, "the client configuration"
+
+
 def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
     """Start the session in this process, with no launch record. See the
     direct launch spec."""
@@ -1213,15 +1233,16 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
     if origin:
         item["origin"] = origin
     print("direct launch: no launch record", file=sys.stderr)
+    adapter = cast(ClaudeCode, ctx.adapter)
     result = launcher.Launcher(
         ctx,
-        cast(ClaudeCode, ctx.adapter),
+        adapter,
         cfg.claude_bin,
         cfg.heartbeat_interval,
         None,
         launches=cfg.launches,
         claude_args=cfg.launcher_claude_args,
-        max_sessions=cfg.launcher_max_sessions,
+        max_sessions=_local_limit(cfg, adapter)[0],
         workspace=str(Path.cwd().resolve()),
     ).launch_direct(item)
     record: dict[str, str] = {"state": "started" if result.session else "failed"}
@@ -1255,7 +1276,14 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             finally:
                 ctx.api.close()
             return 0
-        with launcher.host_lock(cfg.state_dir, cfg.host, adapter.config_dir) as lock:
+        stays = args.stay or args.runner
+        with launcher.host_lock(
+            cfg.state_dir,
+            cfg.host,
+            adapter.config_dir,
+            stays=stays,
+            max_sessions=cfg.launcher_max_sessions,
+        ) as lock:
             if lock is None:
                 if not args.if_absent:
                     raise Exit(1, "a launcher already runs for this host")
@@ -1275,6 +1303,11 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             def before_tick() -> None:
                 _refresh_token(cfg, ctx)
 
+            def takeover() -> bool:
+                return launcher.takeover_waits(
+                    cfg.state_dir, cfg.host, adapter.config_dir
+                )
+
             try:
                 # A runner's main process must not stop when the server is
                 # not available for a short time at its start.
@@ -1290,6 +1323,7 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                     cfg.heartbeat_interval,
                     None if args.stay or args.runner else cfg.launcher_idle_exit,
                     before_tick=before_tick,
+                    takeover=None if stays else takeover,
                     runner=args.runner,
                     stay=args.stay,
                     launches=cfg.launches,
