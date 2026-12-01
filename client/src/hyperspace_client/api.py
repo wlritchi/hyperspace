@@ -247,11 +247,15 @@ class Api:
         the query parameter. The request is not sent again after a timeout:
         the server can still do the work of the first request."""
         params = {k: v for k, v in filters.items() if v}
+        # A (connect, read, write, pool) tuple, not an httpx.Timeout: the
+        # client can be of a different httpx-compatible package (the tests
+        # use the httpx2 client of Starlette), and that package refuses an
+        # httpx.Timeout.
         request = self._client.build_request(
             "GET",
             "/sessions",
             params=params,
-            timeout=httpx.Timeout(self._timeout, read=self.list_timeout),
+            timeout=(self._timeout, self.list_timeout, self._timeout, self._timeout),
         )
         response = self._client.send(request)
         self._raise(response)
