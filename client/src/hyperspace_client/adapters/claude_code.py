@@ -26,7 +26,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import IO, Any, cast
 
 from hyperspace_client.adapters import (
@@ -55,13 +55,19 @@ class Job:
     candidates: tuple[str, ...] = ()
     # The job's worktree (`worktreePath` in its state), if it has one.
     worktree: str | None = None
+    # The session that the job resumes (`resumeSessionId` in its state).
+    resumes: str | None = None
 
     @property
     def session_id(self) -> str | None:
-        """The session that the job writes, if that is beyond doubt: its own
-        id, when that is its only candidate. Else None, and the job is never
-        closed automatically."""
-        return self.own_id if self.candidates == (self.own_id,) else None
+        """The session that the job writes, if that is beyond doubt: the only
+        candidate, if it is the job's own id or the session in its state that
+        it resumes. A candidate that comes only from `continued_from` can be
+        out of date. Else None, and the job is never closed automatically."""
+        if len(self.candidates) != 1:
+            return None
+        sid = self.candidates[0]
+        return sid if sid in (self.own_id, self.resumes) else None
 
 
 @dataclass(frozen=True)
@@ -316,6 +322,11 @@ def _session_id(value: object) -> str | None:
         return validate_session_id(value)
     except ValueError:
         return None
+
+
+def _names_transcript(path: object, session_id: str) -> bool:
+    """True if `path` is a path to the transcript file of the session."""
+    return isinstance(path, str) and PurePath(path).name == f"{session_id}.jsonl"
 
 
 def _read_state(path: Path) -> dict[str, Any] | None:
@@ -1202,10 +1213,11 @@ class ClaudeCode:
         self, continued_from: ContinuedFrom | None = None
     ) -> dict[str, LocalRun]:
         """The `LocalRun` of each session that a live process or a job on this
-        host can write (the rule of `live_processes`). If more than one
-        applies to a session, a live background job comes before a live
-        process of another kind, and both come before a job with no live
-        process."""
+        host can write (the rule of `live_processes`). A live job whose
+        session is known (`Job.session_id`) applies only to that session. If
+        more than one applies to a session, a live background job comes
+        before a live process of another kind, and both come before a job
+        with no live process."""
         out: dict[str, LocalRun] = {}
         sessions = self.config_dir / "sessions"
         paths = sorted(sessions.glob("*.json")) if sessions.is_dir() else []
@@ -1225,9 +1237,16 @@ class ClaudeCode:
                 run = LocalRun("running", job, pid)
             else:
                 run = LocalRun("terminal", None, pid)
-            candidates: list[object] = [own, *sorted(self._job_sessions(job))]
-            if isinstance(own, str):
-                candidates += sorted((continued_from or {}).get(own, ()))
+            known = self.job(run.short, continued_from) if run.short else None
+            candidates: list[object]
+            if known is not None and known.session_id is not None:
+                # A job that continued in another session keeps the id of its
+                # first session, which it does not write.
+                candidates = [known.session_id]
+            else:
+                candidates = [own, *sorted(self._job_sessions(job))]
+                if isinstance(own, str):
+                    candidates += sorted((continued_from or {}).get(own, ()))
             for candidate in candidates:
                 sid = _session_id(candidate)
                 if sid is None:
@@ -1461,11 +1480,21 @@ class ClaudeCode:
         own = _session_id(record.get("sessionId")) if record else None
         if record is None or own is None:
             return None
-        candidates = self.writes(own, record.get("resumeSessionId"), continued_from)
+        resumes = record.get("resumeSessionId")
+        candidates = self.writes(
+            own, resumes, continued_from, record.get("linkScanPath")
+        )
         # Any value other than empty counts, so that the launcher never
         # removes a job that can have a worktree.
         worktree = record.get("worktreePath")
-        return Job(short, mtime, own, candidates, str(worktree) if worktree else None)
+        return Job(
+            short,
+            mtime,
+            own,
+            candidates,
+            str(worktree) if worktree else None,
+            _session_id(resumes),
+        )
 
     def job_names(self) -> set[str]:
         """The names of the job directories now, for `new_job`."""
@@ -1500,29 +1529,40 @@ class ClaudeCode:
         own: str,
         resumes: object = None,
         continued_from: ContinuedFrom | None = None,
+        link: object = None,
     ) -> tuple[str, ...]:
         """The sessions whose transcripts a process or a job with the id `own`
         can write. With exactly one candidate, that is the session. With none
         or more than one, the session is not known: a stale or missing
         `continued_from` cannot show which one it is.
 
-        If `own` has a local transcript with a conversation and `resumes`
-        (the `resumeSessionId` of the job's state) is None or `own`, the only
+        If `resumes` (the `resumeSessionId` of the job's state) is a session
+        id other than `own`, it is the only candidate. Claude Code sets it to
+        the session that the job writes: the session that an older job shape
+        continues, and the new session after a `/clear` or `/resume` in the
+        job. The job's own id can keep a conversation from before that
+        change, or from a `claude --resume` in a terminal, but the job does
+        not write it. If `link` (the `linkScanPath` of the job's state) is
+        present and names a different transcript, there is no candidate.
+
+        Else, if `own` has a local transcript with a conversation, the only
         candidate is `own`. A job that `/background` makes copies the
         conversation of the session into the transcript of its own id and
         continues there, so the sessions that continued in `own` do not
-        count. Else the candidates are `own` if it has a conversation,
-        `resumes`, and the sessions that continued in `own`: an older job
-        shape writes the transcript of the session that it continues, and
-        the transcript of its own id is a stub. A `resumes` that is not a
-        session id gives no candidates."""
-        if resumes is not None and _session_id(resumes) is None:
-            return ()
-        has_own = self._has_conversation(own)
-        if has_own and resumes in (None, own):
+        count. Else the candidates are the sessions that continued in `own`.
+        A `resumes` that is not a session id gives no candidates."""
+        if resumes is not None:
+            resumed = _session_id(resumes)
+            if resumed is None:
+                return ()
+            if resumed != own:
+                if link is not None and not _names_transcript(link, resumed):
+                    return ()
+                return (resumed,)
+        if self._has_conversation(own):
             return (own,)
-        candidates: list[str] = [own] if has_own else []
-        for value in (resumes, *sorted((continued_from or {}).get(own, ()))):
+        candidates: list[str] = []
+        for value in sorted((continued_from or {}).get(own, ())):
             sid = _session_id(value)
             if sid is not None and sid != own and sid not in candidates:
                 candidates.append(sid)
@@ -1549,7 +1589,9 @@ class ClaudeCode:
         own = _session_id(state.get("sessionId"))
         if own is None:
             return None
-        candidates = self.writes(own, state.get("resumeSessionId"), continued_from)
+        candidates = self.writes(
+            own, state.get("resumeSessionId"), continued_from, state.get("linkScanPath")
+        )
         return candidates[0] if len(candidates) == 1 else None
 
     def current_job(self) -> dict[str, Any] | None:

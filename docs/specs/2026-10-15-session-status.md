@@ -285,15 +285,20 @@ payloads have `session_id` J and `transcript_path` J.jsonl, and
 the job starts, J.jsonl holds no conversation; the copy comes some seconds
 later. An older shape also exists: J.jsonl holds only title records or is
 absent, the job continues to write the transcript of S, and the job's state
-can have `resumeSessionId` S. Some jobs have the same id as their session. The
-candidates for the session of a job are:
+can have `resumeSessionId` S. Some jobs have the same id as their session. A
+job can also continue in a different session, and keep J as its name and its
+`sessionId` (main spec, "A job can change its session"). The candidates for
+the session of a job are:
 
-- only J, if J has a local transcript with a conversation and the job's state
-  has no `resumeSessionId` or has J as its `resumeSessionId`. The sessions
+- only `resumeSessionId`, if the job's state has it and it is not J. Claude
+  Code sets it to the session that the job writes. J can have a conversation
+  of its own: from before the job changed its session, or from a
+  `claude --resume J` in a terminal. The job does not write J, so J does not
+  count. If the job's state has a `linkScanPath`, and its file name is not the
+  transcript of `resumeSessionId`, there is no candidate.
+- Else, only J, if J has a local transcript with a conversation. The sessions
   that continued in J do not count: they are the sources of the copy.
-- Else: J, if J has a local transcript with a conversation; `resumeSessionId`,
-  if the job's state has it and it is not J; and each session whose synced
-  metadata says that it continued in J.
+- Else, each session whose synced metadata says that it continued in J.
 
 With exactly one candidate, that is the session of the job: the hooks, the
 status and the `inFlight` hint of the job are for it. With no candidate or
@@ -497,22 +502,25 @@ synced metadata again, just before they run `claude rm`. They act only on
 in each heartbeat, until the job goes away or its state file changes.
 
 Only a job whose session is beyond doubt closes automatically. That is a job
-with its own id J (`sessionId` in its state) for which both of these are true:
+with its own id J (`sessionId` in its state) whose one candidate (see
+"Transitions") comes from the job's state:
 
-- J has a local transcript with a conversation;
-- the job's state has no `resumeSessionId`, or its `resumeSessionId` is J.
+- the `resumeSessionId` of the job's state, if it is not J. This includes a
+  job of the older shape, a job that changed its session, and a job whose own
+  id got a conversation from a `claude --resume J` in a terminal;
+- J, if J has a local transcript with a conversation and the job's state has
+  no `resumeSessionId` or has J. This includes a job that `/background` made,
+  also if the synced metadata of another session says that it continued in J.
 
-Then J is the one candidate (see "Transitions"), also if the synced metadata
-of another session says that it continued in J, and the triggers decide on the
-status of J. This includes a job that `/background` made. Every other job is
-never closed automatically: a job under its own id that writes another
-session, a job whose session is not known, and a job whose own id has a
-conversation while its state resumes another session. While such a job does
-not run, the sweep records it on J and on each candidate, with one of these
-reasons:
+The triggers decide on the status of that session. If the job's state changes
+to a different session during a close, the job stays, and the next sweep
+decides on the new session. Every other job is never closed automatically: a
+job whose one candidate comes only from the synced metadata, which can be out
+of date, and a job whose session is not known. While such a job does not run,
+the sweep records it on J and on each candidate, with one of these reasons:
 
-- `job <short> writes another session; close it yourself` (one candidate,
-  which is not J);
+- `job <short> writes another session; close it yourself` (one candidate, from
+  the synced metadata);
 - `job <short> can write more than one session; close it yourself`;
 - `the session of job <short> is not known; close it yourself` (no candidate).
 
@@ -521,11 +529,9 @@ not change. When a job can close but its backup fails, or the server does not
 have its session, that reason replaces the earlier reason of the job, also on
 the earlier candidates. The user closes such a job with `claude rm`.
 
-This is a limit of the current client: a `done` job that writes another
-session must be closed by hand, also when its session is clear from the job's
-state, for example a job of the older shape that writes the session that the
-user sent to the background, or a job that `claude --bg --resume <sid>`
-started under a new id.
+This is a limit of the current client: a `done` job whose state names only J,
+while J is a stub and the job writes the session that continued in J, must be
+closed by hand.
 
 ## Idle stop
 
@@ -987,9 +993,9 @@ A heartbeat applies only to the credential's own host.
   hold the job's own id J, and the job writes J.jsonl, which has a copy of the
   conversation (see "Transitions"). Such a job closes automatically. For a job
   of the older shape, which writes the transcript of a session S, the ids are
-  not confirmed. The client acts on S only when S is the one candidate, and it
-  never closes such a job automatically (see "Closing a done session"): the
-  user closes it by hand.
+  not confirmed. The client acts on S only when S is the one candidate. It
+  closes such a job automatically only when its state names S (see "Closing a
+  done session").
 - A launcher resumes a session as a background job with
   `claude --bg --resume <sid>`, in the session's lease workspace. Claude Code
   then continues the session under the same id. If the session already runs,

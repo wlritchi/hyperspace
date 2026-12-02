@@ -562,6 +562,10 @@ def close_job(
         if again is None:
             return None
         if again.session_id != sid:
+            # A job that now writes another known session is not ready: the
+            # next sweep decides on the status of that session.
+            if again.session_id is not None:
+                return None
             return NotClosed(blocked_reason(again), refused=False)
         # Never with --discard-unpushed or --force-remove-worktree: a refusal
         # keeps the work, and the user decides.

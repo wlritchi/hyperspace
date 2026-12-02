@@ -561,7 +561,7 @@ def test_the_runner_does_not_resume_a_session_that_a_job_writes(
     assert [argv[-2] for argv in calls] == [s.stem]
 
 
-def test_only_a_job_that_writes_its_own_id_closes(
+def test_only_a_job_whose_session_is_beyond_doubt_closes(
     server: Server, fake: FakeClaude, ctx: Context
 ) -> None:
     # A job whose state names the session that it resumes.
@@ -586,9 +586,9 @@ def test_only_a_job_that_writes_its_own_id_closes(
     job_dir(fake, "ee", sessionId=j5.stem, resumeSessionId=j5.stem)
     jobs = fake.adapter.jobs(ctx.state.continued_from(H))
     assert [(x.short, x.session_id, x.own_id, x.candidates) for x in jobs] == [
-        ("aa", None, j.stem, (s.stem,)),
+        ("aa", s.stem, j.stem, (s.stem,)),
         ("bb", None, j2.stem, (s2.stem,)),
-        ("cc", None, j3.stem, (j3.stem, s.stem)),
+        ("cc", s.stem, j3.stem, (s.stem,)),
         ("dd", j4.stem, j4.stem, (j4.stem,)),
         ("ee", j5.stem, j5.stem, (j5.stem,)),
     ]
@@ -596,37 +596,68 @@ def test_only_a_job_that_writes_its_own_id_closes(
     run = launcher(ctx, fake, run_rm=rm)
     run.tick()
     run.tick()
-    assert rm.calls == [["claude", "rm", "dd"], ["claude", "rm", "ee"]]
-    # A job that writes another session stays, also when each of its
-    # sessions is done.
+    assert rm.calls == [["claude", "rm", x] for x in ("aa", "cc", "dd", "ee")]
+    # A job whose session comes only from the synced metadata stays, also
+    # when its session is done: the metadata can be out of date.
     another = "writes another session; close it yourself"
-    assert close_blocked(ctx, j.stem) == f"job aa {another}"
     assert close_blocked(ctx, s2.stem) == f"job bb {another}"
-    reason = "job cc can write more than one session; close it yourself"
-    assert close_blocked(ctx, j3.stem) == reason
+    assert close_blocked(ctx, j.stem) is None
+    assert close_blocked(ctx, j3.stem) is None
 
 
-def test_a_job_whose_own_id_has_a_competing_conversation_is_not_closed(
-    server: Server, fake: FakeClaude, ctx: Context
+@pytest.mark.parametrize("cause", ["terminal resume", "switch in the job"])
+def test_a_job_whose_own_id_has_a_conversation_closes_on_the_session_it_resumes(
+    server: Server, fake: FakeClaude, ctx: Context, cause: str
 ) -> None:
-    # `claude --resume J` in a terminal gave J a conversation, while the job
-    # wrote S. The job's state names S.
-    s, j = background_job(fake)
-    fake.write(j, prompt("in a terminal", cwd=WS))
+    # J has a conversation, but the job's state names S. Either `claude
+    # --resume J` in a terminal gave J a conversation while the job wrote S,
+    # or the job wrote J and then continued in S (`/clear` or `/resume` in
+    # the job). In both cases the job writes S.
+    if cause == "terminal resume":
+        s, j = background_job(fake)
+        fake.write(j, prompt("in a terminal", cwd=WS))
+    else:
+        j, s = fake.transcript(WS), fake.transcript(WS)
+        fake.write(j, prompt("first", cwd=WS))
+        fake.write(s, prompt("after the switch", cwd=WS))
     sync(ctx, s)
     sync(ctx, j)
     add_status(ctx, j.stem, "done")
     add_status(ctx, s.stem, "working", kind="hook")
-    job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=s.stem)
+    job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=s.stem, linkScanPath=str(s))
+    rm = Rm()
+    run = launcher(ctx, fake, run_rm=rm)
+    run.tick()
+    run.tick()
+    # The status of J does not count.
+    assert rm.calls == []
+    for sid in (s, j):
+        assert close_blocked(ctx, sid.stem) is None
+    add_status(ctx, s.stem, "done")
+    (fake.root / "jobs" / "aa" / "state.json").touch()
+    run.tick()
+    assert rm.calls == [["claude", "rm", "aa"]]
+
+
+def test_a_job_whose_link_scan_names_another_transcript_is_not_closed(
+    server: Server, fake: FakeClaude, ctx: Context
+) -> None:
+    j, s = fake.transcript(WS), fake.transcript(WS)
+    fake.write(j, prompt("first", cwd=WS))
+    fake.write(s, prompt("after the switch", cwd=WS))
+    for x in (j, s):
+        sync(ctx, x)
+        add_status(ctx, x.stem, "done")
+    job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=s.stem, linkScanPath=str(j))
+    (job,) = fake.adapter.jobs()
+    assert (job.session_id, job.candidates) == (None, ())
     rm = Rm()
     run = launcher(ctx, fake, run_rm=rm)
     run.tick()
     run.tick()
     assert rm.calls == []
-    for sid in (s, j):
-        assert close_blocked(ctx, sid.stem) == (
-            "job aa can write more than one session; close it yourself"
-        )
+    reason = "the session of job aa is not known; close it yourself"
+    assert close_blocked(ctx, j.stem) == reason
 
 
 def test_a_change_of_the_job_state_during_the_close_keeps_the_job(
@@ -639,21 +670,28 @@ def test_a_change_of_the_job_state_during_the_close_keeps_the_job(
     directory = job_dir(fake, "aa", sessionId=j.stem)
     other = str(uuid.uuid4())
     real = launcher_module.back_up
+    resumes = [other]
 
     def back_up(*args: Any) -> None:
         real(*args)
         # The job's state now names another session.
         (directory / "state.json").write_text(
-            json.dumps({"sessionId": j.stem, "resumeSessionId": other})
+            json.dumps({"sessionId": j.stem, "resumeSessionId": resumes[0]})
         )
 
     monkeypatch.setattr(launcher_module, "back_up", back_up)
     rm = Rm()
     run = launcher(ctx, fake, run_rm=rm)
     run.tick()
+    assert rm.calls == []
+    # The job now writes the other session: the next sweep decides on it.
+    assert close_blocked(ctx, j.stem) is None
+    (directory / "state.json").write_text(json.dumps({"sessionId": j.stem}))
+    resumes[0] = "not a session"
+    run.tick()
     run.tick()
     assert rm.calls == []
-    reason = "job aa can write more than one session; close it yourself"
+    reason = "the session of job aa is not known; close it yourself"
     assert close_blocked(ctx, j.stem) == reason
 
 
@@ -696,13 +734,13 @@ def test_the_hooks_of_a_job_under_its_own_id_act_on_its_session(
     assert queued is not None
     assert (queued[0]["status"], queued[0]["wake"]) == ("waiting", "local")
     assert ctx.state.wanted_status(H, j.stem) is None
-    # The job writes another session, so its end does not close it.
+    # The job's state names S, so its end closes it when S is done.
     ctx.state.drop_wanted_status(H, s.stem)
     event = add_status(ctx, s.stem, "done")
     ctx.state.save_status(H, s.stem, event, None)
     started.clear()
     handle({**payload, "hook_event_name": "SessionEnd"}, cfg, start=started.append)
-    assert not any("--close-job" in args for args in started)
+    assert any("--close-job" in args for args in started)
 
 
 @needs_proc
@@ -1121,7 +1159,7 @@ def old_done_stub(ctx: Context, j: Path) -> None:
 
 
 def close_blocked(ctx: Context, sid: str) -> str | None:
-    return ctx.api.state(H, sid)["liveness"].get("close_blocked")  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    return ctx.api.state(H, sid).get("liveness", {}).get("close_blocked")
 
 
 def test_a_job_that_more_than_one_session_continued_in_is_not_closed(
@@ -1150,12 +1188,10 @@ def test_a_job_that_more_than_one_session_continued_in_is_not_closed(
     reason = "job aa can write more than one session; close it yourself"
     for sid in (j.stem, s.stem, t.stem):
         assert close_blocked(ctx, sid) == reason
-    # With one other session that the job can write, the job stays, and the
-    # reason changes.
-    (fake.root / "jobs" / "aa" / "state.json").write_text(
-        json.dumps({"sessionId": j.stem, "resumeSessionId": t.stem})
-    )
+    # With one other session from the synced metadata, the job stays, and
+    # the reason changes.
     ctx.state.save_session(SessionRecord(H, s.stem, workspace=WS), ("metadata",))
+    (fake.root / "jobs" / "aa" / "state.json").touch()
     rm = Rm()
     run = launcher(ctx, fake, run_rm=rm)
     run.tick()
@@ -1164,6 +1200,12 @@ def test_a_job_that_more_than_one_session_continued_in_is_not_closed(
     reason = "job aa writes another session; close it yourself"
     assert close_blocked(ctx, j.stem) == close_blocked(ctx, t.stem) == reason
     assert close_blocked(ctx, s.stem) is None
+    # A state that resumes T makes T the session of the job, and T is done.
+    (fake.root / "jobs" / "aa" / "state.json").write_text(
+        json.dumps({"sessionId": j.stem, "resumeSessionId": t.stem})
+    )
+    run.tick()
+    assert rm.calls == [["claude", "rm", "aa"]]
 
 
 def test_a_job_with_no_mapping_to_its_session_is_not_closed(
@@ -1288,9 +1330,11 @@ def test_a_job_that_can_write_more_than_one_session_acts_on_none(
     t = fake.transcript(WS)
     fake.write(t, prompt("other", cwd=WS))
     continued(fake, j, t)
+    sync(ctx, s)
     sync(ctx, t)
-    # The job's state names S; the synced metadata says that T continued in J.
-    directory = job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=s.stem)
+    # The job's state names only J, which is a stub; the synced metadata says
+    # that S and T continued in J.
+    directory = job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=j.stem)
     hook_env(monkeypatch, fake, directory)
     register(fake, sessionId=j.stem, jobId="aa")
     monkeypatch.setenv(SESSION_ENV, j.stem)
@@ -1461,9 +1505,9 @@ def test_a_job_whose_session_is_not_known_takes_no_status_notices(
         s, t = fake.transcript(WS), fake.transcript(WS)
         fake.write(s, prompt("one", cwd=WS))
         fake.write(t, prompt("two", cwd=WS))
-        continued(fake, j, t)
+        continued(fake, j, s, t)
+        sync(ctx, s)
         sync(ctx, t)
-        resumes = s.stem
     directory = job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=resumes)
     hook_env(monkeypatch, fake, directory)
     register(fake, sessionId=j.stem, jobId="aa")
@@ -1529,8 +1573,10 @@ def acts_on_none(
 
 @needs_proc
 @pytest.mark.parametrize("incoming", ["own", "resumed"])
-@pytest.mark.parametrize("competitor", ["own conversation", "continued link"])
-def test_a_job_with_a_competing_session_acts_on_none_under_each_of_its_ids(
+@pytest.mark.parametrize(
+    "competitor", ["own conversation", "continued link", "link scan"]
+)
+def test_a_job_that_resumes_a_session_acts_on_it_under_each_of_its_ids(
     server: Server,
     fake: FakeClaude,
     ctx: Context,
@@ -1540,29 +1586,43 @@ def test_a_job_with_a_competing_session_acts_on_none_under_each_of_its_ids(
     competitor: str,
 ) -> None:
     # The job's state names J and S. J also has a conversation, or the
-    # synced metadata says that T continued in J. The process and the hooks
-    # can name J or S.
+    # synced metadata says that T continued in J: the job still writes S.
+    # Only a `linkScanPath` that names another transcript makes the session
+    # of the job not known. The process and the hooks can name J or S.
     s, j = background_job(fake)
     sessions = (s.stem, j.stem)
+    state: dict[str, Any] = {"sessionId": j.stem, "resumeSessionId": s.stem}
     if competitor == "own conversation":
         fake.write(j, prompt("in a terminal", cwd=WS))
-    else:
+    elif competitor == "continued link":
         t = fake.transcript(WS)
         fake.write(t, prompt("other", cwd=WS))
         continued(fake, j, t)
         sync(ctx, t)
         sessions += (t.stem,)
-    directory = job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=s.stem)
+    else:
+        state["linkScanPath"] = str(j)
+    directory = job_dir(fake, "aa", **state)
     hook_env(monkeypatch, fake, directory)
     register(fake, sessionId=j.stem, jobId="aa")
     named = j if incoming == "own" else s
     monkeypatch.setenv(SESSION_ENV, named.stem)
-    assert _current(ctx.state) is None
-    with pytest.raises(Exit, match="the session of this background job is not known"):
-        _target(None, _current(ctx.state))
     cfg = Config(host="laptop", state_dir=tmp_path / "state")
     payload = {"transcript_path": str(named), "cwd": WS}
-    acts_on_none(ctx, cfg, payload, sessions)
+    if competitor == "link scan":
+        assert _current(ctx.state) is None
+        with pytest.raises(
+            Exit, match="the session of this background job is not known"
+        ):
+            _target(None, _current(ctx.state))
+        acts_on_none(ctx, cfg, payload, sessions)
+        return
+    assert _current(ctx.state) == s.stem
+    started: list[list[str]] = []
+    handle({**payload, "hook_event_name": "Stop"}, cfg, start=started.append)
+    assert ctx.state.wanted_status(H, s.stem) is not None
+    for x in sessions[1:]:
+        assert ctx.state.wanted_status(H, x) is None
 
 
 @needs_proc
@@ -1657,20 +1717,24 @@ def test_a_failed_close_replaces_the_old_reason(
     failure: str,
 ) -> None:
     j, s, t = (fake.transcript(WS) for _ in range(3))
-    for x in (j, s, t):
+    fake.write(j, *stub_records(j.stem))
+    for x in (s, t):
         fake.write(x, prompt("work", cwd=WS))
-    continued(fake, j, t)
-    for x in (s, t) if failure == "not found" else (j, s, t):
+    continued(fake, j, s, t)
+    for x in (s, t):
         sync(ctx, x)
-    job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=s.stem)
+    job_dir(fake, "aa", sessionId=j.stem, resumeSessionId=j.stem)
     rm = Rm()
     run = launcher(ctx, fake, run_rm=rm)
     run.tick()
     run.tick()
     old = "job aa can write more than one session; close it yourself"
-    for x in (s, t) if failure == "not found" else (j, s, t):
+    for x in (s, t):
         assert close_blocked(ctx, x.stem) == old
     # Now the job writes only J, but its close fails.
+    fake.write(j, prompt("work", cwd=WS))
+    if failure == "backup":
+        sync(ctx, j)
     job_dir(fake, "aa", sessionId=j.stem)
     ctx.state.save_session(SessionRecord(H, t.stem, workspace=WS), ("metadata",))
     if failure == "backup":

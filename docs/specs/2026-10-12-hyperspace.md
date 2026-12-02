@@ -125,6 +125,15 @@ They control the design.
   conversation into S's transcript. Thus a live process can register under J
   while it writes S, and `claude --resume J` finds no conversation. Some jobs
   use the same id as their session; the client must handle each shape.
+- **A job can change its session.** A job keeps its name and its `sessionId`
+  for all its life, but it can continue in a different session, for example
+  after a `/clear` or a `/resume` in the job. Claude Code then writes the new
+  session id into `resumeSessionId`, and the path of its transcript into
+  `linkScanPath`. A respawn of the job resumes that session. Thus the short id
+  of a job can be the short id of a session that the job does not write, and
+  `claude attach <short>` shows the other session. The client expects
+  `linkScanPath` to name the transcript of `resumeSessionId`, and if it names
+  a different transcript, the session of the job is not known.
 - **Hook output is part of the transcript.** Claude Code writes the output of
   a SessionStart hook into the transcript as an `attachment` record of type
   `hook_success`, and gives it to the model. A synchronous SessionStart hook

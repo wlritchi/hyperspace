@@ -191,6 +191,37 @@ def test_local_runs_tell_running_stopped_and_terminal(tmp_path: Path) -> None:
     )
 
 
+@needs_proc
+@pytest.mark.parametrize("registered", ["first", "current"])
+def test_a_job_that_continued_in_another_session_shows_only_on_it(
+    tmp_path: Path, registered: str
+) -> None:
+    # The job started in its first session, then continued in a new session
+    # (`/clear` or `/resume` in the job). Its name stays the short id of the
+    # first session, but `claude attach` shows the current session.
+    fake = FakeClaude(tmp_path / "claude")
+    first = conversation(fake)
+    current = conversation(fake)
+    short = first[:8]
+    path = job(fake.root, short, first, resumeSessionId=current)
+    sid = first if registered == "first" else current
+    register(fake.root, sessionId=sid, kind="bg", jobId=short)
+    runs = fake.adapter.local_runs()
+    assert runs.get(current) == LocalRun("running", short, os.getpid())
+    assert first not in runs
+    # When the job stops, it is still a job of the current session only.
+    (fake.root / "sessions" / f"{os.getpid()}.json").unlink()
+    runs = fake.adapter.local_runs()
+    assert runs.get(current) == LocalRun("stopped", short)
+    assert first not in runs
+    # A `linkScanPath` that names the first transcript makes the session of
+    # the job not known: it shows on no session.
+    state = json.loads(path.read_text())
+    state["linkScanPath"] = str(fake.transcript(WS, first))
+    path.write_text(json.dumps(state))
+    assert fake.adapter.local_runs() == {}
+
+
 # --- Actions -----------------------------------------------------------------------
 
 

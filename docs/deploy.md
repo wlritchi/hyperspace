@@ -260,10 +260,9 @@ runs `claude rm <job>`, which removes the job from `claude agents` and deletes
 the job's worktree. If `claude rm` refuses, for example because the worktree
 has commits that are not pushed, the job stays, and `hyperspace ls` shows
 `done, not closed: <reason>`. The launcher never forces the removal. A job
-that has its own id and writes the transcript of another session (an older
-shape of a session that you sent to the background) also stays, with the
-reason `job <short> writes another session; close it yourself`. Close such a
-job with `claude rm <short>`.
+whose session the launcher cannot find from the job's state also stays, with a
+reason that ends in `close it yourself`. Close such a job with
+`claude rm <short>`.
 
 The launcher also stops the process of an idle background job, so that a
 backlog of open sessions does not keep a Claude Code process for each session.
