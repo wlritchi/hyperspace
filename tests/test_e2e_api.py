@@ -381,8 +381,17 @@ def test_hosts_register_as_themselves(env: Env) -> None:
     assert r.json()["name"] == "agent-1"
     hosts = env.client.get("/v1/hosts", headers=env.h("laptop")).json()["hosts"]
     assert [h["name"] for h in hosts] == ["agent-1"]
-    r = env.client.put("/v1/hosts/self", headers=env.h("agent"), json={"kind": "pod"})
-    assert r.status_code == 400
+    assert hosts[0]["home"] == "/home/agent"
+
+
+@pytest.mark.parametrize("body", [{"kind": "pod"}, {}, {"kind": "workstation"}])
+def test_hosts_register_with_any_kind_or_none(env: Env, body: dict[str, Any]) -> None:
+    # Old clients send a host kind; the server accepts and ignores it.
+    r = env.client.put("/v1/hosts/self", headers=env.h("agent"), json=body)
+    assert r.status_code == 200
+    assert "kind" not in r.json()
+    hosts = env.client.get("/v1/hosts", headers=env.h("laptop")).json()["hosts"]
+    assert ["kind" in h for h in hosts] == [False]
 
 
 def test_revocation_takes_effect(env: Env) -> None:

@@ -80,6 +80,8 @@ MAX_LAUNCH_PROMPT = 64 * 1024
 MAX_LAUNCH_NAME = 128
 
 FileKind = Literal["log", "blob"]
+# No code reads a host kind. Released clients import `HostKind`, and they
+# can get this package in a newer version, so the names stay.
 HostKind = Literal["workstation", "runner"]
 ReadScope = Literal["own", "granted", "all"]
 Scope = Literal["append", "read", "grant", "wake", "reopen", "launch"]
@@ -536,7 +538,6 @@ class WhoAmI(TypedDict):
 
 
 class HostInfo(TypedDict):
-    kind: HostKind
     home: NotRequired[str]
     config_dirs: NotRequired[list[str]]
     os: NotRequired[str]

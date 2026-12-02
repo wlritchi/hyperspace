@@ -45,7 +45,6 @@ from hyperspace_protocol import (
     HEADER_SHA256,
     HEADER_WORKSPACE,
     HEADER_WORKSPACE_UTF8,
-    HOST_KINDS,
     LIVENESS_STATES,
     MAX_BODY,
     STATUSES,
@@ -688,10 +687,8 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
     @authed("append")
     async def put_host(request: Request, principal: Principal) -> Response:
         body = await read_json(request)
-        kind = body.get("kind")
-        if kind not in HOST_KINDS:
-            raise ApiError("bad_request", f"kind must be one of {list(HOST_KINDS)}")
-        info: dict[str, Any] = {"kind": kind}
+        # Old clients send a host kind. The server ignores it.
+        info: dict[str, Any] = {}
         for name in ("home", "os"):
             if isinstance(body.get(name), str):
                 info[name] = body[name][:4096]

@@ -53,6 +53,13 @@ def store(tmp_path: Path, clock: Clock) -> Iterator[Store]:
     s.close()
 
 
+def test_host_records_have_no_kind(store: Store) -> None:
+    # The fixture registers the hosts with the kind of an older server.
+    assert [h["name"] for h in store.list_hosts(ACCOUNT)] == ["agent-1", "laptop"]
+    assert all("kind" not in h for h in store.list_hosts(ACCOUNT))
+    assert "kind" not in (store.get_host(ACCOUNT, "laptop") or {})
+
+
 def start(store: Store, key: SessionKey = PARENT) -> None:
     gen = store.create_generation(key, "transcript.jsonl", LAPTOP, "root")["id"]
     data = b"one\n"

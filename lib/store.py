@@ -1050,6 +1050,8 @@ class Store:
     @staticmethod
     def _host_record(row: sqlite3.Row) -> HostRecord:
         info: dict[str, Any] = json.loads(row["info"])
+        # Older servers stored a host kind.
+        info.pop("kind", None)
         record: dict[str, Any] = {
             **info,
             "name": row["name"],
