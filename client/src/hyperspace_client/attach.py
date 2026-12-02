@@ -93,6 +93,11 @@ class Row:
             label += f"; stale: {self.holder} holds the lease"
         return label
 
+    def where(self, cell: str) -> str:
+        """The place that the row shows. `cell` is the where cell of
+        `status_row`."""
+        return self.local_label() if self.group == HERE else cell
+
 
 def rows(
     sessions: Sequence[SessionSummary],
@@ -411,12 +416,18 @@ class Picker:
 
     def visible(self) -> list[Row]:
         text = self.text.lower()
-        found = [
-            r
-            for r in self.found
-            if not text or r.session_id.startswith(text) or text in r.title.lower()
-        ]
+        found = [r for r in self.found if not text or self._matches(r, text)]
         return ordered(found, self.cells, self.by_time)
+
+    def _matches(self, r: Row, text: str) -> bool:
+        """`text` is the start of the session id, or is in the status, the
+        place, the title or the note. The age changes with time, so the filter
+        does not use it."""
+        if r.session_id.startswith(text):
+            return True
+        _, _, cells = self.cells(r.summary)
+        fields = (cells[1], r.where(cells[2]), r.title, cells[5])
+        return any(text in f.lower() for f in fields)
 
     def reload(self) -> None:
         try:
@@ -569,7 +580,7 @@ class Picker:
 
     def _line(self, r: Row) -> str:
         _, _, cells = self.cells(r.summary)
-        where = r.local_label() if r.group == HERE else cells[2]
+        where = r.where(cells[2])
         return (
             f"  {cells[0][:8]}  {cells[1][:24]:<24}  {where[:36]:<36}  "
             f"{cells[3]:>5}  {cells[4]}  {cells[5]}"

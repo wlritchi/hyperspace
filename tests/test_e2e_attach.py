@@ -612,6 +612,27 @@ def test_the_filter_keeps_the_rows_whose_title_matches() -> None:
     assert recorder.done == [next(r for r in found if r.title == "Review").session_id]
 
 
+def test_the_filter_matches_the_place_the_note_and_the_id_prefix() -> None:
+    here = summary({"state": "held", "host": "laptop"}, title="a")
+    remote = summary({"state": "held", "host": "agent-1"}, title="b")
+    noted = summary({"state": "held", "host": "laptop"}, title="c")
+    noted["state"]["status"] = {"status": "waiting", "note": "Waits for the CI run"}  # pyright: ignore[reportGeneralTypeIssues]
+    found = rows([here, remote, noted], {}, set(), "laptop")
+    p = picker(found, Recorder())
+    p.reload()
+
+    def titles(text: str) -> list[str]:
+        p.text = text
+        return sorted(r.title for r in p.visible())
+
+    assert titles("AGENT-1") == ["b"]
+    assert titles("no local copy") == ["a", "c"]
+    assert titles("ci run") == ["c"]
+    assert titles("waiting") == ["c"]
+    assert titles(here["session_id"][:8]) == ["a"]
+    assert titles(here["session_id"][9:13]) == []
+
+
 @pytest.mark.usefixtures("no_terminal")
 def test_escape_sequences_from_the_server_do_not_reach_the_terminal(
     ctx: Context, fake: FakeClaude, tmp_path: Path
