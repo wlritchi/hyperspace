@@ -166,7 +166,7 @@ def test_the_local_configuration_replaces_each_field() -> None:
     )
     assert found is not None
     assert found.ways == (Way(SSH, dest="luc@laptop.ts.net"),)
-    assert found.client == "/opt/hs/hyperspace" and found.local
+    assert found.client == "hyperspace" and found.local
     found = reach.remote(
         record(LAPTOP, client="/opt/hs/hyperspace"),
         HostOverride(client="/usr/local/bin/hyperspace"),

@@ -152,7 +152,9 @@ reach = [{ via = "kubectl", namespace = "agents", pod = "deploy/agent-1" }]
 client = "/usr/local/bin/hyperspace"
 ```
 
-- `[attach.hosts.<host>]` replaces what the host sends, field by field. In a
+- `[attach.hosts.<host>]` replaces what the host sends, field by field. With a
+  local `reach`, the client path also comes only from the local configuration
+  (or is `hyperspace`), because a local way gets no confirmation. In a
   `kubectl` entry here, `pod` can name a workload (`deploy/<name>`), so that
   the name does not change when the pod restarts, and the entry can have
   `context`. The client trusts these values, because the user wrote them.

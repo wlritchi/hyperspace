@@ -225,7 +225,8 @@ def remote(
     if not usable:
         return None
     client = override.client if override is not None else None
-    if client is None and record is not None:
+    # A local way gets no confirmation, so the host must not choose its client.
+    if client is None and record is not None and not local:
         client = parse_client(record.get("client"))
     return Remote(tuple(usable), client or DEFAULT_CLIENT, local)
 
