@@ -372,6 +372,41 @@ def test_a_failed_resume_shows_the_launcher_reason(
     assert term.attached == []
 
 
+def test_a_resume_that_would_open_the_session_of_a_moved_job_is_refused(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    # The job `<sid short>` continues another session after a `/clear` in
+    # it, and has a worktree, so the launcher does not remove it. Claude
+    # Code would wake it into the other session.
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    sid = synced(ctx, fake, workspace)
+    other = conversation(fake)
+    state = job(
+        fake.root,
+        sid[:8],
+        sid,
+        state="stopped",
+        resumeSessionId=other,
+        worktreePath=str(workspace),
+    )
+    row = row_of(ctx, fake, sid)
+    assert row.action == RESUME
+    term = Terminal()
+    a = actions(ctx, fake, term, tmp_path)
+    message = a.do(row)
+    assert message == (
+        f"{sid[:8]}: not resumed: its job {sid[:8]} now continues the session"
+        f" {other} and has a worktree, so a resume would open that session; to"
+        f" resume this session, remove the job (claude rm {sid[:8]})"
+    )
+    bg = a.launcher.run_claude
+    assert isinstance(bg, Bg)
+    assert bg.calls == []
+    assert json.loads(state.read_text())["resumeSessionId"] == other
+    assert term.attached == []
+
+
 @needs_proc
 def test_a_stopped_job_is_attached_not_resumed(
     ctx: Context, fake: FakeClaude, tmp_path: Path

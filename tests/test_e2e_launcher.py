@@ -1978,6 +1978,21 @@ def test_the_fake_copies_a_session_that_has_a_job_record_for_options(
     assert fake.adapter.find_transcripts(copy)
 
 
+def test_the_fake_wakes_a_job_into_the_session_that_it_continues(
+    ctx: Context, fake: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Claude Code 2.1.301 `claude --bg --resume <sid>` with no options wakes
+    # the job `<sid short>` into the session `other` that it continues
+    # (measured on 2026-12-02).
+    sid, other, path = moved_job(ctx, fake, tmp_path)
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "resume")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(fake.root))
+    argv = [sys.executable, FAKE, "--bg", "--resume", sid]
+    assert run_bg(argv, str(tmp_path), 30).returncode == 0
+    assert job_ids(fake) == {sid[:8]: sid}
+    assert json.loads(path.read_text())["resumeSessionId"] == other
+
+
 def test_a_refused_rm_blocks_the_resume(
     ctx: Context,
     fake: FakeClaude,
@@ -2117,6 +2132,137 @@ def test_a_job_with_a_worktree_resumes_with_its_saved_options(
     assert record["respawnFlags"] == ["--name", "w", *args, *turn]
     assert record["worktreePath"] == str(tmp_path / "ws")
     assert f"changed to {shlex.join([*args, *turn])}" in caplog.text
+
+
+def moved_job(
+    ctx: Context, fake: FakeClaude, tmp_path: Path, **extra: Any
+) -> tuple[str, str, Path]:
+    """A held session whose job, under the session's short id, continues
+    another session, as after a `/clear` in the job. Return the session id,
+    the id of the other session, and the job's state.json."""
+    sid = held_session(ctx, fake, tmp_path / "ws")
+    set_status(ctx, sid, "working")
+    other = fake.transcript(str(tmp_path / "ws"))
+    fake.write(other, prompt("again"), text_reply())
+    path = job(
+        fake,
+        sid[:8],
+        sid,
+        state="stopped",
+        resumeSessionId=other.stem,
+        linkScanPath=str(other),
+        respawnFlags=["--model", "opus"],
+        **extra,
+    )
+    return sid, other.stem, path
+
+
+def test_a_job_that_continued_in_another_session_is_removed_before_the_resume(
+    ctx: Context,
+    fake: FakeClaude,
+    host: Host,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="hyperspace")
+    sid, other, _ = moved_job(ctx, fake, tmp_path)
+    run = runner(ctx, host, Bg(), Clock())
+    fake_jobs(fake, monkeypatch, run)
+    # The launcher removes the job first. Else Claude Code would wake it into
+    # the other session.
+    assert run.resume(sid, RESUME_WORKING) is True
+    assert job_ids(fake) == {sid[:8]: sid}
+    assert fake.adapter.job(sid[:8]) is not None
+    assert fake.adapter.job(sid[:8]).resumes == sid  # pyright: ignore[reportOptionalMemberAccess]
+    assert (
+        f"removed the job {sid[:8]}, which continued the session {other}, before"
+        " the resume"
+    ) in caplog.text
+
+
+def test_a_job_with_a_worktree_that_continued_in_another_session_blocks_the_resume(
+    ctx: Context,
+    fake: FakeClaude,
+    host: Host,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sid, other, path = moved_job(ctx, fake, tmp_path, worktreePath=str(tmp_path))
+    saved = path.read_text()
+    run = runner(ctx, host, Bg(), Clock())
+    fake_jobs(fake, monkeypatch, run)
+    calls: list[list[str]] = []
+    bg = run.run_claude
+
+    def counted(
+        argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
+    ) -> RunResult:
+        calls.append(argv)
+        return bg(argv, cwd, timeout, env)
+
+    run.run_claude = counted
+    assert run.resume(sid, RESUME_WORKING) is False
+    assert run.resume(sid, RESUME_WORKING) is False
+    # No `claude rm`, no wake into the other session, and the job's saved
+    # options stay.
+    assert calls == []
+    assert path.read_text() == saved
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert errors == [
+        (
+            f"{sid}: not resumed: its job {sid[:8]} now continues the session"
+            f" {other} and has a worktree, so a resume would open that session;"
+            f" to resume this session, remove the job (claude rm {sid[:8]})"
+        )
+    ]
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs /proc")
+def test_a_running_job_that_continued_in_another_session_blocks_the_resume(
+    ctx: Context,
+    fake: FakeClaude,
+    host: Host,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sid, other, _ = moved_job(ctx, fake, tmp_path)
+    run = runner(ctx, host, Bg(), Clock())
+    fake_jobs(fake, monkeypatch, run)
+    # The job's process registers under the session that it continues
+    # (measured with Claude Code 2.1.301).
+    stat = Path(f"/proc/{os.getpid()}/stat").read_text()
+    start = stat[stat.rfind(")") + 2 :].split()[19]
+    registry = fake.root / "sessions" / f"{os.getpid()}.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "procStart": start,
+                "kind": "bg",
+                "sessionId": other,
+                "jobId": sid[:8],
+            }
+        )
+    )
+    assert run.resume(sid, RESUME_WORKING) is False
+    # No `claude rm`, which would stop the job.
+    assert fake.adapter.job(sid[:8]).resumes == other  # pyright: ignore[reportOptionalMemberAccess]
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert errors == [
+        (
+            f"{sid}: not resumed: its job {sid[:8]} now continues the session"
+            f" {other}, which runs; stop that job first"
+        )
+    ]
+    # When the job stops, the launcher removes it and resumes the session.
+    registry.unlink()
+    assert run.resume(sid, RESUME_WORKING) is True
+    assert job_ids(fake) == {sid[:8]: sid}
+    assert fake.adapter.job(sid[:8]).resumes == sid  # pyright: ignore[reportOptionalMemberAccess]
 
 
 def test_a_resume_back_into_the_jobs_worktree_is_not_a_move(

@@ -15,7 +15,9 @@ exits 0, as `claude --bg` does after it gives the job to the daemon.
 
 `FAKE_CLAUDE_MODE=resume` copies the job records of Claude Code 2.1.301 in
 `CLAUDE_CONFIG_DIR`. `--bg --resume <sid>` continues the session in place,
-in its job record, or with no record in a new job `<sid[:8]>`. If options
+in its job record, or with no record in a new job `<sid[:8]>`. A job record
+whose `resumeSessionId` names another session wakes into that session, as
+in Claude Code. If options
 come before `--bg` and a job record has `sessionId` <sid>, or if
 `FAKE_CLAUDE_COPY` is set, it starts a copy under a new id: a new job, and a
 new transcript with the records of the session under the new id.
@@ -79,8 +81,9 @@ def resume(config: str, sid: str, options: bool) -> None:
         own = sid
         path = os.path.join(jobs, own[:8], "state.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    resumed = state.get("resumeSessionId") or own
     state.update(
-        sessionId=own, resumeSessionId=own, state="working", detail="Reading files"
+        sessionId=own, resumeSessionId=resumed, state="working", detail="Reading files"
     )
     with open(path, "w") as f:
         json.dump(state, f)

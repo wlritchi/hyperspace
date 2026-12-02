@@ -36,7 +36,12 @@ from typing import Any, Literal, cast
 
 import httpx
 
-from hyperspace_client.adapters.claude_code import ClaudeCode, Job, without_option
+from hyperspace_client.adapters.claude_code import (
+    ClaudeCode,
+    Job,
+    LocalRun,
+    without_option,
+)
 from hyperspace_client.api import ApiError, NotFound
 from hyperspace_client.backfill import RunResult, child_env
 from hyperspace_client.reach import Way
@@ -904,6 +909,9 @@ class Launcher:
     # The sessions with an unreadable job state, logged once until it goes
     # away.
     _unreadable_logged: set[str] = field(default_factory=set[str])
+    # The sessions whose moved job blocks the resume (see `_moved_job`),
+    # logged once until the block ends.
+    _moved_logged: set[str] = field(default_factory=set[str])
     # True while the cap on processes holds resumes, so that it logs once.
     _capped: bool = False
     _launch_capped: bool = False
@@ -1347,6 +1355,13 @@ class Launcher:
             if workspace is None or not self.adapter.find_transcripts(sid):
                 log.warning("%s: not resumed: no local copy or no workspace", sid)
                 return False
+            moved = self._moved_job(sid)
+            if moved is not None:
+                if sid not in self._moved_logged:
+                    self._moved_logged.add(sid)
+                    log.error("%s: not resumed: %s", sid, moved)
+                return False
+            self._moved_logged.discard(sid)
             # Claude Code starts a copy under a new id if the session runs.
             if self.adapter.is_running(sid):
                 return False
@@ -1407,6 +1422,36 @@ class Launcher:
         log.info("%s: resumed in %s", sid, workspace)
         return True
 
+    def _moved_job(self, sid: str) -> str | None:
+        """Why a job with the session's id that continues another session
+        blocks the resume, or None. A `/clear` or a `/resume` in a job moves
+        it to another session, but the job keeps its id. Claude Code 2.1.301
+        `claude --bg --resume <sid>` with no options then wakes the job into
+        the other session (measured on 2026-12-02). `_resume_options`
+        removes such a job. It must not remove a job that runs or that has a
+        worktree."""
+        runs: dict[str, LocalRun] | None = None
+        for job in self.adapter.jobs():
+            other = job.resumes
+            if job.own_id != sid or other is None or other == sid:
+                continue
+            if runs is None:
+                runs = self.adapter.local_runs()
+            run = runs.get(other)
+            if run is not None and run.kind == "running" and run.short == job.short:
+                return (
+                    f"its job {job.short} now continues the session {other},"
+                    " which runs; stop that job first"
+                )
+            if job.worktree is not None:
+                return (
+                    f"its job {job.short} now continues the session {other}"
+                    " and has a worktree, so a resume would open that session;"
+                    f" to resume this session, remove the job (claude rm"
+                    f" {job.short})"
+                )
+        return None
+
     def _resume_options(self, sid: str) -> tuple[list[str], Job | None] | None:
         """The launcher's Claude Code options for the resume, and the job
         that the resume continues in place, if any. None if the session must
@@ -1447,7 +1492,16 @@ class Launcher:
                 self._rm_backoff[sid] = (self.clock() + wait, wait, reason)
                 return None
             self._rm_backoff.pop(sid, None)
-            log.info("%s: removed the job %s before the resume", sid, job.short)
+            if job.resumes is not None and job.resumes != sid:
+                log.info(
+                    "%s: removed the job %s, which continued the session %s,"
+                    " before the resume",
+                    sid,
+                    job.short,
+                    job.resumes,
+                )
+            else:
+                log.info("%s: removed the job %s before the resume", sid, job.short)
         if not self.adapter.find_transcripts(sid):
             log.error("%s: not resumed: no transcript after claude rm", sid)
             return None

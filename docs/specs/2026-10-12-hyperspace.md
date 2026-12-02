@@ -133,7 +133,14 @@ They control the design.
   of a job can be the short id of a session that the job does not write, and
   `claude attach <short>` shows the other session. The client expects
   `linkScanPath` to name the transcript of `resumeSessionId`, and if it names
-  a different transcript, the session of the job is not known.
+  a different transcript, the session of the job is not known. While the job
+  exists, `claude --bg --resume <first session>` with no options wakes the
+  job, which opens the new session. The command exits 0 and prints the job's
+  short id. With options, it starts a copy of the first session under a new
+  id. Claude Code 2.1.301 does both (measured on 2026-12-02). Thus the
+  launcher removes such a job before it resumes the first session. It does not
+  resume the first session if the job runs or has a worktree (wake spec,
+  "Session identity").
 - **Hook output is part of the transcript.** Claude Code writes the output of
   a SessionStart hook into the transcript as an `attachment` record of type
   `hook_success`, and gives it to the model. A synchronous SessionStart hook
