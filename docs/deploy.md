@@ -461,9 +461,10 @@ For a session of another host, the command connects to that host with `ssh` or
 how to reach it when it registers. With no configuration, a host in a
 Kubernetes pod offers `kubectl exec` into its pod, and any other host offers
 `ssh` to its system hostname. The first remote attach to a host shows the full
-command and asks you to confirm it. `T` shows the teleport command to run
-there, or lets you steal the lease if that host is gone. `v` selects a
-different way to reach the host.
+command and asks you to confirm it. The client asks again only if the host
+sends a different way. A way from `[attach.hosts]` needs no confirmation. `T`
+shows the teleport command to run there, or lets you steal the lease if that
+host is gone. `v` selects a different way to reach the host.
 
 To change what a host offers, set `reach` in its `config.toml`:
 

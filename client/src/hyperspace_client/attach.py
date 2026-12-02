@@ -23,7 +23,7 @@ import httpx
 from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
 from hyperspace_client.api import ApiError
 from hyperspace_client.launcher import Launcher
-from hyperspace_client.reach import Remote, Way, argv
+from hyperspace_client.reach import Remote, Way, argv, pin
 from hyperspace_client.state import State
 from hyperspace_client.status import printable
 from hyperspace_client.sync import Context
@@ -207,14 +207,10 @@ class Actions:
     run: Callable[[list[str], str], int] = run_attach
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
-    # Remote attach: off, the kube context, and a confirmation before the
-    # first remote attach to each host.
+    # Remote attach: off, the kube context, and the way that the user
+    # selected for a host in this run.
     no_remote: bool = False
     kube_context: str | None = None
-    confirm_remote: bool = True
-    # The hosts whose command the user confirmed in this run, and the way
-    # that the user selected for a host.
-    confirmed: set[str] = field(default_factory=set[str])
     chosen: dict[str, Way] = field(default_factory=dict[str, Way])
 
     def tell(self, text: str) -> None:
@@ -305,22 +301,26 @@ class Actions:
         if not answer.strip().isdigit() or not 0 < int(answer) <= len(ways):
             return "cancelled"
         way = ways[int(answer) - 1]
-        if self.chosen.get(row.holder) != way:
-            self.chosen[row.holder] = way
-            self.confirmed.discard(row.holder)
+        self.chosen[row.holder] = way
         return f"{row.holder}: via {way.label()}"
 
     def _remote_attach(self, row: Row) -> str | None:
         way = self.way(row)
         assert way is not None and row.remote is not None and row.holder is not None
         command = argv(way, row.remote.client, row.session_id, self.kube_context)
-        if self.confirm_remote and row.holder not in self.confirmed:
+        # The host sent these values. The user confirms them once, and again
+        # when they change.
+        key = f"remote-attach:{row.holder}"
+        pinned = pin(way, row.remote.client)
+        if not row.remote.local and self.ctx.state.get(key) != pinned:
             self.tell(f"{row.session_id} {row.title}")
             self.tell(f"{row.holder} holds the lease. To attach there, run:")
             self.tell(f"    {shlex.join(command)}")
+            if self.ctx.state.get(key) is not None:
+                self.tell(f"{row.holder} sent a different way or client before.")
             if self.query("run it? [y/N] ").strip() != "y":
                 return "cancelled"
-            self.confirmed.add(row.holder)
+            self.ctx.state.put(key, pinned)
         code = self.run(command, self.cwd)
         if code == 0:
             return None

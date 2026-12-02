@@ -311,7 +311,7 @@ def _load_attach(cfg: Config, attach: object) -> None:
             reach = tuple(_ways(host["reach"], f"{where}.reach", trusted=True))
         client = None
         if "client" in host:
-            client = parse_client(host["client"])
+            client = parse_client(host["client"], trusted=True)
             if client is None:
                 raise ConfigError(f"{where}.client must be an absolute path")
         cfg.attach_hosts[name] = HostOverride(reach, client)

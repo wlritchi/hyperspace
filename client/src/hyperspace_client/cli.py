@@ -1010,8 +1010,6 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             cwd,
             no_remote=args.no_remote,
             kube_context=cfg.attach_kube_context,
-            # A session id on the command line is the confirmation.
-            confirm_remote=not args.session,
         )
         if args.session:
             found = [r for r in load() if r.session_id.startswith(args.session)]

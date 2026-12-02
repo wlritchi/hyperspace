@@ -6,6 +6,7 @@ value into a command."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -117,11 +118,15 @@ def parse(entry: object, trusted: bool) -> Way | None:
     return None
 
 
-def parse_client(value: object) -> str | None:
-    """The path of the remote client, or None if it is bad."""
-    if isinstance(value, str) and _CLIENT.fullmatch(value):
-        return value
-    return None
+def parse_client(value: object, trusted: bool = False) -> str | None:
+    """The path of the remote client, or None if it is bad. A path that a host
+    sends must name a file `hyperspace`, so that the host cannot make the
+    client run a different program there."""
+    if not isinstance(value, str) or not _CLIENT.fullmatch(value):
+        return None
+    if not trusted and Path(value).name != DEFAULT_CLIENT:
+        return None
+    return value
 
 
 def detect(env: Mapping[str, str], hostname: str | None = None) -> list[Way]:
@@ -183,6 +188,19 @@ class Remote:
 
     ways: tuple[Way, ...]
     client: str
+    # True if the ways come from the local configuration. Ways that a host
+    # sends need a confirmation (see `pin`).
+    local: bool = False
+
+
+def pin(way: Way, client: str) -> str:
+    """The value that the user confirms for a host. A changed value needs a
+    new confirmation. It has no pod name, because a pod gets a new name at
+    each restart."""
+    entry = way.entry()
+    if way.via == KUBECTL:
+        del entry["pod"]
+    return json.dumps({"way": entry, "client": client}, sort_keys=True)
 
 
 def remote(
@@ -193,6 +211,7 @@ def remote(
 ) -> Remote | None:
     """The usable ways to reach a host, in the sequence of the spec, or None
     if there is no usable way. `record` is the host's entry of `GET /hosts`."""
+    local = override is not None and override.reach is not None
     if override is not None and override.reach is not None:
         found = list(override.reach)
     else:
@@ -208,7 +227,7 @@ def remote(
     client = override.client if override is not None else None
     if client is None and record is not None:
         client = parse_client(record.get("client"))
-    return Remote(tuple(usable), client or DEFAULT_CLIENT)
+    return Remote(tuple(usable), client or DEFAULT_CLIENT, local)
 
 
 def remotes(

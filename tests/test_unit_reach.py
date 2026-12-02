@@ -159,20 +159,44 @@ def test_bad_entries_and_a_bad_client_are_ignored() -> None:
 def test_the_local_configuration_replaces_each_field() -> None:
     override = HostOverride(reach=(Way(SSH, dest="luc@laptop.ts.net"),))
     found = reach.remote(
-        record(LAPTOP, client="/opt/hs"), override, ["ssh", "kubectl"], present
+        record(LAPTOP, client="/opt/hs/hyperspace"),
+        override,
+        ["ssh", "kubectl"],
+        present,
     )
     assert found is not None
     assert found.ways == (Way(SSH, dest="luc@laptop.ts.net"),)
-    assert found.client == "/opt/hs"
+    assert found.client == "/opt/hs/hyperspace" and found.local
     found = reach.remote(
-        record(LAPTOP, client="/opt/hs"),
+        record(LAPTOP, client="/opt/hs/hyperspace"),
         HostOverride(client="/usr/local/bin/hyperspace"),
         ["ssh"],
         present,
     )
     assert found is not None
     assert found.ways == (Way(SSH, dest="laptop"),)
-    assert found.client == "/usr/local/bin/hyperspace"
+    assert found.client == "/usr/local/bin/hyperspace" and not found.local
+
+
+def test_a_host_can_name_only_a_client_called_hyperspace() -> None:
+    assert reach.parse_client("/opt/hs/bin/hyperspace") == "/opt/hs/bin/hyperspace"
+    assert reach.parse_client("/usr/bin/python3") is None
+    assert reach.parse_client("/bin/sh") is None
+    assert reach.parse_client("/usr/bin/python3", trusted=True) == "/usr/bin/python3"
+    assert reach.parse_client("hyperspace", trusted=True) is None
+
+
+def test_the_pin_ignores_only_the_pod_name() -> None:
+    a = Way(KUBECTL, namespace="agents", pod="agent-1-aaaaa")
+    b = Way(KUBECTL, namespace="agents", pod="agent-1-bbbbb")
+    other = Way(KUBECTL, namespace="kube-system", pod="agent-1-aaaaa")
+    assert reach.pin(a, "hyperspace") == reach.pin(b, "hyperspace")
+    assert reach.pin(a, "hyperspace") != reach.pin(other, "hyperspace")
+    assert reach.pin(a, "hyperspace") != reach.pin(a, "/opt/hyperspace")
+    ssh = Way(SSH, dest="laptop")
+    assert reach.pin(ssh, "hyperspace") != reach.pin(
+        Way(SSH, dest="evil"), "hyperspace"
+    )
 
 
 def test_the_commands_of_ssh_and_kubectl() -> None:

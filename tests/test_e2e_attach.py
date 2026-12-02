@@ -727,13 +727,32 @@ def test_a_remote_attach_that_the_user_refuses_runs_nothing(
     assert term.attached == []
 
 
-def test_a_remote_attach_with_a_session_id_needs_no_confirmation(
+def test_a_changed_way_needs_a_new_confirmation(
     ctx: Context, fake: FakeClaude, tmp_path: Path
 ) -> None:
+    term = Terminal("y")
+    assert actions(ctx, fake, term, tmp_path).do(remote_row()) is None
+    # The confirmation stays for the next run of the command.
     term = Terminal()
-    acts = actions(ctx, fake, term, tmp_path)
-    acts.confirm_remote = False
-    assert acts.do(remote_row()) is None
+    assert actions(ctx, fake, term, tmp_path).do(remote_row()) is None
+    assert len(term.attached) == 1
+    moved = Remote((Way(SSH, dest="elsewhere.example.ts.net"),), LAPTOP2.client)
+    s = summary({"state": "held", "host": "agent-1"})
+    (row,) = rows([s], {}, set(), "laptop", {"agent-1": moved})
+    term = Terminal("")
+    assert actions(ctx, fake, term, tmp_path).do(row) == "cancelled"
+    assert any("different way" in line for line in term.said)
+    assert term.attached == []
+
+
+def test_ways_of_the_local_configuration_need_no_confirmation(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    own = Remote(LAPTOP2.ways, "hyperspace", local=True)
+    s = summary({"state": "held", "host": "agent-1"})
+    (row,) = rows([s], {}, set(), "laptop", {"agent-1": own})
+    term = Terminal()
+    assert actions(ctx, fake, term, tmp_path).do(row) is None
     assert len(term.attached) == 1
 
 
@@ -807,9 +826,10 @@ def test_a_host_registers_its_ways_and_its_rows_get_them(
 ) -> None:
     agent, agent_fake = other_host(server, tmp_path)
     ways = [Way(SSH, dest="agent-1.example.ts.net", port=2222)]
-    register_host(agent, "runner", force=True, client="/opt/hs", reach=ways)
+    client = "/opt/hs/bin/hyperspace"
+    register_host(agent, "runner", force=True, client=client, reach=ways)
     (record,) = [h for h in ctx.api.hosts() if h["name"] == "agent-1"]
-    assert record["client"] == "/opt/hs"
+    assert record["client"] == client
     assert record["reach"] == [
         {"via": "ssh", "dest": "agent-1.example.ts.net", "port": 2222}
     ]
@@ -827,6 +847,6 @@ def test_a_host_registers_its_ways_and_its_rows_get_them(
         remotes,
     )
     (row,) = [r for r in found if r.session_id == sid]
-    assert row.remote == Remote(tuple(ways), "/opt/hs")
+    assert row.remote == Remote(tuple(ways), client)
     assert reach.remotes(ctx.api.hosts(), {}, ["ssh"], "agent-1", lambda _: "/x") == {}
     agent.state.close()

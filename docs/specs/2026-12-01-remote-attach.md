@@ -175,9 +175,8 @@ The changes to the list of the attach spec:
 
 - A row of the group "Other hosts" shows the way, for example
   `via ssh laptop.example.ts.net`, in place of the teleport steps.
-- Enter on that row attaches remotely. Before the first remote attach to a
-  host in a run of the command, the list shows the full command, and the user
-  confirms it.
+- Enter on that row attaches remotely, after the confirmation (see
+  "Confirmation").
 - `T` on the row shows the teleport steps and the steal (attach spec,
   "Sessions of other hosts").
 - `v` on the row shows the usable entries, and the user selects one for this
@@ -187,8 +186,21 @@ The changes to the list of the attach spec:
   error.
 
 With a session id as the argument, `hyperspace attach <sid>` on a session of a
-different host attaches remotely, with no confirmation. `--no-remote` shows
-the teleport steps in place of the attach.
+different host attaches remotely, after the same confirmation. `--no-remote`
+shows the teleport steps in place of the attach.
+
+## Confirmation
+
+Before a remote attach with a way that the host sent, the command shows the
+full command, and the user confirms it. The client keeps the confirmed value
+for each host in its local state: the way without the pod name (a pod gets a
+new name at each restart), and the client path. The next attach to that host
+with the same value needs no confirmation, also in a later run of the command.
+When the value changes, the user confirms again, and the command tells the
+user that the host sent a different value before.
+
+A way from `[attach.hosts.<host>]` needs no confirmation, because the user
+wrote it.
 
 ## Security
 
@@ -204,14 +216,17 @@ prompt-injected agent on that host can change them (main spec, "Threats", item
   - `port`: an integer from 1 to 65535.
   - `namespace`, `container`: DNS labels. `pod`: a DNS subdomain.
   - `client`: an absolute path of letters, digits and `._+-/`, at most 4096
-    characters.
+    characters, of a file with the name `hyperspace`. Thus the host cannot
+    make the client run a different program. A path in `[attach.hosts]` can
+    have a different name.
   - `via`: a kind that the client knows. The client never runs a program that
     the value names.
 - It gives no option to `ssh` or `kubectl` from the values. Only the fields
   above go into the command, and `--` comes before the remote command and the
   SSH destination.
-- It shows the full command before the first remote attach to a host (see "The
-  list"), so that the user sees a changed destination.
+- The user confirms each new or changed way of a host (see "Confirmation"), so
+  that the user sees a changed destination. A host can change only the pod
+  name in its namespace with no new confirmation.
 - The local configuration has priority over the values of the host.
 
 An attacker who changes `dest` can send the user to a different machine. SSH
