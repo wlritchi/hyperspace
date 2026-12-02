@@ -94,7 +94,7 @@ def server(tmp_path: Path) -> Iterator[Server]:
 def laptop(server: Server, tmp_path: Path) -> Host:
     fake = FakeClaude(tmp_path / "laptop-claude")
     ctx = context(server.api("laptop"), tmp_path / "laptop-state", fake, "laptop")
-    register_host(ctx, "workstation", force=True)
+    register_host(ctx, force=True)
     return Host("laptop", fake, ctx)
 
 
@@ -102,7 +102,7 @@ def laptop(server: Server, tmp_path: Path) -> Host:
 def agent(server: Server, tmp_path: Path) -> Host:
     fake = FakeClaude(tmp_path / "agent-claude")
     ctx = context(server.api("agent"), tmp_path / "agent-state", fake, "agent-1")
-    register_host(ctx, "runner", force=True)
+    register_host(ctx, force=True)
     return Host("agent-1", fake, ctx)
 
 

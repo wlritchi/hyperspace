@@ -50,15 +50,17 @@ env:
         key: token
   - name: HYPERSPACE_HOST
     value: agent-1
-  - name: HYPERSPACE_HOST_KIND
-    value: runner
 ```
 
 ## At boot: the launcher
 
-The entrypoint runs `hyperspace launcher --runner` as its main process, in the
-runner's workspace, in place of its own supervisor. See "Launcher" in the
-[session status spec](specs/2026-10-15-session-status.md). The launcher:
+The entrypoint runs `hyperspace launcher --stay --resume-held` as its main
+process, in the runner's workspace, in place of its own supervisor. See
+"Launcher" in the [session status spec](specs/2026-10-15-session-status.md),
+and the [launcher options spec](specs/2026-12-02-launcher-options.md).
+`--stay` keeps the launcher up, makes it wait for the server at its start, and
+makes it act on launches. `--resume-held` makes it restore and resume the
+sessions whose lease the runner holds. The launcher:
 
 1. Registers the host. If the server or the proxy is not available, it waits
    and tries again, from 5 seconds to at most 5 minutes between tries. A
@@ -127,12 +129,28 @@ runner's workspace, in place of its own supervisor. See "Launcher" in the
    with wake `local`, or that has a cron or a scheduled wakeup, never stops.
    The job stays: a wake resumes it (see "Wakes"). Step 3 resumes only a
    session that is `working`, or `waiting` with wake `local`. A session that
-   the idle stop stopped has a different status, so only a wake resumes it.
-   The rule is the same on a workstation (see "Idle stop" in the session
+   the idle stop stopped has a different status, so only a wake resumes it. A
+   launcher without `--stay` does not stop a session that waits for a message,
+   because it can exit before the wake comes (see "Idle stop" in the session
    status spec).
 
-The launcher never stops when no session runs. A runner with no session that
-needs a process runs only the launcher.
+With `--stay`, the launcher never stops when no session runs. A runner with no
+session that needs a process runs only the launcher.
+
+The SessionStart hook also starts a launcher if none runs, with no options, on
+each host. If a session starts on the runner before the entrypoint's launcher
+(for example a probe with `claude -p`), the entrypoint's launcher takes the
+lock over: the other launcher stops at its next tick (see "The launcher lock"
+in the session status spec). The runner's job is to keep its own launcher up.
+
+### From `--runner`
+
+`hyperspace launcher --runner` still works. It is the same as
+`--stay --resume-held`, and it logs a warning that it is deprecated. To
+migrate, replace it with `--stay --resume-held` in the entrypoint, and remove
+`HYPERSPACE_HOST_KIND` from the environment. The client ignores
+`HYPERSPACE_HOST_KIND`, and the launcher warns about a `host_kind` in
+`config.toml`.
 
 The image must provide:
 
@@ -169,7 +187,7 @@ The image must provide:
   ```sh
   cd "$WORKSPACE_DIR"
   rm -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/sessions/*.json
-  exec hyperspace launcher --runner
+  exec hyperspace launcher --stay --resume-held
   ```
 
   The `rm` removes the live-session registry of Claude Code. The registry
@@ -197,9 +215,12 @@ while the runner is up, and `queued` while it is down. See the
 ## At boot, with your own supervisor
 
 If the entrypoint keeps its own supervisor, the plugin's hooks still back up
-the sessions, but they do not start a launcher on a runner. Thus such a runner
-sends no heartbeats, and its sessions show liveness `unknown`. Two rules keep
-leases correct across restarts:
+the sessions. The SessionStart hook also starts a launcher with no options. It
+sends heartbeats and acts on wakes while sessions run, and it stops 10 minutes
+after the last session stops. It does not restore or resume held sessions, and
+it does not act on launches. With `HYPERSPACE_LAUNCHER=off`, no launcher
+starts, the runner sends no heartbeats, and its sessions show liveness
+`unknown`. Two rules keep leases correct across restarts:
 
 1. If the harness config directory does not persist, restore the sessions
    whose lease the runner holds before the agent starts:

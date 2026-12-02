@@ -496,7 +496,7 @@ def test_the_sweep_stops_the_idle_job_of_a_done_session(
     host.idle[sid] = ("aa", 1000.0)
     now = [1000.0 + IDLE_STOP - 1]
     rm = Rm(ctx)
-    run = launcher(ctx, host, rm, Clock(), runner=True, wall=lambda: now[0])
+    run = launcher(ctx, host, rm, Clock(), resume_held=True, wall=lambda: now[0])
     # The turn ended too recently.
     run.sweep(host.live)
     assert rm.calls == []
@@ -523,9 +523,10 @@ def test_a_workstation_stops_an_idle_done_job(
 
 
 MODES: dict[str, dict[str, bool]] = {
-    "runner": {"runner": True},
+    "runner": {"resume_held": True, "stay": True},
+    "resume_held": {"resume_held": True},
     "stay": {"stay": True},
-    "workstation": {},
+    "hook": {},
 }
 
 
@@ -533,7 +534,7 @@ MODES: dict[str, dict[str, bool]] = {
 @pytest.mark.parametrize(
     ("status", "extra", "stops"),
     [
-        ("ready", {"reason": "idle"}, {"runner", "stay", "workstation"}),
+        ("ready", {"reason": "idle"}, {"runner", "resume_held", "stay", "hook"}),
         ("waiting", {"wake": "message"}, {"runner", "stay"}),
         ("waiting", {"wake": "local"}, set[str]()),
         ("working", {}, set[str]()),
@@ -621,7 +622,7 @@ def test_idle_stop_minutes_zero_stops_only_done_sessions(
     host.live = [ready, waiting, done]
     rm = Rm(ctx)
     run = launcher(
-        ctx, host, rm, Clock(), runner=True, idle_stop=0, wall=lambda: 86400.0
+        ctx, host, rm, Clock(), resume_held=True, idle_stop=0, wall=lambda: 86400.0
     )
     run.sweep(host.live)
     assert rm.calls == [["claude", "stop", "cc"]]
@@ -658,7 +659,7 @@ def test_the_idle_stop_keeps_a_session_with_a_timer(
     ctx.state.add_timer(HARNESS, sid, "cron:7aaf9d08", None)
     ctx.state.add_timer(HARNESS, sid, "wakeup", now - 1)
     rm = Rm(ctx)
-    run = launcher(ctx, host, rm, Clock(), runner=True, wall=lambda: now)
+    run = launcher(ctx, host, rm, Clock(), resume_held=True, wall=lambda: now)
     run.sweep(host.live)
     assert rm.calls == []
     # CronDelete removed the cron. The wakeup record ended.
@@ -703,7 +704,9 @@ def test_the_idle_stop_keeps_a_session_with_a_queued_reopen(
     host.live = [sid]
     host.idle[sid] = ("aa", 0.0)
     rm = Rm(ctx)
-    run = launcher(ctx, host, rm, Clock(), runner=True, wall=lambda: IDLE_STOP_OPEN)
+    run = launcher(
+        ctx, host, rm, Clock(), resume_held=True, wall=lambda: IDLE_STOP_OPEN
+    )
     run.sweep(host.live)
     assert rm.calls == []
 
@@ -747,7 +750,7 @@ def test_the_sweep_does_not_stop_an_open_or_busy_session(
     host.idle = {ready: ("aa", 0.0), other: ("dd", 0.0)}
     clock = Clock()
     rm = Rm(ctx)
-    run = launcher(ctx, host, rm, clock, runner=True, wall=lambda: IDLE_STOP)
+    run = launcher(ctx, host, rm, clock, resume_held=True, wall=lambda: IDLE_STOP)
     run.sweep(host.live)
     assert rm.calls == []
     # A `done` from another host: the next check is after RECHECK.
@@ -769,7 +772,7 @@ def test_the_stop_of_an_idle_job_logs_a_failure(
     host.live = [sid]
     host.idle[sid] = ("aa", 0.0)
     rm = Rm(ctx, code=1, output="no such job")
-    run = launcher(ctx, host, rm, Clock(), runner=True, wall=lambda: IDLE_STOP)
+    run = launcher(ctx, host, rm, Clock(), resume_held=True, wall=lambda: IDLE_STOP)
     run.sweep(host.live)
     assert rm.calls == [["claude", "stop", "aa"]]
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
@@ -981,9 +984,7 @@ def test_only_a_launcher_without_stay_stops_for_a_takeover(
 ) -> None:
     monkeypatch.setenv("HYPERSPACE_LAUNCHER_MAX_SESSIONS", "25")
     seen: list[Launcher] = []
-    code, _, _ = start_launcher(
-        monkeypatch, server, tmp_path, argv, kind="workstation", seen=seen
-    )
+    code, _, _ = start_launcher(monkeypatch, server, tmp_path, argv, seen=seen)
     assert code == 0
     assert (seen[0].takeover is not None) == checks
     (path,) = (tmp_path / "xdg").rglob("launcher--*.lock")
@@ -1020,14 +1021,13 @@ def start_launcher(
     argv: list[str],
     config: str = "",
     result: int = 0,
-    kind: str = "runner",
     seen: list[Launcher] | None = None,
     **errors: list[Exception],
 ) -> tuple[int, list[float], list[str]]:
     """Run `hyperspace launcher` with the in-process server and the
     config.toml text `config`, where the API methods in `errors` fail
-    first. Return the exit code, the sleeps, and the modes of the launcher
-    that ran."""
+    first. Return the exit code, the sleeps, and the options of the
+    launcher that ran."""
     config_path = tmp_path / "config.toml"
     if config:
         config_path.write_text(config)
@@ -1037,7 +1037,6 @@ def start_launcher(
         "HYPERSPACE_URL": "http://127.0.0.1:9",
         "HYPERSPACE_TOKEN": "unused",
         "HYPERSPACE_HOST": "laptop",
-        "HYPERSPACE_HOST_KIND": kind,
         "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
     }.items():
         monkeypatch.setenv(name, value)
@@ -1052,7 +1051,8 @@ def start_launcher(
     ran: list[str] = []
 
     def run(self: Launcher, max_ticks: int | None = None) -> int:
-        ran.append("runner" if self.runner else "workstation")
+        options = [o for o in ("stay", "resume_held") if getattr(self, o)]
+        ran.append("+".join(options) or "hook")
         if seen is not None:
             seen.append(self)
         return result
@@ -1061,6 +1061,43 @@ def start_launcher(
     monkeypatch.setattr(Launcher, "run", run)
     monkeypatch.setattr("time.sleep", sleeps.append)
     return main(["launcher", *argv]), sleeps, ran
+
+
+@pytest.mark.parametrize(
+    ("argv", "options", "idle_exit"),
+    [
+        ([], "hook", True),
+        (["--stay"], "stay", False),
+        (["--resume-held"], "resume_held", True),
+        (["--stay", "--resume-held"], "stay+resume_held", False),
+        (["--runner"], "stay+resume_held", False),
+    ],
+)
+def test_launcher_options(
+    monkeypatch: pytest.MonkeyPatch,
+    server: Server,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    argv: list[str],
+    options: str,
+    idle_exit: bool,
+) -> None:
+    seen: list[Launcher] = []
+    code, _, ran = start_launcher(monkeypatch, server, tmp_path, argv, seen=seen)
+    assert (code, ran) == (0, [options])
+    assert (seen[0].idle_exit is not None) == idle_exit
+    deprecated = [r for r in caplog.records if "deprecated" in r.getMessage()]
+    assert len(deprecated) == (1 if argv == ["--runner"] else 0)
+
+
+def test_the_registration_sends_a_fixed_kind(ctx: Context, server: Server) -> None:
+    # Only for servers before the launcher options spec, which refuse a
+    # registration without a valid kind.
+    requests: list[httpx.Request] = []
+    server.clients[0].event_hooks["request"].append(requests.append)
+    register_host(ctx, force=True)
+    (body,) = [json.loads(r.content) for r in requests if r.method == "PUT"]
+    assert body["kind"] == "workstation"
 
 
 @pytest.mark.parametrize("argv", [["--runner"], ["--stay"]])
@@ -1081,7 +1118,7 @@ def test_launcher_waits_for_the_server_at_start(
         whoami=[httpx.ReadTimeout("timeout")],
     )
     assert code == 0
-    assert ran == ["runner" if argv == ["--runner"] else "workstation"]
+    assert ran == ["stay+resume_held" if argv == ["--runner"] else "stay"]
     assert sleeps == [START_RETRY, 2 * START_RETRY, 4 * START_RETRY, 8 * START_RETRY]
 
 
@@ -1107,7 +1144,7 @@ def test_launcher_restart_keeps_the_host_lock(
     )
     # This `reexec` returns, as after a failed start: the launcher stops, and
     # the service manager starts it again.
-    assert (code, ran, held) == (RESTART, ["workstation"], [True])
+    assert (code, ran, held) == (RESTART, ["stay"], [True])
 
 
 def test_launcher_start_fails_at_once_for_a_bad_credential(
@@ -1383,7 +1420,8 @@ def runner(ctx: Context, host: Host, bg: Bg, clock: Clock, **kw: Any) -> Launche
         host,
         Rm(ctx),
         clock,
-        runner=True,
+        resume_held=True,
+        stay=kw.pop("stay", True),
         claude_args=kw.pop("claude_args", ["--model", "opus"]),
         workspace=kw.pop("workspace", "/nonexistent"),
         run_claude=bg,
@@ -1731,7 +1769,7 @@ def test_launcher_warns_at_start_about_removed_options(
     # A removed option must not stop the load of config.toml, even with a
     # value of the wrong type, because a hook must not fail.
     code, _, ran = start_launcher(monkeypatch, server, tmp_path, ["--stay"], config)
-    assert (code, ran) == (0, ["workstation"])
+    assert (code, ran) == (0, ["stay"])
     warnings = [r.getMessage() for r in caplog.records if "removed" in r.getMessage()]
     if names is None:
         assert warnings == []
@@ -2237,7 +2275,7 @@ def test_the_resume_logs_a_copy(
         )
     ]
     # Once the session runs again, the launcher can resume it later.
-    run.resume_held([sid])
+    run.resume_needed([sid])
     assert ctx.state.get(f"resume_copied:claude-code:{sid}") is None
 
 
@@ -3082,7 +3120,7 @@ def test_runner_resumes_pending_wake(
 
 
 @pytest.mark.parametrize("stay", [False, True])
-def test_workstation_wakes(
+def test_each_launcher_acts_on_wakes(
     ctx: Context,
     server: Server,
     fake: FakeClaude,
@@ -3101,7 +3139,8 @@ def test_workstation_wakes(
     heartbeats = [
         json.loads(r.content) for r in requests if r.url.path.endswith("heartbeat")
     ]
-    assert bool(heartbeats[-1].get("wakes")) == stay
+    assert heartbeats[-1].get("wakes") is True
+    assert bool(heartbeats[-1].get("launches")) == stay
     host.live = [sid]
     run.tick()
     sender = server.api("sender")
@@ -3110,7 +3149,7 @@ def test_workstation_wakes(
     assert not bg.calls
     host.live = []
     run.tick()
-    assert [argv[-1] for argv, _ in bg.calls] == ([RESUME_WAKE] if stay else [])
+    assert [argv[-1] for argv, _ in bg.calls] == [RESUME_WAKE]
     sender.close()
 
 
@@ -3163,7 +3202,7 @@ def test_launch_pass(
     ctx: Context, host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
 
-    register_host(ctx, "workstation")
+    register_host(ctx)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     sid = str(uuid.uuid4())
@@ -3280,7 +3319,7 @@ def test_launch_hook_sync_links(
     ctx: Context, fake: FakeClaude, host: Host, link: str
 ) -> None:
 
-    register_host(ctx, "workstation")
+    register_host(ctx)
     parent = session(ctx, fake)
     response = ctx.api.launch(HARNESS, {"host": ctx.host, "prompt": "hi", link: parent})
     lid = response["launch"]
@@ -3359,7 +3398,7 @@ def test_launch_cli_local(
     monkeypatch.setattr(Launcher, "launch_pending", start)
     local = State(tmp_path / "register")
     ctx = context(load(), local)
-    register_host(ctx, "workstation")
+    register_host(ctx)
     other = ctx.api.launch(HARNESS, {"host": ctx.host, "prompt": "not this command"})
     with server.api("other") as remote:
         foreign = remote.launch(HARNESS, {"host": ctx.host, "prompt": "foreign"})
@@ -3579,7 +3618,7 @@ def test_launch_claim_race(
     ctx: Context, host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
 
-    register_host(ctx, "workstation")
+    register_host(ctx)
     item = ctx.api.launch(
         HARNESS, {"host": ctx.host, "prompt": "hi", "workspace": str(tmp_path)}
     )
@@ -3634,7 +3673,7 @@ def test_launch_own_tick(
     capped: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    register_host(ctx, "workstation")
+    register_host(ctx)
     bg = Bg()
     run = Launcher(
         ctx,
@@ -3642,8 +3681,8 @@ def test_launch_own_tick(
         FAKE,
         60,
         None,
-        runner=runner_mode,
-        stay=not runner_mode,
+        resume_held=runner_mode,
+        stay=True,
         launches="own",
         max_sessions=1,
         run_claude=bg,
@@ -3677,7 +3716,7 @@ def test_launch_own_claim_race(
 ) -> None:
     # Another claimer takes the first launch after the list: the pass skips
     # it and fails the next one.
-    register_host(ctx, "workstation")
+    register_host(ctx)
     with server.api("other") as other:
         item = other.launch(HARNESS, {"host": ctx.host, "prompt": "foreign"})
         later = other.launch(HARNESS, {"host": ctx.host, "prompt": "foreign 2"})
@@ -3712,7 +3751,7 @@ def test_launch_defaults() -> None:
 def test_launch_timeout_and_cap(
     ctx: Context, host: Host, tmp_path: Path, outcome: int | None
 ) -> None:
-    register_host(ctx, "workstation")
+    register_host(ctx)
     item = ctx.api.launch(
         HARNESS, {"host": ctx.host, "prompt": "hi", "workspace": str(tmp_path)}
     )
@@ -3760,7 +3799,7 @@ def test_sync_first_launch_link(
     caplog: pytest.LogCaptureFixture,
     rejection: int | None,
 ) -> None:
-    register_host(ctx, "workstation")
+    register_host(ctx)
     origin = session(ctx, fake)
     item = ctx.api.launch(HARNESS, {"host": ctx.host, "prompt": "hi", "origin": origin})
     ctx.api.claim_launch(HARNESS, item["launch"])
@@ -3837,7 +3876,7 @@ def test_handle_launch_marker(
 def test_launch_parent_env(
     ctx: Context, fake: FakeClaude, host: Host, tmp_path: Path, link: str
 ) -> None:
-    register_host(ctx, "workstation")
+    register_host(ctx)
     parent = session(ctx, fake)
     ctx.api.launch(
         HARNESS,
@@ -3916,7 +3955,7 @@ def test_launch_cli_local_error(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    register_host(ctx, "workstation")
+    register_host(ctx)
     monkeypatch.setattr("hyperspace_client.cli._context", lambda cfg, state: ctx)
 
     def broken(run: Launcher, launch_id: str | None = None) -> bool:
@@ -3942,7 +3981,7 @@ def test_launch_cli_local_limit(
 ) -> None:
     """The local pass uses the limit of the running launcher. If none runs,
     it uses its own limit. The error states the limit and its source."""
-    register_host(ctx, "workstation")
+    register_host(ctx)
     monkeypatch.setattr("hyperspace_client.cli._context", lambda cfg, state: ctx)
     monkeypatch.setenv("HYPERSPACE_HOST", ctx.host)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
@@ -3970,7 +4009,7 @@ def test_launch_cli_local_limit(
 def test_local_launch_does_not_list(
     ctx: Context, host: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    register_host(ctx, "workstation")
+    register_host(ctx)
     item = ctx.api.launch(
         HARNESS, {"host": ctx.host, "prompt": "hi", "workspace": str(tmp_path)}
     )
@@ -3996,7 +4035,7 @@ def test_launch_cli_show(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    register_host(ctx, "workstation")
+    register_host(ctx)
 
     def context(cfg: Config, state: State) -> Context:
         return Context(

@@ -430,7 +430,7 @@ def test_b_launcher_acts_only_on_b(env: Env, tmp_path: Path) -> None:
         "claude",
         60,
         None,
-        runner=True,
+        resume_held=True,
         workspace=ws,
         run_claude=run_claude,
         start=no_start,

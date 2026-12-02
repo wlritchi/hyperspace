@@ -656,10 +656,9 @@ def _note_session_state(
     record.state_updated = time.time()
 
 
-def register_host(ctx: Context, kind: str, force: bool = False) -> None:
+def register_host(ctx: Context, force: bool = False) -> None:
     """Register this host with the server, at most once a day."""
     info: dict[str, Any] = {
-        "kind": kind,
         "home": str(Path.home()),
         "os": os.uname().sysname.lower(),
         "config_dirs": [str(getattr(ctx.adapter, "config_dir", ""))],

@@ -192,17 +192,20 @@ def test_launcher_off_switch(cfg: Config, monkeypatch: pytest.MonkeyPatch) -> No
     assert not any("launcher" in args for args in started)
 
 
-def test_a_runner_hook_does_not_start_a_launcher(
+def test_the_hook_starts_a_launcher_on_a_runner_too(
     cfg: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The runner's launcher is the entrypoint's main process. A hook in a
-    # process that runs before it (for example a probe with `claude -p`) must
-    # not take the host's launcher lock.
-    monkeypatch.setenv("HYPERSPACE_LAUNCHER", "runner")
-    cfg.host_kind = "runner"
+    # A runner's entrypoint launcher (--stay) takes the lock over from it.
+    monkeypatch.setenv("HYPERSPACE_HOST_KIND", "runner")
     _, started = run(cfg, hook_event_name="SessionStart", source="startup")
-    assert not any("launcher" in args for args in started)
-    assert ["--quiet", "sync", "--all", "--if-stale", "3600", "--unlock"] in started
+    assert ["--quiet", "launcher", "--if-absent", "--unlock"] in started
+
+
+def test_host_kind_is_a_removed_option(tmp_path: Path) -> None:
+    toml = tmp_path / "config.toml"
+    toml.write_text('host_kind = "runner"\n')
+    cfg = load({"HYPERSPACE_HOST_KIND": "bogus"}, toml)
+    assert cfg.removed_options == ["host_kind"]
 
 
 def _seen_status(cfg: Config, status: str) -> None:

@@ -1,13 +1,15 @@
 """`hyperspace launcher`: one long-running process for each host.
 
-See "Launcher" in the session status spec. In workstation mode, the
-SessionStart hook starts the launcher, and the launcher stops when no session
-has run for a time. At each tick it sends the host's heartbeat, stops the
-idle processes of background jobs (see "Idle stop" in the follow-ups spec),
-and closes the background jobs of `done` sessions. In runner mode, it also
-restores the sessions whose lease the host holds, and resumes those that need
-a process. After an upgrade of the client, the launcher replaces its process
-with the new version (see "A new client version" in the session status spec).
+See "Launcher" in the session status spec, and the launcher options spec.
+The SessionStart hook starts a launcher with no option, which stops when no
+session has run for a time. At each tick a launcher sends the host's
+heartbeat, stops the idle processes of background jobs (see "Idle stop" in
+the follow-ups spec), closes the background jobs of `done` sessions, and
+resumes held sessions for pending wakes. With `--stay`, it does not stop, and
+it acts on launches. With `--resume-held`, it also restores the sessions whose
+lease the host holds, and resumes those that need a process. After an upgrade
+of the client, the launcher replaces its process with the new version (see "A
+new client version" in the session status spec).
 """
 
 from __future__ import annotations
@@ -108,9 +110,9 @@ _COPY_NOTE = re.compile(r"started a copy as ([A-Za-z0-9_-]+)")
 # starts at one tick interval and doubles after each failure.
 RESTORE_RETRY_MAX = 3600.0
 
-# With --runner or --stay, the launcher waits this long after a start error
-# that can be temporary, then tries again. The wait doubles after each error,
-# to at most START_RETRY_MAX.
+# With --stay, the launcher waits this long after a start error that can be
+# temporary, then tries again. The wait doubles after each error, to at most
+# START_RETRY_MAX.
 START_RETRY = 5.0
 START_RETRY_MAX = 300.0
 # The failure reason of a launch from another host, with `launches = "own"`.
@@ -699,17 +701,16 @@ def temporary(exc: Exception) -> bool:
 
 def connect(
     ctx: Context,
-    kind: str,
     retry: bool,
     sleep: Callable[[float], None] | None = None,
 ) -> bool:
     """Register the host. Return True if the server supports liveness. With
-    `retry`, wait and try again after a temporary error, for a runner that
+    `retry`, wait and try again after a temporary error, for a host that
     starts before the server is available."""
     delay = START_RETRY
     while True:
         try:
-            register_host(ctx, kind)
+            register_host(ctx)
             return ctx.api.has_capability(CAP_LIVENESS)
         except (ApiError, httpx.HTTPError, OSError) as exc:
             if not retry or not temporary(exc):
@@ -727,11 +728,11 @@ def _copied_key(harness: str, sid: str) -> str:
 
 
 def needs_process(
-    summary: SessionSummary, host: str, running: bool, runner: bool = True
+    summary: SessionSummary, host: str, running: bool, resume_held: bool = True
 ) -> str | None:
     """The first message for a held session that needs a process here.
-    Wakes apply in both modes; status alone applies only in runner mode.
-    Never resume a session that is live on any host."""
+    Every launcher acts on wakes. Only a launcher with `--resume-held` acts on
+    the status alone. Never resume a session that is live on any host."""
     state = summary["state"]
     lease = state["lease"]
     if running or lease["state"] != "held" or lease.get("host") != host:
@@ -745,7 +746,7 @@ def needs_process(
     if event is not None and event["status"] == "done":
         return None
     message: str | None = None
-    if runner and event is not None:
+    if resume_held and event is not None:
         if event["status"] == "working":
             message = RESUME_WORKING
         elif event["status"] == "waiting" and event.get("wake") == "local":
@@ -844,8 +845,9 @@ class Launcher:
     # Returns True if a launcher with --stay waits for the host lock. This
     # launcher then stops, so that the waiting launcher gets the lock.
     takeover: Callable[[], bool] | None = None
-    # Runner mode: restore and resume the sessions whose lease the host holds.
-    runner: bool = False
+    # Restore and resume the sessions whose lease the host holds.
+    resume_held: bool = False
+    # Never exit; act on launches; stop idle sessions that wait for a message.
     stay: bool = False
     launches: bool | Literal["own"] = True
     # More Claude Code options for each resume, from the configuration.
@@ -971,7 +973,7 @@ class Launcher:
 
     def acts_on_wakes(self) -> bool:
         """True if this launcher resumes a session for a wake request."""
-        return (self.runner or self.stay) and self.ctx.api.has_capability(CAP_WAKE)
+        return self.ctx.api.has_capability(CAP_WAKE)
 
     def stop_idle(self, job: Job, sid: str) -> None:
         """Stop the process of the session's background job when the job is
@@ -1033,10 +1035,10 @@ class Launcher:
     def stop_after(self, sid: str) -> float | None:
         """The idle time after which the process of the session stops, from
         its status on the server, or None if it does not stop. A session that
-        waits for a message stops only if this launcher acts on wakes, because
-        only a wake starts it again. A status write that waits in the queue is
-        newer than the server's status, so the process stays while it is not
-        `done`."""
+        waits for a message stops only with `--stay`: only a wake starts it
+        again, and a launcher without `--stay` can exit first. A status write
+        that waits in the queue is newer than the server's status, so the
+        process stays while it is not `done`."""
         harness = self.adapter.harness
         if queued_reopen(self.ctx.state, harness, sid):
             return None
@@ -1053,16 +1055,17 @@ class Launcher:
         if (
             status == "waiting"
             and event.get("wake") == "message"
+            and self.stay
             and self.acts_on_wakes()
         ):
             return self.idle_stop
         return None
 
-    def resume_held(self, live: list[str]) -> None:
+    def resume_needed(self, live: list[str]) -> None:
         """Resume the sessions whose lease this host holds and that need a
-        process, for status in runner mode or for a pending wake."""
+        process, for status with `--resume-held` or for a pending wake."""
         filters: dict[str, str | list[str]] = (
-            {"open": "1"} if self.runner else {"wake": "pending"}
+            {"open": "1"} if self.resume_held else {"wake": "pending"}
         )
         held = self.ctx.api.all_sessions(
             None, harness=self.adapter.harness, lease_host=self.ctx.host, **filters
@@ -1078,7 +1081,9 @@ class Launcher:
             if sid in live:
                 # The session runs again, for example after a resume by hand.
                 self.ctx.state.delete(_copied_key(self.adapter.harness, sid))
-            prompt = needs_process(summary, self.ctx.host, sid in live, self.runner)
+            prompt = needs_process(
+                summary, self.ctx.host, sid in live, self.resume_held
+            )
             if prompt is None:
                 continue
             if running >= self.max_sessions:
@@ -1563,9 +1568,9 @@ class Launcher:
             log.warning("%s: no checkpoint after the resume: %s", sid, exc)
 
     def tick(self) -> list[str]:
-        """Send a heartbeat and sweep stopped jobs. Restore in runner mode.
-        Resume as needed, and act on launches, in runner mode or with --stay.
-        Return live sessions."""
+        """Send a heartbeat and sweep stopped jobs. With `--resume-held`,
+        restore the held sessions. Resume the sessions that need a process.
+        With `--stay`, act on launches. Return the live sessions."""
         live = self.adapter.live_sessions(
             self.ctx.state.continued_from(self.adapter.harness)
         )
@@ -1575,9 +1580,7 @@ class Launcher:
             # Send the heartbeat before the resumes, so that a stale `live`
             # from before a restart clears.
             wakes = self.acts_on_wakes()
-            acts = (self.runner or self.stay) and self.ctx.api.has_capability(
-                CAP_LAUNCH
-            )
+            acts = self.stay and self.ctx.api.has_capability(CAP_LAUNCH)
             launches = acts and self.launches is True
             send_heartbeat(
                 self.ctx,
@@ -1588,10 +1591,10 @@ class Launcher:
                 launches=launches,
             )
             self.sweep(live)
-            if self.runner:
+            if self.resume_held:
                 self.restore()
-            if self.runner or wakes:
-                self.resume_held(live)
+            if self.resume_held or wakes:
+                self.resume_needed(live)
             if launches:
                 self.launch_pending()
             elif acts and self.launches == "own":
@@ -1602,9 +1605,9 @@ class Launcher:
         return live
 
     def restore(self) -> None:
-        """Runner mode: restore the held sessions at the first tick. After a
-        failure, try again at later ticks with a doubling wait, until a
-        restore has no failure."""
+        """With `--resume-held`: restore the held sessions at the first
+        tick. After a failure, try again at later ticks with a doubling wait,
+        until a restore has no failure."""
         if self._restore_at is None or self.clock() < self._restore_at:
             return
         try:

@@ -545,7 +545,7 @@ def test_the_runner_does_not_resume_a_session_that_a_job_writes(
     run = launcher(
         ctx,
         fake,
-        runner=True,
+        resume_held=True,
         workspace=str(ws),
         run_claude=bg,
         sleep=sleep,

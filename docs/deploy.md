@@ -68,16 +68,20 @@ kubectl -n hyperspace exec deploy/hyperspace -- \
   --host laptop --scopes append,read,grant --read all
 ```
 
-| Host kind   | Scopes                    | Read      |
+A usual choice for each host:
+
+| Host        | Scopes                    | Read      |
 | ----------- | ------------------------- | --------- |
 | Workstation | `append`, `read`, `grant` | `all`     |
 | Runner      | `append`, `read`, `grant` | `granted` |
 
-A runner with `--read granted` can read only its own sessions and the sessions
-granted to it. Add `launch` to the scopes of a credential whose host may start
-sessions on the other hosts of the account (see "The `launch` scope" below).
-Revoke a credential with `scripts/revoke-credential.py <credential id>`; it
-stops working at once.
+The server does not know which hosts are workstations and which are runners;
+the scopes of each credential and the options of its launcher decide what the
+host can do. A runner with `--read granted` can read only its own sessions and
+the sessions granted to it. Add `launch` to the scopes of a credential whose
+host may start sessions on the other hosts of the account (see "The `launch`
+scope" below). Revoke a credential with
+`scripts/revoke-credential.py <credential id>`; it stops working at once.
 
 ### A credential for subspace
 
@@ -271,8 +275,8 @@ when the turn of the job ends:
 - A `ready` session stops after `idle_stop_minutes` (default 65, more than the
   one hour of the Claude Code prompt cache).
 - A session that waits for a message (`waiting`, wake `message`) stops after
-  `idle_stop_minutes`, but only if the launcher acts on wakes (`--stay`), so
-  that the message can start it again.
+  `idle_stop_minutes`, but only if the launcher has `--stay`, so that a
+  launcher is there to act on the wake that starts it again.
 - A session that is `working`, or that waits for an event in its own process
   (wake `local`), never stops.
 
@@ -338,11 +342,13 @@ Under launchd, on macOS:
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/hyperspace-launcher.plist
 ```
 
-With `--stay`, the launcher also acts on wakes: when a message arrives for a
+Each launcher acts on wakes while it runs: when a message arrives for a
 stopped session that this host holds, it resumes the session as a background
-job (see the [wake spec](specs/2026-10-28-wake.md)). The resumed session gets
-its messages only if the channel that relays subspace messages loads, so put
-the Claude Code options for a resume in `config.toml`:
+job (see the [wake spec](specs/2026-10-28-wake.md)). The hook's launcher runs
+only while sessions run, and 10 minutes after; with `--stay`, a launcher is
+always there to act on a wake. The resumed session gets its messages only if
+the channel that relays subspace messages loads, so put the Claude Code
+options for a resume in `config.toml`:
 
 ```toml
 launcher_claude_args = [
@@ -356,13 +362,15 @@ session's transcript, and `--model` replaces it.
 If the relay needs values, for example its server URL and its token, put them
 in the configuration of the relay plugin.
 
-If `config.toml` has `launcher_env` or `launcher_secret_env` (settings of
-clients before 0.11.0), delete them. The launcher ignores their values and
-logs a warning at its start (see "The environment of a resume" in the
-[spec](specs/2026-10-12-hyperspace.md)). A value that an older client stored
-with `hyperspace secret set` stays in the system keyring, with the service
-`hyperspace` and the user name `env:<NAME>`. To remove it, use one of these
-commands:
+If `config.toml` has `host_kind`, delete it: the client has no host kind (see
+the [launcher options spec](specs/2026-12-02-launcher-options.md)), and the
+launcher logs a warning at its start. If `config.toml` has `launcher_env` or
+`launcher_secret_env` (settings of clients before 0.11.0), delete them. The
+launcher ignores their values and logs a warning at its start (see "The
+environment of a resume" in the [spec](specs/2026-10-12-hyperspace.md)). A
+value that an older client stored with `hyperspace secret set` stays in the
+system keyring, with the service `hyperspace` and the user name `env:<NAME>`.
+To remove it, use one of these commands:
 
 ```sh
 secret-tool clear service hyperspace username env:RELAY_TOKEN  # Secret Service
@@ -377,9 +385,9 @@ environment of the service also applies to a local launch.
 
 The launcher refuses some options in this list, and the last option must not
 take a list of values; see "At boot: the launcher" in
-[runners.md](runners.md). A launcher without `--stay` does not act on wakes:
-the wake request then stays pending until you resume the session, or until a
-launcher with `--stay` runs.
+[runners.md](runners.md). If no launcher runs when a wake comes, the wake
+request stays pending until you resume the session, or until a launcher
+starts, for example at the next session start on the host.
 
 After an upgrade of the client, a launcher that runs replaces its process with
 the new version within two heartbeat intervals. You do not have to restart the
@@ -479,9 +487,10 @@ the local copies too.
 
 ## Launch requests
 
-Runner launchers and workstation launchers with `--stay` act on launch
-requests by default. The `launch` scope lets a caller start sessions with the
-host's credentials, so choose `launches` in `config.toml` for each host:
+Launchers with `--stay` (on runners, `--stay --resume-held`) act on launch
+requests by default. The launcher that the SessionStart hook starts does not.
+The `launch` scope lets a caller start sessions with the host's credentials,
+so choose `launches` in `config.toml` for each host:
 
 - `launches = true` (the default): the host starts launches from all hosts of
   its account.

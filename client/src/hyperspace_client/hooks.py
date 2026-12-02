@@ -155,10 +155,9 @@ def handle(
     if event == "SessionStart":
         sweep = ["--quiet", "sync", "--all", "--if-stale", SWEEP_EVERY]
         start(sweep + ["--unlock"] if unlock else sweep)
-        # On a runner, the launcher is the entrypoint's main process, or there
-        # is none. A launcher that a hook starts there would hold the host's
-        # launcher lock, and the runner's launcher would then refuse to start.
-        if not launcher.off() and cfg.host_kind == "workstation":
+        # Also on a runner: a launcher with `--stay` takes the lock from this
+        # one (see "The launcher lock" in the session status spec).
+        if not launcher.off():
             run = ["--quiet", "launcher", "--if-absent"]
             start(run + ["--unlock"] if unlock else run)
         state = State(cfg.state_dir)

@@ -8,7 +8,6 @@ environment.
 | Token file         | `HYPERSPACE_TOKEN_FILE`   | `token_file`         |
 | Token cache time   |                           | `token_cache_ttl`    |
 | Host name          | `HYPERSPACE_HOST`         | `host`               |
-| Host kind          | `HYPERSPACE_HOST_KIND`    | `host_kind`          |
 | Excluded cwds      |                           | `exclude_cwd`        |
 | Session brief      |                           | `brief`              |
 | Checkpoint seconds |                           | `checkpoint_interval`|
@@ -42,7 +41,6 @@ from hyperspace_client.credentials import CredentialError, KeyringUse, TokenSour
 from hyperspace_protocol import (
     MAX_HEARTBEAT_INTERVAL,
     MIN_HEARTBEAT_INTERVAL,
-    HostKind,
     validate_host_name,
 )
 
@@ -101,7 +99,6 @@ class Config:
     token_cache_ttl: int = 86400
     keyring_use: KeyringUse = "cache-only"
     host: str = ""
-    host_kind: HostKind = "workstation"
     exclude_cwd: list[str] = field(default_factory=list[str])
     # True adds the session brief to the agent's context at each session start.
     brief: bool = True
@@ -168,7 +165,7 @@ SESSION_VARS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_JOB_DIR")
 # fail because of them, so `load` ignores their values and records the names
 # in `Config.removed_options`. The launcher writes a warning at its start (see
 # "The environment of a resume" in the spec).
-REMOVED_OPTIONS = ("launcher_env", "launcher_secret_env")
+REMOVED_OPTIONS = ("launcher_env", "launcher_secret_env", "host_kind")
 
 # The launcher sets these itself. Another value of one of them would resume
 # the wrong session, fork a copy, or start a headless turn.
@@ -287,10 +284,6 @@ def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
         cfg.host = validate_host_name(str(host))
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
-    kind = env.get("HYPERSPACE_HOST_KIND") or data.get("host_kind") or "workstation"
-    if kind not in ("workstation", "runner"):
-        raise ConfigError(f"host_kind must be workstation or runner, not {kind!r}")
-    cfg.host_kind = kind
     excludes = data.get("exclude_cwd", [])
     if not isinstance(excludes, list):
         raise ConfigError("exclude_cwd must be a list of glob patterns")

@@ -181,7 +181,10 @@ class Api:
         raise AssertionError("unreachable")
 
     def register_host(self, info: HostInfo) -> dict[str, Any]:
-        return cast(dict[str, Any], self._json("PUT", "/hosts/self", json=info))
+        # A server before the launcher options spec refuses a registration
+        # without a valid `kind`. The value has no meaning.
+        body = {**info, "kind": "workstation"}
+        return cast(dict[str, Any], self._json("PUT", "/hosts/self", json=body))
 
     def hosts(self) -> list[dict[str, Any]]:
         return cast(list[dict[str, Any]], self._json("GET", "/hosts")["hosts"])

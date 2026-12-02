@@ -202,7 +202,7 @@ def cmd_sync(args: argparse.Namespace, cfg: Config) -> int:
     state = State(cfg.state_dir)
     ctx = _context(cfg, state)
     try:
-        register_host(ctx, cfg.host_kind)
+        register_host(ctx)
         if args.all:
             return _sweep(cfg, ctx, args.if_stale)
         if args.transcript is None:
@@ -1276,12 +1276,17 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             finally:
                 ctx.api.close()
             return 0
-        stays = args.stay or args.runner
+        stay = args.stay or args.runner
+        if args.runner:
+            log.warning(
+                "launcher: --runner is deprecated; use --stay --resume-held "
+                "(see the launcher options spec)"
+            )
         with launcher.host_lock(
             cfg.state_dir,
             cfg.host,
             adapter.config_dir,
-            stays=stays,
+            stays=stay,
             max_sessions=cfg.launcher_max_sessions,
         ) as lock:
             if lock is None:
@@ -1292,12 +1297,19 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             ctx.api.list_timeout = launcher.LIST_TIMEOUT
             if cfg.removed_options:
                 names = " and ".join(cfg.removed_options)
+                hint = (
+                    " A plugin that needs a value must read it from its own "
+                    "configuration"
+                    if {"launcher_env", "launcher_secret_env"}
+                    & set(cfg.removed_options)
+                    else ""
+                )
                 log.warning(
                     "launcher: config.toml has %s, which a release removed; the "
-                    "launcher ignores %s. A plugin that needs a value must read "
-                    "it from its own configuration",
+                    "launcher ignores %s.%s",
                     names,
                     "them" if len(cfg.removed_options) > 1 else "it",
+                    hint,
                 )
 
             def before_tick() -> None:
@@ -1311,9 +1323,7 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             try:
                 # A runner's main process must not stop when the server is
                 # not available for a short time at its start.
-                if not launcher.connect(
-                    ctx, cfg.host_kind, retry=args.stay or args.runner
-                ):
+                if not launcher.connect(ctx, retry=stay):
                     log.warning("launcher: the server does not support liveness")
                     return 0
                 code = launcher.Launcher(
@@ -1321,11 +1331,11 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                     adapter,
                     cfg.claude_bin,
                     cfg.heartbeat_interval,
-                    None if args.stay or args.runner else cfg.launcher_idle_exit,
+                    None if stay else cfg.launcher_idle_exit,
                     before_tick=before_tick,
-                    takeover=None if stays else takeover,
-                    runner=args.runner,
-                    stay=args.stay,
+                    takeover=None if stay else takeover,
+                    resume_held=args.resume_held or args.runner,
+                    stay=stay,
                     launches=cfg.launches,
                     claude_args=cfg.launcher_claude_args,
                     max_sessions=cfg.launcher_max_sessions,
@@ -1708,13 +1718,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--stay",
         action="store_true",
-        help="do not stop when no session runs (for a service manager)",
+        help="do not stop when no session runs, act on launches, and stop idle "
+        "sessions that wait for a message (for a service manager)",
+    )
+    p.add_argument(
+        "--resume-held",
+        action="store_true",
+        help="restore the sessions whose lease the host holds, and resume those "
+        "that need a process; run it in the host's workspace",
     )
     p.add_argument(
         "--runner",
         action="store_true",
-        help="runner mode: never stop, restore the held sessions, and resume "
-        "those that need a process; run it in the runner's workspace",
+        help="deprecated: the same as --stay --resume-held",
     )
     p.add_argument(
         "--if-absent",
