@@ -284,7 +284,8 @@ class Actions:
         return self.teleport_steps(row)
 
     def way(self, row: Row) -> Way | None:
-        """The way to attach to the row's session on its host, or None."""
+        """The way to attach to the row's session on its host. None when remote
+        attach is off, or when the row has no usable way to its host."""
         if self.no_remote or row.remote is None or row.holder is None:
             return None
         chosen = self.chosen.get(row.holder)

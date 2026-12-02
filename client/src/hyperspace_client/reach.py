@@ -1,8 +1,8 @@
 """The ways to reach a host for a remote attach (see the remote attach spec).
 
-A host advertises its ways when it registers. The values come from the
-credential of that host, so a client that attaches checks each value before it
-puts the value into a command."""
+A host sends its ways to the server when it registers. The client that
+attaches does not trust these values: it checks each value before it puts the
+value into a command."""
 
 from __future__ import annotations
 
