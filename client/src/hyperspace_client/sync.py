@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -22,6 +23,7 @@ from typing import Any, cast
 from hyperspace_client import status
 from hyperspace_client.adapters import Adapter, LocalFile, LocalSession
 from hyperspace_client.api import Api, ApiError, AppendConflict
+from hyperspace_client.reach import Way
 from hyperspace_client.state import (
     LEASE_FIELDS,
     Cursor,
@@ -656,13 +658,25 @@ def _note_session_state(
     record.state_updated = time.time()
 
 
-def register_host(ctx: Context, force: bool = False) -> None:
-    """Register this host with the server, at most once a day."""
+def register_host(
+    ctx: Context,
+    force: bool = False,
+    *,
+    client: str | None = None,
+    reach: Sequence[Way] | None = None,
+) -> None:
+    """Register this host with the server, at most once a day, and again when
+    a value changes. `client` and `reach` are the advertisement for remote
+    attach (`reach.advertised`)."""
     info: dict[str, Any] = {
         "home": str(Path.home()),
         "os": os.uname().sysname.lower(),
         "config_dirs": [str(getattr(ctx.adapter, "config_dir", ""))],
     }
+    if client is not None:
+        info["client"] = client
+    if reach is not None:
+        info["reach"] = [w.entry() for w in reach]
     stamp = json.dumps(info, sort_keys=True)
     last = ctx.state.get("host_registered")
     if not force and last is not None:

@@ -17,6 +17,8 @@ environment.
 | Runner resume args | `HYPERSPACE_LAUNCHER_CLAUDE_ARGS` (JSON) | `launcher_claude_args` |
 | Resume process cap | `HYPERSPACE_LAUNCHER_MAX_SESSIONS` | `launcher_max_sessions` |
 | Idle stop minutes  | `HYPERSPACE_IDLE_STOP_MINUTES` | `idle_stop_minutes` |
+| Ways to reach host |                           | `reach`              |
+| Remote attach      |                           | `[attach]`           |
 
 With no token in the environment or a file, the token comes from the token
 cache or the system keyring (see `credentials`).
@@ -38,6 +40,14 @@ from urllib.parse import urlsplit
 
 from hyperspace_client import credentials
 from hyperspace_client.credentials import CredentialError, KeyringUse, TokenSource
+from hyperspace_client.reach import (
+    DEFAULT_VIA,
+    VIAS,
+    HostOverride,
+    Way,
+    parse,
+    parse_client,
+)
 from hyperspace_protocol import (
     MAX_HEARTBEAT_INTERVAL,
     MIN_HEARTBEAT_INTERVAL,
@@ -117,6 +127,15 @@ class Config:
     # The launcher stops the idle process of a `ready` or `waiting` session
     # after this many minutes. 0 turns these stops off.
     idle_stop_minutes: int = 65
+    # The ways to reach this host that it advertises. None: found at
+    # registration (see `reach.detect`).
+    reach: list[Way] | None = None
+    # `[attach]`: the kinds of ways that this client uses, in this sequence.
+    attach_via: list[str] = field(default_factory=lambda: list(DEFAULT_VIA))
+    attach_kube_context: str | None = None
+    attach_hosts: dict[str, HostOverride] = field(
+        default_factory=dict[str, HostOverride]
+    )
     state_dir: Path = field(default_factory=state_dir)
     # Names from `REMOVED_OPTIONS` that config.toml contains. The client
     # ignores their values.
@@ -255,6 +274,49 @@ def _read_token(path: Path) -> str:
     return check_token(token, f"the token file {path}")
 
 
+def _ways(value: object, where: str, trusted: bool) -> list[Way]:
+    if not isinstance(value, list):
+        raise ConfigError(f"{where} must be a list of tables")
+    out: list[Way] = []
+    for i, entry in enumerate(cast(list[object], value)):
+        way = parse(entry, trusted)
+        if way is None:
+            raise ConfigError(f"{where}[{i}] is not a valid way to reach a host")
+        out.append(way)
+    return out
+
+
+def _load_attach(cfg: Config, attach: object) -> None:
+    if not isinstance(attach, dict):
+        raise ConfigError("attach must be a table")
+    table = cast(dict[str, object], attach)
+    via = table.get("via", DEFAULT_VIA)
+    if not isinstance(via, list) or any(v not in VIAS for v in cast(list[object], via)):
+        raise ConfigError(f"attach.via must be a list of {', '.join(VIAS)}")
+    cfg.attach_via = [str(v) for v in cast(list[object], via)]
+    context = table.get("kube_context")
+    if context is not None and (not isinstance(context, str) or not context):
+        raise ConfigError("attach.kube_context must be a context name")
+    cfg.attach_kube_context = context
+    hosts = table.get("hosts", {})
+    if not isinstance(hosts, dict):
+        raise ConfigError("attach.hosts must be a table")
+    for name, value in cast(dict[str, object], hosts).items():
+        where = f"attach.hosts.{name}"
+        if not isinstance(value, dict):
+            raise ConfigError(f"{where} must be a table")
+        host = cast(dict[str, object], value)
+        reach = None
+        if "reach" in host:
+            reach = tuple(_ways(host["reach"], f"{where}.reach", trusted=True))
+        client = None
+        if "client" in host:
+            client = parse_client(host["client"])
+            if client is None:
+                raise ConfigError(f"{where}.client must be an absolute path")
+        cfg.attach_hosts[name] = HostOverride(reach, client)
+
+
 def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
     env = dict(os.environ) if env is None else env
     path = path or Path(env.get("HYPERSPACE_CONFIG") or config_dir() / "config.toml")
@@ -346,6 +408,9 @@ def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
         raise ConfigError("idle_stop_minutes must be a whole number >= 0")
     cfg.idle_stop_minutes = stop
     cfg.removed_options = [n for n in REMOVED_OPTIONS if n in data]
+    if "reach" in data:
+        cfg.reach = _ways(data["reach"], "reach", trusted=False)
+    _load_attach(cfg, data.get("attach", {}))
     ttl = data.get("token_cache_ttl", 86400)
     if not isinstance(ttl, int) or isinstance(ttl, bool) or ttl < 60:
         raise ConfigError("token_cache_ttl must be a whole number of seconds >= 60")

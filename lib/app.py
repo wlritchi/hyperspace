@@ -24,7 +24,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import unquote
 
 import zstandard
@@ -47,6 +47,7 @@ from hyperspace_protocol import (
     HEADER_WORKSPACE_UTF8,
     LIVENESS_STATES,
     MAX_BODY,
+    MAX_REACH_ENTRIES,
     STATUSES,
     Launch,
     LaunchList,
@@ -324,6 +325,26 @@ class _Limiter:
 
 
 _warned_peers: set[str] = set()
+
+
+def _reach_ok(reach: list[object]) -> bool:
+    """True if the ways to reach a host are within the limits: a few
+    entries of short keys, with string and integer values."""
+    if len(reach) > MAX_REACH_ENTRIES:
+        return False
+    for entry in reach:
+        if not isinstance(entry, dict) or len(entry) > 16:  # pyright: ignore[reportUnknownArgumentType]
+            return False
+        for key, value in cast(dict[object, object], entry).items():
+            if not isinstance(key, str) or len(key) > 64:
+                return False
+            if isinstance(value, bool) or not isinstance(value, str | int):
+                return False
+            if isinstance(value, str) and len(value) > 4096:
+                return False
+            if isinstance(value, int) and not -(2**31) <= value < 2**31:
+                return False
+    return True
 
 
 def _is_trusted(
@@ -695,6 +716,14 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
         dirs = body.get("config_dirs")
         if isinstance(dirs, list):
             info["config_dirs"] = [str(d)[:4096] for d in dirs[:16]]
+        # The server does not check the syntax of the ways to reach the host.
+        # The client that attaches does.
+        client = body.get("client")
+        if isinstance(client, str) and len(client) <= 4096:
+            info["client"] = client
+        reach = body.get("reach")
+        if isinstance(reach, list) and _reach_ok(cast(list[object], reach)):
+            info["reach"] = reach
         record = await run_in_threadpool(
             store.register_host,
             principal.account,

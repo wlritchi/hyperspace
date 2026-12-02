@@ -100,6 +100,8 @@ LaunchVerdict = Literal["starting", "queued"]
 
 FILE_KINDS: tuple[FileKind, ...] = ("log", "blob")
 HOST_KINDS: tuple[HostKind, ...] = ("workstation", "runner")
+# The most entries of `reach` that the server keeps for a host.
+MAX_REACH_ENTRIES = 8
 READ_SCOPES: tuple[ReadScope, ...] = ("own", "granted", "all")
 STATUSES: tuple[Status, ...] = ("working", "waiting", "ready", "done")
 READY_REASONS: tuple[ReadyReason, ...] = ("asked", "idle")
@@ -541,6 +543,10 @@ class HostInfo(TypedDict):
     home: NotRequired[str]
     config_dirs: NotRequired[list[str]]
     os: NotRequired[str]
+    # The path of the `hyperspace` executable, and the ways to reach the host
+    # (see the remote attach spec).
+    client: NotRequired[str]
+    reach: NotRequired[list[dict[str, str | int]]]
 
 
 class HostRecord(HostInfo):

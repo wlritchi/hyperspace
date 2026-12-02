@@ -7,6 +7,7 @@ import getpass
 import json
 import logging
 import os
+import shutil
 import sys
 import time
 import uuid
@@ -19,7 +20,7 @@ from typing import Any, cast
 
 import httpx
 
-from hyperspace_client import attach, backfill, credentials, launcher
+from hyperspace_client import attach, backfill, credentials, launcher, reach
 from hyperspace_client import config as config_mod
 from hyperspace_client.adapters import LocalSession
 from hyperspace_client.adapters.claude_code import ClaudeCode
@@ -202,7 +203,8 @@ def cmd_sync(args: argparse.Namespace, cfg: Config) -> int:
     state = State(cfg.state_dir)
     ctx = _context(cfg, state)
     try:
-        register_host(ctx)
+        client, ways = reach.advertised(cfg.reach)
+        register_host(ctx, client=client, reach=ways)
         if args.all:
             return _sweep(cfg, ctx, args.if_stale)
         if args.transcript is None:
@@ -974,8 +976,19 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         def sessions() -> list[SessionSummary]:
             return list(ctx.api.all_sessions(None, **filters))
 
+        def remotes() -> dict[str, reach.Remote]:
+            if args.no_remote:
+                return {}
+            return reach.remotes(
+                ctx.api.hosts(),
+                cfg.attach_hosts,
+                cfg.attach_via,
+                cfg.host,
+                shutil.which,
+            )
+
         def load() -> list[attach.Row]:
-            return attach.load_rows(state, adapter, cfg.host, sessions)
+            return attach.load_rows(state, adapter, cfg.host, sessions, remotes)
 
         def cells(s: SessionSummary) -> attach.Cells:
             return status_row(s, time.time(), stalled_after)
@@ -995,6 +1008,10 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             ),
             cfg.claude_bin,
             cwd,
+            no_remote=args.no_remote,
+            kube_context=cfg.attach_kube_context,
+            # A session id on the command line is the confirmation.
+            confirm_remote=not args.session,
         )
         if args.session:
             found = [r for r in load() if r.session_id.startswith(args.session)]
@@ -1323,7 +1340,9 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             try:
                 # A runner's main process must not stop when the server is
                 # not available for a short time at its start.
-                if not launcher.connect(ctx, retry=stay):
+                if not launcher.connect(
+                    ctx, retry=stay, advertised=reach.advertised(cfg.reach)
+                ):
                     log.warning("launcher: the server does not support liveness")
                     return 0
                 code = launcher.Launcher(
@@ -1623,6 +1642,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("session", nargs="?", help="an open session, or a prefix of its id")
     p.add_argument("--all", action="store_true", help="also show child sessions")
+    p.add_argument(
+        "--no-remote",
+        action="store_true",
+        help="for a session of a different host, show the teleport steps; "
+        "do not connect to that host",
+    )
     p.set_defaults(func=cmd_attach)
 
     p = sub.add_parser("tail", help="print the last turns of a session")

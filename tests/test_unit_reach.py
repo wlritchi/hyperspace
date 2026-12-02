@@ -1,0 +1,266 @@
+# vim: filetype=python
+"""The ways to reach a host for a remote attach: the checks of the values
+that a host sends, the selection, the commands, and the configuration (see the
+remote attach spec)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from hyperspace_client import reach
+from hyperspace_client.config import ConfigError, load
+from hyperspace_client.reach import KUBECTL, SSH, HostOverride, Way, parse
+
+SID = "0b7c6a52-9d43-4f0e-8a47-3c1d2e5f6a7b"
+
+
+def present(name: str) -> str | None:
+    return f"/usr/bin/{name}"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"via": "ssh", "dest": "laptop"},
+        {"via": "ssh", "dest": "user@laptop.example.ts.net"},
+        {"via": "ssh", "dest": "10.0.0.2", "port": 2222},
+        {"via": "ssh", "dest": "laptop", "later": "a field of a later client"},
+        {"via": "kubectl", "namespace": "agents", "pod": "agent-1-7c9f8"},
+        {"via": "kubectl", "namespace": "a", "pod": "p.q", "container": "agent"},
+    ],
+)
+def test_good_entries_are_accepted(entry: dict[str, Any]) -> None:
+    assert parse(entry, trusted=False) is not None
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"via": "ssh", "dest": "-oProxyCommand=touch /tmp/x"},
+        {"via": "ssh", "dest": "laptop -oProxyCommand=x"},
+        {"via": "ssh", "dest": "laptop;rm -rf ~"},
+        {"via": "ssh", "dest": ".laptop"},
+        {"via": "ssh", "dest": "Root@laptop"},
+        {"via": "ssh", "dest": "a" * 254},
+        {"via": "ssh", "dest": "laptop", "port": 0},
+        {"via": "ssh", "dest": "laptop", "port": 65536},
+        {"via": "ssh", "dest": "laptop", "port": True},
+        {"via": "ssh", "dest": "laptop", "port": "22"},
+        {"via": "ssh"},
+        {"via": "sh", "dest": "laptop"},
+        {"via": "/bin/sh", "dest": "laptop"},
+        {"via": "kubectl", "namespace": "-n", "pod": "p"},
+        {"via": "kubectl", "namespace": "agents", "pod": "--as=admin"},
+        {"via": "kubectl", "namespace": "agents", "pod": "deploy/agent-1"},
+        {"via": "kubectl", "namespace": "agents", "pod": "p", "container": "A"},
+        {"via": "kubectl", "pod": "p"},
+        "ssh laptop",
+    ],
+)
+def test_bad_entries_from_a_host_are_refused(entry: object) -> None:
+    assert parse(entry, trusted=False) is None
+
+
+def test_only_the_local_configuration_can_name_a_workload_or_a_context() -> None:
+    entry = {
+        "via": "kubectl",
+        "namespace": "agents",
+        "pod": "deploy/agent-1",
+        "context": "home",
+    }
+    assert parse(entry, trusted=False) is None
+    way = parse(entry, trusted=True)
+    assert way is not None and (way.pod, way.context) == ("deploy/agent-1", "home")
+    untrusted = parse({**entry, "pod": "agent-1"}, trusted=False)
+    assert untrusted is not None and untrusted.context is None
+
+
+def test_a_pod_finds_its_namespace_name_and_container() -> None:
+    env = {
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "POD_NAMESPACE": "agents",
+        "POD_NAME": "agent-1-7c9f8",
+        "HYPERSPACE_K8S_CONTAINER": "agent",
+    }
+    assert reach.detect(env, "ignored") == [
+        Way(KUBECTL, namespace="agents", pod="agent-1-7c9f8", container="agent")
+    ]
+    del env["POD_NAME"]
+    assert reach.detect(env, "agent-1-xyz")[0].pod == "agent-1-xyz"
+
+
+def test_a_pod_with_no_namespace_offers_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(reach, "SERVICE_ACCOUNT_NAMESPACE", tmp_path / "none")
+    assert reach.detect({"KUBERNETES_SERVICE_HOST": "10.0.0.1"}, "pod") == []
+    (tmp_path / "namespace").write_text("agents\n")
+    monkeypatch.setattr(reach, "SERVICE_ACCOUNT_NAMESPACE", tmp_path / "namespace")
+    found = reach.detect({"KUBERNETES_SERVICE_HOST": "10.0.0.1"}, "pod")
+    assert found == [Way(KUBECTL, namespace="agents", pod="pod")]
+
+
+def test_other_hosts_offer_ssh_to_their_hostname() -> None:
+    assert reach.detect({}, "laptop") == [Way(SSH, dest="laptop")]
+    assert reach.detect({}, "-bad") == []
+
+
+def test_the_client_path_is_next_to_the_interpreter(tmp_path: Path) -> None:
+    python = tmp_path / "bin" / "python"
+    python.parent.mkdir()
+    python.touch()
+    assert reach.client_path(str(python)) is None
+    client = tmp_path / "bin" / "hyperspace"
+    client.touch(mode=0o755)
+    assert reach.client_path(str(python)) == str(client)
+
+
+def record(*entries: object, client: object = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"name": "h", "kind": "workstation", "reach": list(entries)}
+    if client is not None:
+        out["client"] = client
+    return out
+
+
+KUBE = {"via": "kubectl", "namespace": "agents", "pod": "agent-1"}
+LAPTOP = {"via": "ssh", "dest": "laptop"}
+
+
+def test_the_ways_follow_the_sequence_of_via() -> None:
+    found = reach.remote(record(KUBE, LAPTOP), None, ["ssh", "kubectl"], present)
+    assert found is not None
+    assert [w.via for w in found.ways] == ["ssh", "kubectl"]
+    found = reach.remote(record(KUBE, LAPTOP), None, ["kubectl"], present)
+    assert found is not None and [w.via for w in found.ways] == ["kubectl"]
+
+
+def test_a_way_needs_its_program() -> None:
+    def no_kubectl(name: str) -> str | None:
+        return None if name == "kubectl" else present(name)
+
+    assert reach.remote(record(KUBE), None, ["ssh", "kubectl"], no_kubectl) is None
+
+
+def test_bad_entries_and_a_bad_client_are_ignored() -> None:
+    hostile = {"via": "ssh", "dest": "-oProxyCommand=x"}
+    found = reach.remote(
+        record(hostile, LAPTOP, client="x; rm -rf ~"), None, ["ssh"], present
+    )
+    assert found is not None
+    assert found.ways == (Way(SSH, dest="laptop"),)
+    assert found.client == "hyperspace"
+    assert reach.remote(record(hostile), None, ["ssh"], present) is None
+    assert reach.remote(None, None, ["ssh"], present) is None
+
+
+def test_the_local_configuration_replaces_each_field() -> None:
+    override = HostOverride(reach=(Way(SSH, dest="luc@laptop.ts.net"),))
+    found = reach.remote(
+        record(LAPTOP, client="/opt/hs"), override, ["ssh", "kubectl"], present
+    )
+    assert found is not None
+    assert found.ways == (Way(SSH, dest="luc@laptop.ts.net"),)
+    assert found.client == "/opt/hs"
+    found = reach.remote(
+        record(LAPTOP, client="/opt/hs"),
+        HostOverride(client="/usr/local/bin/hyperspace"),
+        ["ssh"],
+        present,
+    )
+    assert found is not None
+    assert found.ways == (Way(SSH, dest="laptop"),)
+    assert found.client == "/usr/local/bin/hyperspace"
+
+
+def test_the_commands_of_ssh_and_kubectl() -> None:
+    assert reach.argv(Way(SSH, dest="laptop", port=2222), "/opt/hs", SID, "k") == [
+        "ssh",
+        "-t",
+        "-o",
+        "ConnectTimeout=10",
+        "-p",
+        "2222",
+        "--",
+        "laptop",
+        f"/opt/hs attach --no-remote {SID}",
+    ]
+    way = Way(KUBECTL, namespace="agents", pod="agent-1", container="agent")
+    assert reach.argv(way, "hyperspace", SID, "home") == [
+        "kubectl",
+        "--context=home",
+        "--namespace=agents",
+        "exec",
+        "-it",
+        "agent-1",
+        "--container=agent",
+        "--",
+        "hyperspace",
+        "attach",
+        "--no-remote",
+        SID,
+    ]
+    own = Way(KUBECTL, namespace="agents", pod="deploy/a", context="lab")
+    assert reach.argv(own, "hyperspace", SID, "home")[1] == "--context=lab"
+    plain = Way(KUBECTL, namespace="agents", pod="agent-1")
+    command = reach.argv(plain, "hyperspace", SID, None)
+    assert not any(a.startswith("--context") for a in command)
+    with pytest.raises(ValueError):
+        reach.argv(Way(SSH, dest="laptop"), "hyperspace", "x; reboot", None)
+
+
+def write(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    return path
+
+
+def test_the_configuration_of_reach_and_attach(tmp_path: Path) -> None:
+    cfg = load(
+        {},
+        write(
+            tmp_path,
+            """
+[[reach]]
+via = "ssh"
+dest = "laptop.example.ts.net"
+
+[attach]
+via = ["kubectl"]
+kube_context = "home"
+
+[attach.hosts.agent-1]
+reach = [{ via = "kubectl", namespace = "agents", pod = "deploy/agent-1" }]
+client = "/usr/local/bin/hyperspace"
+""",
+        ),
+    )
+    assert cfg.reach == [Way(SSH, dest="laptop.example.ts.net")]
+    assert cfg.attach_via == ["kubectl"]
+    assert cfg.attach_kube_context == "home"
+    assert cfg.attach_hosts["agent-1"] == HostOverride(
+        (Way(KUBECTL, namespace="agents", pod="deploy/agent-1"),),
+        "/usr/local/bin/hyperspace",
+    )
+    empty = load({}, write(tmp_path, "reach = []\n"))
+    assert empty.reach == [] and empty.attach_via == ["ssh", "kubectl"]
+    assert load({}, write(tmp_path, "")).reach is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'reach = [{ via = "ssh", dest = "-oProxyCommand=x" }]',
+        'reach = [{ via = "kubectl", namespace = "a", pod = "deploy/x" }]',
+        'reach = { via = "ssh" }',
+        'attach = { via = ["telnet"] }',
+        'attach = { kube_context = "" }',
+        'attach.hosts.h = { client = "hyperspace" }',
+        'attach.hosts.h = { reach = [{ via = "ssh" }] }',
+    ],
+)
+def test_bad_configuration_is_an_error(tmp_path: Path, text: str) -> None:
+    with pytest.raises(ConfigError):
+        load({}, write(tmp_path, text + "\n"))

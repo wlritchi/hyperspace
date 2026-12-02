@@ -39,6 +39,7 @@ import httpx
 from hyperspace_client.adapters.claude_code import ClaudeCode, Job, without_option
 from hyperspace_client.api import ApiError, NotFound
 from hyperspace_client.backfill import RunResult, child_env
+from hyperspace_client.reach import Way
 from hyperspace_client.state import State
 from hyperspace_client.status import clean_note, end_continued, printable
 from hyperspace_client.sync import Context, register_host
@@ -703,14 +704,17 @@ def connect(
     ctx: Context,
     retry: bool,
     sleep: Callable[[float], None] | None = None,
+    advertised: tuple[str | None, list[Way]] | None = None,
 ) -> bool:
     """Register the host. Return True if the server supports liveness. With
     `retry`, wait and try again after a temporary error, for a host that
-    starts before the server is available."""
+    starts before the server is available. `advertised` is the client path
+    and the ways to reach the host (`reach.advertised`)."""
+    client, ways = advertised if advertised is not None else (None, None)
     delay = START_RETRY
     while True:
         try:
-            register_host(ctx)
+            register_host(ctx, client=client, reach=ways)
             return ctx.api.has_capability(CAP_LIVENESS)
         except (ApiError, httpx.HTTPError, OSError) as exc:
             if not retry or not temporary(exc):

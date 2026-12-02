@@ -394,6 +394,31 @@ def test_hosts_register_with_any_kind_or_none(env: Env, body: dict[str, Any]) ->
     assert ["kind" in h for h in hosts] == [False]
 
 
+def test_hosts_send_their_ways_within_limits(env: Env) -> None:
+    def put(**fields: Any) -> dict[str, Any]:
+        r = env.client.put(
+            "/v1/hosts/self", headers=env.h("agent"), json={"kind": "runner", **fields}
+        )
+        assert r.status_code == 200
+        return r.json()
+
+    way = {"via": "ssh", "dest": "agent-1", "port": 22}
+    record = put(client="/opt/hs", reach=[way])
+    assert (record["client"], record["reach"]) == ("/opt/hs", [way])
+    # The server keeps a value that a client refuses; the client checks it.
+    assert put(reach=[{"via": "ssh", "dest": "-oProxyCommand=x"}])["reach"]
+    for bad in (
+        [way] * 9,
+        [{"via": "ssh", "port": True}],
+        [{"via": "ssh", "dest": ["a"]}],
+        [{"via": "ssh", "dest": "a" * 4097}],
+        [{"k" * 65: "v"}],
+        ["ssh agent-1"],
+    ):
+        assert "reach" not in put(reach=bad)
+    assert "client" not in put(client="/" * 4097)
+
+
 def test_revocation_takes_effect(env: Env) -> None:
     assert env.client.get("/v1/whoami", headers=env.h("agent")).status_code == 200
     kept = tuple(c for name, c in env.creds.items() if name != "agent")

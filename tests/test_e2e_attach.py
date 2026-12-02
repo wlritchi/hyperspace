@@ -8,14 +8,14 @@ import curses
 import json
 import os
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, text_reply
-from hyperspace_client import attach
+from hyperspace_client import attach, reach
 from hyperspace_client.adapters.claude_code import LocalRun
 from hyperspace_client.attach import (
     ATTACH,
@@ -36,7 +36,8 @@ from hyperspace_client.attach import (
 from hyperspace_client.backfill import RunResult
 from hyperspace_client.cli import status_row
 from hyperspace_client.launcher import Launcher
-from hyperspace_client.sync import Context, Syncer
+from hyperspace_client.reach import SSH, Remote, Way
+from hyperspace_client.sync import Context, Syncer, register_host
 from hyperspace_client.teleport import send
 from hyperspace_protocol import SessionSummary
 
@@ -512,9 +513,24 @@ class Recorder:
     def message(self, row: Row) -> str | None:
         return None
 
-    def do(self, row: Row) -> str | None:
+    def do(
+        self, row: Row, action: Callable[[Row], str | None] | None = None
+    ) -> str | None:
+        if action is not None:
+            return action(row)
         self.done.append(row.session_id)
         return "done"
+
+    def way(self, row: Row) -> Way | None:
+        return row.remote.ways[0] if row.remote is not None else None
+
+    def teleport_steps(self, row: Row) -> str | None:
+        self.done.append(f"steps {row.session_id}")
+        return None
+
+    def choose_way(self, row: Row) -> str | None:
+        self.done.append(f"via {row.session_id}")
+        return None
 
 
 @pytest.fixture
@@ -648,3 +664,169 @@ def test_escape_sequences_from_the_server_do_not_reach_the_terminal(
     picker([row], Recorder())._main(screen)  # pyright: ignore[reportPrivateUsage]
     assert not any("\x1b" in line or "\n" in line for line in screen.lines.values())
     assert any("evil title" in line for line in screen.lines.values())
+
+
+# --- Remote attach ----------------------------------------------------------------
+
+LAPTOP2 = Remote((Way(SSH, dest="agent-1.example.ts.net"),), "/opt/hs/bin/hyperspace")
+
+
+def remote_row(**metadata: Any) -> Row:
+    s = summary({"state": "held", "host": "agent-1"}, **metadata)
+    (row,) = rows([s], {}, set(), "laptop", {"agent-1": LAPTOP2})
+    return row
+
+
+def test_only_the_rows_of_other_hosts_get_their_ways() -> None:
+    here = summary({"state": "held", "host": "laptop"})
+    there = summary({"state": "held", "host": "agent-1"})
+    other = summary({"state": "held", "host": "agent-2"})
+    found = rows(
+        [here, there, other],
+        {},
+        set(),
+        "laptop",
+        {"agent-1": LAPTOP2, "laptop": LAPTOP2},
+    )
+    got = {r.session_id: r.remote for r in found}
+    assert got == {
+        here["session_id"]: None,
+        there["session_id"]: LAPTOP2,
+        other["session_id"]: None,
+    }
+
+
+def test_a_remote_attach_runs_the_command_after_a_confirmation(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    row = remote_row(title="far")
+    term = Terminal("y")
+    acts = actions(ctx, fake, term, tmp_path)
+    assert acts.do(row) is None
+    command = [
+        "ssh",
+        "-t",
+        "-o",
+        "ConnectTimeout=10",
+        "--",
+        "agent-1.example.ts.net",
+        f"/opt/hs/bin/hyperspace attach --no-remote {row.session_id}",
+    ]
+    assert term.attached == [(command, str(tmp_path))]
+    assert any("ssh -t" in line for line in term.said)
+    # The user confirmed this host in this run.
+    assert acts.do(remote_row()) is None
+    assert len(term.attached) == 2 and term.answers == []
+
+
+def test_a_remote_attach_that_the_user_refuses_runs_nothing(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal("")
+    assert actions(ctx, fake, term, tmp_path).do(remote_row()) == "cancelled"
+    assert term.attached == []
+
+
+def test_a_remote_attach_with_a_session_id_needs_no_confirmation(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal()
+    acts = actions(ctx, fake, term, tmp_path)
+    acts.confirm_remote = False
+    assert acts.do(remote_row()) is None
+    assert len(term.attached) == 1
+
+
+def test_a_failed_connection_shows_on_the_row(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal("y")
+    acts = actions(ctx, fake, term, tmp_path)
+    acts.run = lambda argv, cwd: 255
+    assert acts.do(remote_row()) == (
+        "ssh agent-1.example.ts.net: cannot connect (status 255)"
+    )
+    acts.run = lambda argv, cwd: 3
+    assert acts.do(remote_row()) == "ssh agent-1.example.ts.net exited with status 3"
+
+
+def test_no_remote_shows_the_teleport_steps(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    row = remote_row()
+    term = Terminal("")
+    acts = actions(ctx, fake, term, tmp_path)
+    acts.no_remote = True
+    assert acts.way(row) is None
+    assert acts.do(row) is None
+    assert term.attached == []
+    assert f"    hyperspace teleport {row.session_id} --to laptop" in term.said
+
+
+def test_the_teleport_steps_stay_available_for_a_remote_row(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    row = remote_row()
+    term = Terminal("")
+    acts = actions(ctx, fake, term, tmp_path)
+    assert acts.do(row, acts.teleport_steps) is None
+    assert term.attached == []
+    assert f"    hyperspace teleport {row.session_id} --to laptop" in term.said
+
+
+def test_a_way_that_the_user_selects_needs_a_new_confirmation(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    kube = Way("kubectl", namespace="agents", pod="agent-1-7c9f8")
+    s = summary({"state": "held", "host": "agent-1"})
+    (row,) = rows(
+        [s], {}, set(), "laptop", {"agent-1": Remote((LAPTOP2.ways[0], kube), "hs")}
+    )
+    term = Terminal("y", "2", "y")
+    acts = actions(ctx, fake, term, tmp_path)
+    assert acts.do(row) is None
+    assert acts.choose_way(row) == "agent-1: via kubectl agents/agent-1-7c9f8"
+    assert acts.way(row) == kube
+    assert acts.do(row) is None
+    assert [argv[0] for argv, _ in term.attached] == ["ssh", "kubectl"]
+    assert term.answers == []
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_the_list_shows_the_way_and_has_keys_for_the_steps_and_the_way() -> None:
+    row = remote_row(title="far")
+    recorder = Recorder()
+    screen = Screen(ord("T"), ord("v"), ord("q"))
+    picker([row], recorder)._main(screen)  # pyright: ignore[reportPrivateUsage]
+    assert recorder.done == [f"steps {row.session_id}", f"via {row.session_id}"]
+    assert any("via ssh" in line for line in screen.lines.values())
+
+
+def test_a_host_registers_its_ways_and_its_rows_get_them(
+    ctx: Context, fake: FakeClaude, server: Server, tmp_path: Path
+) -> None:
+    agent, agent_fake = other_host(server, tmp_path)
+    ways = [Way(SSH, dest="agent-1.example.ts.net", port=2222)]
+    register_host(agent, "runner", force=True, client="/opt/hs", reach=ways)
+    (record,) = [h for h in ctx.api.hosts() if h["name"] == "agent-1"]
+    assert record["client"] == "/opt/hs"
+    assert record["reach"] == [
+        {"via": "ssh", "dest": "agent-1.example.ts.net", "port": 2222}
+    ]
+    sid = synced(agent, agent_fake)
+    agent.api.grant(H, sid, "laptop")
+
+    def remotes() -> dict[str, Remote]:
+        return reach.remotes(ctx.api.hosts(), {}, ["ssh"], ctx.host, lambda _: "/x")
+
+    found = attach.load_rows(
+        ctx.state,
+        fake.adapter,
+        ctx.host,
+        lambda: list(ctx.api.all_sessions(None, open="1")),
+        remotes,
+    )
+    (row,) = [r for r in found if r.session_id == sid]
+    assert row.remote == Remote(tuple(ways), "/opt/hs")
+    assert reach.remotes(ctx.api.hosts(), {}, ["ssh"], "agent-1", lambda _: "/x") == {}
+    agent.state.close()

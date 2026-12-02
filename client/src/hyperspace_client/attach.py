@@ -7,6 +7,7 @@ from __future__ import annotations
 import curses
 import logging
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import httpx
 from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
 from hyperspace_client.api import ApiError
 from hyperspace_client.launcher import Launcher
+from hyperspace_client.reach import Remote, Way, argv
 from hyperspace_client.state import State
 from hyperspace_client.status import printable
 from hyperspace_client.sync import Context
@@ -68,6 +70,8 @@ class Row:
     # The host that holds the lease, or has a reservation for it, if that is
     # a different host.
     holder: str | None = None
+    # The ways to attach on the holder (see the remote attach spec).
+    remote: Remote | None = None
 
     @property
     def session_id(self) -> str:
@@ -104,9 +108,11 @@ def rows(
     local: Mapping[str, LocalRun],
     transcripts: Collection[str],
     host: str,
+    remotes: Mapping[str, Remote] | None = None,
 ) -> list[Row]:
-    """The row of each session. `local` is `ClaudeCode.local_runs()`, and
-    `transcripts` the session ids with a local transcript."""
+    """The row of each session. `local` is `ClaudeCode.local_runs()`,
+    `transcripts` the session ids with a local transcript, and `remotes` the
+    ways to reach each other host."""
     out: list[Row] = []
     for s in sessions:
         sid = s["session_id"]
@@ -137,7 +143,10 @@ def rows(
             action = BRING_HERE
         else:
             action = REMOTE
-        out.append(Row(s, group, action, run, other))
+        remote = None
+        if action == REMOTE and other is not None and remotes is not None:
+            remote = remotes.get(other)
+        out.append(Row(s, group, action, run, other, remote))
     return out
 
 
@@ -198,6 +207,15 @@ class Actions:
     run: Callable[[list[str], str], int] = run_attach
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
+    # Remote attach: off, the kube context, and a confirmation before the
+    # first remote attach to each host.
+    no_remote: bool = False
+    kube_context: str | None = None
+    confirm_remote: bool = True
+    # The hosts whose command the user confirmed in this run, and the way
+    # that the user selected for a host.
+    confirmed: set[str] = field(default_factory=set[str])
+    chosen: dict[str, Way] = field(default_factory=dict[str, Way])
 
     def tell(self, text: str) -> None:
         """Write a line. Text from the server can hold escape sequences."""
@@ -222,10 +240,13 @@ class Actions:
             )
         return None
 
-    def do(self, row: Row) -> str | None:
-        """Do the action of a row. Return a message for the list, or None."""
+    def do(
+        self, row: Row, action: Callable[[Row], str | None] | None = None
+    ) -> str | None:
+        """Do the action of a row, or `action`. Return a message for the list,
+        or None."""
         try:
-            return self._do(row)
+            return (action or self._do)(row)
         except (EOFError, KeyboardInterrupt):
             self.tell("")
             return "cancelled"
@@ -258,7 +279,53 @@ class Actions:
             self.tell("Restore it on this host, then attach to it.")
             return self._restore_and_attach(row, steal=False)
         assert row.action == REMOTE
-        return self._remote(row)
+        if self.way(row) is not None:
+            return self._remote_attach(row)
+        return self.teleport_steps(row)
+
+    def way(self, row: Row) -> Way | None:
+        """The way to attach to the row's session on its host, or None."""
+        if self.no_remote or row.remote is None or row.holder is None:
+            return None
+        chosen = self.chosen.get(row.holder)
+        return chosen if chosen in row.remote.ways else row.remote.ways[0]
+
+    def choose_way(self, row: Row) -> str | None:
+        """Let the user select the way to reach the row's host in this run."""
+        if self.way(row) is None or row.remote is None or row.holder is None:
+            return "no way to reach the host of this session"
+        ways = row.remote.ways
+        for i, w in enumerate(ways, start=1):
+            self.tell(f"  {i}. {w.label()}")
+        try:
+            answer = self.query(f"way to reach {row.holder} [1-{len(ways)}]: ")
+        except (EOFError, KeyboardInterrupt):
+            return "cancelled"
+        if not answer.strip().isdigit() or not 0 < int(answer) <= len(ways):
+            return "cancelled"
+        way = ways[int(answer) - 1]
+        if self.chosen.get(row.holder) != way:
+            self.chosen[row.holder] = way
+            self.confirmed.discard(row.holder)
+        return f"{row.holder}: via {way.label()}"
+
+    def _remote_attach(self, row: Row) -> str | None:
+        way = self.way(row)
+        assert way is not None and row.remote is not None and row.holder is not None
+        command = argv(way, row.remote.client, row.session_id, self.kube_context)
+        if self.confirm_remote and row.holder not in self.confirmed:
+            self.tell(f"{row.session_id} {row.title}")
+            self.tell(f"{row.holder} holds the lease. To attach there, run:")
+            self.tell(f"    {shlex.join(command)}")
+            if self.query("run it? [y/N] ").strip() != "y":
+                return "cancelled"
+            self.confirmed.add(row.holder)
+        code = self.run(command, self.cwd)
+        if code == 0:
+            return None
+        if way.via == "ssh" and code == 255:
+            return f"{way.label()}: cannot connect (status 255)"
+        return f"{way.label()} exited with status {code}"
 
     def _attach(self, row: Row, short: str) -> str | None:
         workspace = row.summary["metadata"].get("workspace")
@@ -332,7 +399,10 @@ class Actions:
         self.tell(f"restored {result.files} files into {result.transcript.parent}")
         return self._resume_and_attach(row, workspace)
 
-    def _remote(self, row: Row) -> str | None:
+    def teleport_steps(self, row: Row) -> str | None:
+        """The steps that bring a session of a different host here."""
+        if row.action != REMOTE:
+            return "the session is not on a different host"
         sid = row.session_id
         state = row.summary["state"]
         lease = state["lease"]
@@ -387,8 +457,8 @@ def _stderr_level(level: int) -> Iterator[None]:
 
 
 FOOTER = (
-    "↑↓ pgup pgdn move · enter attach · t tail · / filter · s sort · r refresh"
-    " · q quit"
+    "↑↓ pgup pgdn move · enter attach · t tail · T teleport · v via · / filter"
+    " · s sort · r refresh · q quit"
     " · in Claude Code, ctrl+z comes back here"
 )
 
@@ -472,6 +542,14 @@ class Picker:
                 self._enter(scr, current)
             elif key == ord("t") and current is not None:
                 self._tail(scr, current)
+            elif key == ord("T") and current is not None:
+                self._outside_action(
+                    scr,
+                    current,
+                    lambda r: self.actions.do(r, self.actions.teleport_steps),
+                )
+            elif key == ord("v") and current is not None:
+                self._outside_action(scr, current, self.actions.choose_way)
             elif key == ord("s"):
                 self.by_time = not self.by_time
             elif key == ord("r"):
@@ -512,6 +590,17 @@ class Picker:
             with self._outside(scr):
                 shown = self.actions.do(row)
             self.reload()
+        self.status = shown or ""
+
+    def _outside_action(
+        self, scr: Any, row: Row, action: Callable[[Row], str | None]
+    ) -> None:
+        with self._outside(scr):
+            try:
+                shown = action(row)
+            except (EOFError, KeyboardInterrupt):
+                shown = "cancelled"
+        self.reload()
         self.status = shown or ""
 
     def _tail(self, scr: Any, row: Row) -> None:
@@ -581,6 +670,9 @@ class Picker:
     def _line(self, r: Row) -> str:
         _, _, cells = self.cells(r.summary)
         where = r.where(cells[2])
+        way = self.actions.way(r)
+        if way is not None:
+            where = f"{where} · via {way.via}"
         return (
             f"  {cells[0][:8]}  {cells[1][:24]:<24}  {where[:36]:<36}  "
             f"{cells[3]:>5}  {cells[4]}  {cells[5]}"
@@ -603,8 +695,13 @@ def load_rows(
     adapter: ClaudeCode,
     host: str,
     sessions: Callable[[], list[SessionSummary]],
+    remotes: Callable[[], Mapping[str, Remote]] | None = None,
 ) -> list[Row]:
     continued = state.continued_from(adapter.harness)
     return rows(
-        sessions(), adapter.local_runs(continued), adapter.transcript_index(), host
+        sessions(),
+        adapter.local_runs(continued),
+        adapter.transcript_index(),
+        host,
+        remotes() if remotes is not None else None,
     )

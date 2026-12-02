@@ -1,0 +1,253 @@
+"""The ways to reach a host for a remote attach (see the remote attach spec).
+
+A host advertises its ways when it registers. The values come from the
+credential of that host, so a client that attaches checks each value before it
+puts the value into a command."""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import socket
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from hyperspace_protocol import MAX_REACH_ENTRIES
+
+SSH = "ssh"
+KUBECTL = "kubectl"
+VIAS = (SSH, KUBECTL)
+DEFAULT_VIA = [SSH, KUBECTL]
+# The client on the remote host when no value names its path.
+DEFAULT_CLIENT = "hyperspace"
+SERVICE_ACCOUNT_NAMESPACE = Path(
+    "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+)
+
+_HOST = r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?"
+_DEST = re.compile(rf"(?:[a-z_][a-z0-9_.-]{{0,31}}@)?{_HOST}")
+_LABEL = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
+_SUBDOMAIN = re.compile(r"[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?")
+# A workload in the local configuration, for example `deploy/agent-1`.
+_WORKLOAD = re.compile(r"[a-z][a-z0-9.]{0,62}/[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?")
+_CLIENT = re.compile(r"/[A-Za-z0-9._+/-]{0,4095}")
+_SESSION = re.compile(r"[A-Za-z0-9-]{1,128}")
+
+
+def _label(value: object) -> str | None:
+    if isinstance(value, str) and _LABEL.fullmatch(value):
+        return value
+    return None
+
+
+@dataclass(frozen=True)
+class Way:
+    """One checked way to reach a host."""
+
+    via: str
+    dest: str = ""
+    port: int | None = None
+    namespace: str = ""
+    pod: str = ""
+    container: str | None = None
+    # Only from the local configuration.
+    context: str | None = None
+
+    def label(self) -> str:
+        if self.via == SSH:
+            port = f" port {self.port}" if self.port is not None else ""
+            return f"ssh {self.dest}{port}"
+        return f"kubectl {self.namespace}/{self.pod}"
+
+    def entry(self) -> dict[str, str | int]:
+        """The entry that the host sends to the server."""
+        out: dict[str, str | int] = {"via": self.via}
+        if self.via == SSH:
+            out["dest"] = self.dest
+            if self.port is not None:
+                out["port"] = self.port
+        else:
+            out["namespace"] = self.namespace
+            out["pod"] = self.pod
+            if self.container is not None:
+                out["container"] = self.container
+        return out
+
+
+def parse(entry: object, trusted: bool) -> Way | None:
+    """The way of one entry, or None if a value is bad. `trusted` is for the
+    local configuration: there, `pod` can name a workload, and the entry can
+    have `context`. Unknown keys are ignored, for later fields."""
+    if not isinstance(entry, Mapping):
+        return None
+    e: Mapping[str, Any] = entry  # pyright: ignore[reportUnknownVariableType]
+    via = e.get("via")
+    context: str | None = None
+    if trusted and "context" in e:
+        context = e["context"]
+        if not isinstance(context, str) or not context.isprintable() or not context:
+            return None
+    if via == SSH:
+        dest = e.get("dest")
+        if not isinstance(dest, str) or not _DEST.fullmatch(dest):
+            return None
+        port = e.get("port")
+        if port is not None and (
+            not isinstance(port, int) or isinstance(port, bool) or not 0 < port < 65536
+        ):
+            return None
+        return Way(SSH, dest=dest, port=port)
+    if via == KUBECTL:
+        namespace = _label(e.get("namespace"))
+        pod = e.get("pod")
+        container = e.get("container")
+        if namespace is None or not isinstance(pod, str):
+            return None
+        if not _SUBDOMAIN.fullmatch(pod) and not (trusted and _WORKLOAD.fullmatch(pod)):
+            return None
+        if container is not None and _label(container) is None:
+            return None
+        return Way(
+            KUBECTL, namespace=namespace, pod=pod, container=container, context=context
+        )
+    return None
+
+
+def parse_client(value: object) -> str | None:
+    """The path of the remote client, or None if it is bad."""
+    if isinstance(value, str) and _CLIENT.fullmatch(value):
+        return value
+    return None
+
+
+def detect(env: Mapping[str, str], hostname: str | None = None) -> list[Way]:
+    """The ways to reach this host when `config.toml` has no `reach`."""
+    if env.get("KUBERNETES_SERVICE_HOST"):
+        namespace = env.get("POD_NAMESPACE")
+        if not namespace:
+            try:
+                namespace = SERVICE_ACCOUNT_NAMESPACE.read_text().strip()
+            except OSError:
+                return []
+        entry: dict[str, str] = {
+            "via": KUBECTL,
+            "namespace": namespace,
+            "pod": env.get("POD_NAME") or hostname or socket.gethostname(),
+        }
+        if env.get("HYPERSPACE_K8S_CONTAINER"):
+            entry["container"] = env["HYPERSPACE_K8S_CONTAINER"]
+        way = parse(entry, trusted=False)
+    else:
+        way = parse({"via": SSH, "dest": hostname or socket.gethostname()}, False)
+    return [way] if way is not None else []
+
+
+def client_path(executable: str | None = None) -> str | None:
+    """The path of the `hyperspace` executable of this client. The installer
+    puts it next to the interpreter, so the path is the same for each process
+    of the client, also for one that the hooks start with `python -m`."""
+    path = Path(executable or sys.executable).parent / DEFAULT_CLIENT
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return None
+    return parse_client(str(path))
+
+
+def advertised(
+    configured: Sequence[Way] | None, env: Mapping[str, str] | None = None
+) -> tuple[str | None, list[Way]]:
+    """The path of the client and the ways to reach this host, for its
+    registration. `configured` is `reach` of `config.toml`."""
+    if configured is not None:
+        ways = list(configured)
+    else:
+        ways = detect(os.environ if env is None else env)
+    return client_path(), ways
+
+
+@dataclass(frozen=True)
+class HostOverride:
+    """`[attach.hosts.<host>]`: replaces what the host sends, field by
+    field."""
+
+    reach: tuple[Way, ...] | None = None
+    client: str | None = None
+
+
+@dataclass(frozen=True)
+class Remote:
+    """How to attach to the sessions of one host."""
+
+    ways: tuple[Way, ...]
+    client: str
+
+
+def remote(
+    record: Mapping[str, Any] | None,
+    override: HostOverride | None,
+    via: Sequence[str],
+    which: Callable[[str], str | None],
+) -> Remote | None:
+    """The usable ways to reach a host, in the sequence of the spec, or None
+    if there is no usable way. `record` is the host's entry of `GET /hosts`."""
+    if override is not None and override.reach is not None:
+        found = list(override.reach)
+    else:
+        sent = record.get("reach") if record is not None else None
+        entries: list[object] = (
+            sent[:MAX_REACH_ENTRIES] if isinstance(sent, list) else []
+        )  # pyright: ignore[reportUnknownVariableType]
+        found = [w for w in (parse(e, trusted=False) for e in entries) if w is not None]
+    usable = [w for w in found if w.via in via and which(w.via) is not None]
+    usable.sort(key=lambda w: list(via).index(w.via))
+    if not usable:
+        return None
+    client = override.client if override is not None else None
+    if client is None and record is not None:
+        client = parse_client(record.get("client"))
+    return Remote(tuple(usable), client or DEFAULT_CLIENT)
+
+
+def remotes(
+    records: Sequence[Mapping[str, Any]],
+    overrides: Mapping[str, HostOverride],
+    via: Sequence[str],
+    host: str,
+    which: Callable[[str], str | None],
+) -> dict[str, Remote]:
+    """The usable ways to reach each other host. `records` is `GET /hosts`,
+    and `host` the name of this host."""
+    by_name = {str(r.get("name")): r for r in records}
+    out: dict[str, Remote] = {}
+    for name in by_name.keys() | overrides.keys():
+        if name == host:
+            continue
+        found = remote(by_name.get(name), overrides.get(name), via, which)
+        if found is not None:
+            out[name] = found
+    return out
+
+
+def argv(way: Way, client: str, session_id: str, kube_context: str | None) -> list[str]:
+    """The command that attaches to the session on the remote host. The
+    values went through `parse`, so none of them can be an option."""
+    if not _SESSION.fullmatch(session_id):
+        raise ValueError(f"not a session id: {session_id!r}")
+    command = [client, "attach", "--no-remote", session_id]
+    if way.via == SSH:
+        out = ["ssh", "-t", "-o", "ConnectTimeout=10"]
+        if way.port is not None:
+            out += ["-p", str(way.port)]
+        # ssh gives the remote shell one line of text.
+        return [*out, "--", way.dest, shlex.join(command)]
+    out = ["kubectl"]
+    context = way.context or kube_context
+    if context:
+        out.append(f"--context={context}")
+    out += [f"--namespace={way.namespace}", "exec", "-it", way.pod]
+    if way.container is not None:
+        out.append(f"--container={way.container}")
+    return [*out, "--", *command]
