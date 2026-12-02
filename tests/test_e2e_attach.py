@@ -830,7 +830,7 @@ def test_a_host_registers_its_ways_and_its_rows_get_them(
     agent, agent_fake = other_host(server, tmp_path)
     ways = [Way(SSH, dest="agent-1.example.ts.net", port=2222)]
     client = "/opt/hs/bin/hyperspace"
-    register_host(agent, "runner", force=True, client=client, reach=ways)
+    register_host(agent, force=True, client=client, reach=ways)
     (record,) = [h for h in ctx.api.hosts() if h["name"] == "agent-1"]
     assert record["client"] == client
     assert record["reach"] == [
