@@ -52,9 +52,14 @@ Measured with Claude Code 2.1.301 on 2026-11-30:
 The local client runs the same command on the remote host, in a terminal:
 
 ```
-ssh -t [-p <port>] -o ConnectTimeout=10 -- <dest> <client> attach --no-remote <sid>
+ssh -t [-p <port>] -o ConnectTimeout=10 -- <dest> 'exec "${SHELL:-/bin/sh}" -l -c "<client> attach --no-remote <sid>"'
 kubectl [--context <ctx>] -n <namespace> exec -it <pod> [-c <container>] -- <client> attach --no-remote <sid>
 ```
+
+The command of an SSH session with no terminal login gets a short `PATH`
+(measured on 2026-12-02: `/usr/local/sbin:/usr/local/bin:/usr/bin`, with no
+`claude` and no `hyperspace`). Thus the command runs in a login shell of the
+user on the remote host. `kubectl exec` gets the environment of the container.
 
 `<sid>` is the full session id. `<client>` is the path of the `hyperspace`
 executable on the remote host (see "Reach").

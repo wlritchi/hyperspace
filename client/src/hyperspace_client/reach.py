@@ -260,8 +260,11 @@ def argv(way: Way, client: str, session_id: str, kube_context: str | None) -> li
         out = ["ssh", "-t", "-o", "ConnectTimeout=10"]
         if way.port is not None:
             out += ["-p", str(way.port)]
-        # ssh gives the remote shell one line of text.
-        return [*out, "--", way.dest, shlex.join(command)]
+        # ssh gives the remote shell one line of text. The command of an ssh
+        # session with no terminal login has a short PATH, often with no
+        # `claude`, so the command runs in a login shell of the user.
+        remote = f'exec "${{SHELL:-/bin/sh}}" -l -c {shlex.quote(shlex.join(command))}'
+        return [*out, "--", way.dest, remote]
     out = ["kubectl"]
     context = way.context or kube_context
     if context:

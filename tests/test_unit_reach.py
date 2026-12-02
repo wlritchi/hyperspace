@@ -209,7 +209,7 @@ def test_the_commands_of_ssh_and_kubectl() -> None:
         "2222",
         "--",
         "laptop",
-        f"/opt/hs attach --no-remote {SID}",
+        f"exec \"${{SHELL:-/bin/sh}}\" -l -c '/opt/hs attach --no-remote {SID}'",
     ]
     way = Way(KUBECTL, namespace="agents", pod="agent-1", container="agent")
     assert reach.argv(way, "hyperspace", SID, "home") == [

@@ -710,7 +710,10 @@ def test_a_remote_attach_runs_the_command_after_a_confirmation(
         "ConnectTimeout=10",
         "--",
         "agent-1.example.ts.net",
-        f"/opt/hs/bin/hyperspace attach --no-remote {row.session_id}",
+        (
+            'exec "${SHELL:-/bin/sh}" -l -c '
+            f"'/opt/hs/bin/hyperspace attach --no-remote {row.session_id}'"
+        ),
     ]
     assert term.attached == [(command, str(tmp_path))]
     assert any("ssh -t" in line for line in term.said)
