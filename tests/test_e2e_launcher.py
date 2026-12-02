@@ -2683,6 +2683,17 @@ def test_foreign_registrations_are_bg_records_from_another_pid_domain(
     assert ClaudeCode(fake.root).foreign_registrations(sid) == [foreign]
 
 
+def test_the_pid_domain_on_macos_is_darwin(
+    fake: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Claude Code 2.1.301 records this value on macOS.
+    monkeypatch.setattr(claude_code_mod.sys, "platform", "darwin")
+    sid = str(uuid.uuid4())
+    registration(fake, 261, sid, "darwin")
+    foreign = registration(fake, 262, sid, "linux::pid:[6]")
+    assert ClaudeCode(fake.root).foreign_registrations(sid) == [foreign]
+
+
 def test_the_resume_skips_a_session_registered_in_another_pid_namespace(
     ctx: Context,
     fake: FakeClaude,

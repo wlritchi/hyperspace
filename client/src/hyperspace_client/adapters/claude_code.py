@@ -646,6 +646,8 @@ def _pid_domain() -> str:
     pid namespace on it."""
     if sys.platform == "win32":
         return f"linux:{socket.gethostname().lower()}"
+    if sys.platform == "darwin":
+        return "darwin"
     if sys.platform != "linux":
         return "linux"
     try:
