@@ -529,26 +529,26 @@ started under a new id.
 
 ## Idle stop
 
-The launcher stops the processes of idle background jobs, in both modes, with
-the rule of "Idle stop" in the [follow-ups spec](2026-11-30-followups.md). It
-looks at each live background job at each sweep, and never at a foreground
-session. The live-session registry record of the process gives the idle time:
-`status` is `idle`, and `statusUpdatedAt` is the end of the turn (Claude Code
-2.1.301). While a task or a Monitor runs, `status` is `shell`, so the job is
-not idle.
+Each launcher stops the processes of idle background jobs, with the rule of
+"Idle stop" in the [follow-ups spec](2026-11-30-followups.md). It looks at
+each live background job at each sweep, and never at a foreground session. The
+live-session registry record of the process gives the idle time: `status` is
+`idle`, and `statusUpdatedAt` is the end of the turn (Claude Code 2.1.301).
+While a task or a Monitor runs, `status` is `shell`, so the job is not idle.
 
-| Status                    | The launcher stops the process when                                       |
-| ------------------------- | ------------------------------------------------------------------------- |
-| `done`                    | The job is idle for `IDLE_STOP` (2 minutes).                              |
-| `ready`                   | The job is idle for `idle_stop_minutes`.                                  |
-| `waiting`, wake `message` | The job is idle for `idle_stop_minutes`, and this launcher acts on wakes. |
-| `waiting`, wake `local`   | Never.                                                                    |
-| `working`, or no status   | Never.                                                                    |
+| Status                    | The launcher stops the process when                                     |
+| ------------------------- | ----------------------------------------------------------------------- |
+| `done`                    | The job is idle for `IDLE_STOP` (2 minutes).                            |
+| `ready`                   | The job is idle for `idle_stop_minutes`.                                |
+| `waiting`, wake `message` | The job is idle for `idle_stop_minutes`, and the launcher has `--stay`. |
+| `waiting`, wake `local`   | Never.                                                                  |
+| `working`, or no status   | Never.                                                                  |
 
 `idle_stop_minutes` is 65 by default, and 0 turns off the stops of `ready` and
-`waiting` sessions. A launcher acts on wakes in runner mode and with `--stay`.
-A status write that waits in the local queue and is not `done` keeps the
-process.
+`waiting` sessions. Only a launcher with `--stay` stops a `waiting` session,
+because only a launcher that does not exit is sure to act on the wake that
+starts the session again. A status write that waits in the local queue and is
+not `done` keeps the process.
 
 The launcher asks the server for the status once for each idle period, and
 again every 15 minutes, because the status can change on another host. Between
@@ -589,31 +589,35 @@ agent-initiated teleport (main spec, "Later"). It:
 - sends the heartbeat;
 - stops the processes of idle background jobs (see "Idle stop");
 - closes `done` jobs (see "Closing a done session");
-- resumes sessions that need a process (runner mode only);
+- resumes sessions that need a process (with `--resume-held` only);
 - resumes a held session that has a pending wake request (see the
   [wake spec](2026-10-28-wake.md)).
 
 A lock in the client state directory makes sure that only one launcher runs
-for each host and harness config directory. The SessionStart and SessionEnd
-hooks do not talk to the launcher. They send their extra heartbeat to the
-server directly, with the full list of live sessions from the adapter and the
-refused jobs from the client's local state. Thus the hooks need no channel to
-the launcher, and two heartbeats that cross give the same result.
+for each host and harness config directory. A launcher with `--stay` takes the
+lock from a launcher without `--stay` (see "The launcher lock"). The
+SessionStart and SessionEnd hooks do not talk to the launcher. They send their
+extra heartbeat to the server directly, with the full list of live sessions
+from the adapter and the refused jobs from the client's local state. Thus the
+hooks need no channel to the launcher, and two heartbeats that cross give the
+same result.
 
 If the launcher stops while sessions run, its heartbeat expires and their
 liveness becomes `unknown`. The next SessionStart hook starts the launcher
 again.
 
-### Workstation mode
+The options of the launcher, not a kind of host, set what it does. The
+[launcher options spec](2026-12-02-launcher-options.md) has the table.
+
+### The hook's launcher
 
 The SessionStart hook starts the launcher as a detached process if it does not
-run, in the same way that it starts a checkpoint. The hook does this only on a
-workstation (`host_kind` `workstation`). On a runner, the launcher is the
-entrypoint's main process, or there is none: a launcher that a hook started
-would hold the host's launcher lock, and the runner's launcher would then
-refuse to start. When no session has run on the host for 10 minutes, the
-launcher sends a last heartbeat with an empty list and stops. The sessions of
-the host then show as `stopped`, not `unknown`.
+run, in the same way that it starts a checkpoint. The hook does this on each
+host, unless `HYPERSPACE_LAUNCHER=off`. On a runner, the entrypoint keeps its
+own launcher up; the hook's launcher only covers a time when that launcher
+does not run. This launcher has no option. When no session has run on the host
+for 10 minutes, it sends a last heartbeat with an empty list and stops. The
+sessions of the host then show as `stopped`, not `unknown`.
 
 The launcher gets its token as the checkpoint that the SessionStart hook
 starts does: it can read the keyring once, when it starts at a session start
@@ -621,26 +625,27 @@ or resume (main spec, "Credentials"). After that it uses the token cache. Each
 heartbeat reads the cache, so the cache does not expire while the launcher
 runs.
 
-This mode needs no service manager, so it works on each OS where the hooks
+This launcher needs no service manager, so it works on each OS where the hooks
 work. (The client itself works only on Linux and macOS.) A user who wants the
 launcher all the time, for example so that a message to a stopped session
-resumes it (see the [wake spec](2026-10-28-wake.md)), can run
+resumes it at any time (see the [wake spec](2026-10-28-wake.md)), can run
 `hyperspace launcher --stay` from a systemd user unit or a launchd agent.
 `docs/deploy.md` has examples of both.
 
 #### The launcher lock
 
 One launcher runs for each host and harness config directory. It holds a lock
-file in the client's state directory, and it writes its pid, its mode, and its
-`max_sessions` limit in that file. `hyperspace launch` reads the limit from
-the file if the pid runs (see the [launch spec](2026-11-10-launch.md),
-"Client").
+file in the client's state directory, and it writes its pid, whether it has
+`--stay`, and its `max_sessions` limit in that file. `hyperspace launch` reads
+the limit from the file if the pid runs (see the
+[launch spec](2026-11-10-launch.md), "Client").
 
-A launcher that the hook started can hold the lock when the service starts the
-launcher with `--stay`, for example after the service restarts. That launcher
-stops only after 10 minutes with no live session. On a busy workstation it can
-run for days, and the service cannot start. So a launcher with `--stay` (or
-`--runner`) takes over the lock:
+A launcher that the hook started can hold the lock when a service or a
+runner's entrypoint starts the launcher with `--stay`, for example after the
+service restarts, or after a probe with `claude -p` at the start of a pod.
+That launcher stops only after 10 minutes with no live session. On a busy
+workstation it can run for days, and the service cannot start. So a launcher
+with `--stay` (or `--runner`) takes over the lock:
 
 1. It first gets a second lock, the takeover lock, and holds it while it waits
    for the launcher lock. If it cannot get the takeover lock, another launcher
@@ -648,7 +653,7 @@ run for days, and the service cannot start. So a launcher with `--stay` (or
    launcher lock.
 2. If the holder of the launcher lock has `--stay` or `--runner`, it exits.
 3. Otherwise it tries once each second until it gets the launcher lock. Then
-   it writes its pid, mode, and limit to the lock file, and releases the
+   it writes its pid, `--stay`, and limit to the lock file, and releases the
    takeover lock.
 
 A launcher without `--stay` checks the takeover lock at the start of each
@@ -656,20 +661,25 @@ tick. If a launcher with `--stay` waits, it stops and sends no last heartbeat.
 The sessions still run, and the new launcher sends the next heartbeat for the
 same source.
 
-### Runner mode
+### `--stay`
 
-On a runner, the image's entrypoint runs `hyperspace launcher --runner` as its
-main process, and it does not stop when no session runs. It registers the host
-first. If the server is not available (a network error, a timeout, an
+A launcher with `--stay` does not stop when no session runs. It registers the
+host first. If the server is not available (a network error, a timeout, an
 incorrect response, a server error, a rate limit, or a proxy that is not
 available), it waits and tries again: after 5 seconds, then a wait that
-doubles to at most 5 minutes. Thus the pod does not restart in a loop while
-the server is not available. A permanent error stops the launcher at once with
-an error, for example a bad credential, a proxy that refuses its credential
+doubles to at most 5 minutes. Thus a pod does not restart in a loop while the
+server is not available. A permanent error stops the launcher at once with an
+error, for example a bad credential, a proxy that refuses its credential
 (`407`), no server URL, a redirect loop, or a local error in the request. The
 client refuses a token with a space, a control character, or a character that
 is not ASCII when it reads its configuration, because such a token makes each
-request fail. `--stay` waits in the same way. At boot it:
+request fail.
+
+### `--resume-held`
+
+A runner's entrypoint runs `hyperspace launcher --stay --resume-held` as its
+main process. (`--runner` is a deprecated alias of `--stay --resume-held`.)
+With `--resume-held`, at boot the launcher:
 
 1. Runs `hyperspace restore --held` (main spec, "Leases"). If the server is
    not available, or the restore of a session fails, it does the restore again
@@ -785,7 +795,7 @@ Other effects of the restart:
 - The new process does not have the counts in the memory of the old process.
   For example, the count of the resumes of a session in the last hour starts
   at zero.
-- In runner mode, the new process restores the held sessions again. The
+- With `--resume-held`, the new process restores the held sessions again. The
   restore skips each session that has a local copy.
 - If the start of the new version fails, the launcher stops with exit code 75.
   A service manager then starts it again. On a workstation with no service
@@ -809,8 +819,8 @@ spec gives the details. The notice that a message is queued (M3) is later work
 
 A resume must continue the session under the same id. Subspace keys its state
 by session id, and the relay connects as that id. Hyperspace owns this rule
-for each resume that it does, on each host kind and in each launcher mode
-(wake spec, "Session identity").
+for each resume that it does, on each host and with each launcher option (wake
+spec, "Session identity").
 
 A `done` session that is still live (its process did not stop yet) gets
 messages directly, through its relay, and no bounce. A message does not reopen
@@ -940,7 +950,7 @@ Changes to existing bodies:
 ### Permissions
 
 A status write needs the `append` scope and read access to the session (`own`,
-`granted` or `all`). There is no rule for each host kind:
+`granted` or `all`). There is no other rule:
 
 - A workstation with `read: all` can change the status of every session.
 - A runner can change the status of its own sessions and of granted sessions.

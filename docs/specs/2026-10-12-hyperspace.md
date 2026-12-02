@@ -151,10 +151,13 @@ They control the design.
 
 - **Account.** The owner of the data.
 - **Host.** A named place where sessions run, with its own credential. A host
-  is not a process and not a pod. It has a name, a kind, and attributes:
-  - `workstation`: a physical or virtual machine, for example `laptop`. The
+  is not a process and not a pod. It has a name and attributes. It has no
+  kind: the options of its launcher say what it does (see the
+  [launcher options spec](2026-12-02-launcher-options.md)). Two usual
+  deployments:
+  - A workstation: a physical or virtual machine, for example `laptop`. The
     default name is the system hostname.
-  - `runner`: a container with a stable name, for example `agent-1`, whose
+  - A runner: a container with a stable name, for example `agent-1`, whose
     workspace is on a persistent volume. The pod changes; the workspace and
     the name stay. The name comes from configuration (`HYPERSPACE_HOST`),
     never from the pod hostname. Hyperspace tolerates, but does not need, a
@@ -823,7 +826,7 @@ uncompressed data. The client splits larger appends.
 | Method and path                                               | Scope              | Purpose                                                                                                                                                                                                                                                                              |
 | ------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET /whoami`                                                 | any except `wake`  | Account, host, and scopes of the credential                                                                                                                                                                                                                                          |
-| `PUT /hosts/self`                                             | `append`           | Register or update the host's kind and attributes                                                                                                                                                                                                                                    |
+| `PUT /hosts/self`                                             | `append`           | Register or update the host's attributes                                                                                                                                                                                                                                             |
 | `PUT /hosts/self/heartbeat`                                   | `append`           | Replace the live sessions of one config directory of the host (see the session status spec). `wakes: true` marks a launcher that acts on wakes (see the wake spec), and `launches: true` a launcher that acts on launches (see the launch spec)                                      |
 | `GET /hosts`, `GET /workspaces`                               | `read`             | List hosts and workspaces                                                                                                                                                                                                                                                            |
 | `GET /sessions?harness=&host=&workspace=&since=&title=`       | `read`             | List readable sessions with their latest metadata and placement, newest first. Status filters: `status=`, `open=1`, `lease_host=`, `liveness=`, `wake=pending`. Pages: `limit=`, `cursor=` (the `next` of the previous page). Children: `top_level=1`, `parent=`, `origin=`          |
@@ -888,9 +891,8 @@ reads only the metadata, never the transcript.
 
 The server also advertises `wake`, for the wake endpoint, the `wake_request`
 field of the session state, the `wake=pending` filter, and the `wakes` field
-of a heartbeat (see the [wake spec](2026-10-28-wake.md)). A workstation
-launcher with `--stay` acts on wakes only with a server that has the
-capability.
+of a heartbeat (see the [wake spec](2026-10-28-wake.md)). A launcher acts on
+wakes only with a server that has the capability.
 
 The server also advertises `launch`, for the launch routes, the `launch`
 scope, and the `launches` field of a heartbeat (see the
@@ -905,6 +907,12 @@ The server keeps a copy of `links.origin` in the session row, as it does for
 whether a session is top-level. An older server ignores `origin`, so the
 client sends a launch with `origin` only to a server with the capability, and
 else sends `parent`.
+
+`PUT /hosts/self` takes `kind` from old clients and ignores it. The server
+does not store it, and `GET /hosts` gives no `kind`, also for a host that an
+older server registered. The client sends `"kind": "workstation"` on each
+host, only because an older server refuses a registration without a valid
+`kind` (see the [launcher options spec](2026-12-02-launcher-options.md)).
 
 The list order is the time of the last activity (or the creation time, for a
 session with no activity), newest first, then the harness and the session id.
@@ -1146,7 +1154,6 @@ url = "https://hyperspace.example.com"    # required; no default
 token_file = "~/.config/hyperspace/token"  # optional; or HYPERSPACE_TOKEN
 token_cache_ttl = 86400                    # seconds with no read before the cache drops the token
 host = "laptop"                            # default: system hostname; required on runners
-host_kind = "workstation"                  # or "runner"
 exclude_cwd = ["/tmp/**"]
 ```
 
@@ -1239,7 +1246,8 @@ Some client commands need every matching session, not one page:
 - `restore --held`: the sessions whose lease the host holds (`lease_host=`);
 - the sweep's refresh of the lease states: the sessions with a placement on
   the host (`host=`);
-- the launcher in runner mode: the open sessions whose lease the host holds;
+- the launcher with `--resume-held`: the open sessions whose lease the host
+  holds;
 - the search for the session of a stub, after a refused restore.
 
 They read the list page by page, with pages of 1000 sessions and `cursor=`
@@ -1381,9 +1389,9 @@ interface for teleports (see "Later: teleport skills").
 On container runners, the image includes the plugin and the client. The
 Deployment gives the client its configuration: `HYPERSPACE_URL`,
 `HYPERSPACE_TOKEN` from a Secret, `HYPERSPACE_HOST` (the runner's stable
-name), and `HYPERSPACE_HOST_KIND=runner`. If the runner's harness config
-directory does not persist, its entrypoint runs `hyperspace restore --held` at
-boot (see "Leases").
+name). Its entrypoint runs `hyperspace launcher --stay --resume-held`, which
+restores the held sessions at boot (see "Leases") if the runner's harness
+config directory does not persist.
 
 ## Later: session status
 

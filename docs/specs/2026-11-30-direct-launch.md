@@ -18,13 +18,13 @@ session id in the output of Claude Code itself.
 
 The server must not accept a launch without `launch`, also when the target is
 the caller's host. The server records a launch, and a launcher acts on it
-later: a launcher in runner mode or with `--stay`, or the next launcher of the
-host if the local pass did not start it. If the server accepted a launch
-without `launch` for the caller's host, a person with a stolen `append`
-credential could put a prompt in the queue, and the launcher of that host
-would run it with the credentials of the host. The server knows the host only
-from the credential, so a rule that accepts only the caller's own host does
-not stop this. `launches = "own"` has the same limit.
+later: a launcher with `--stay`, or the next launcher of the host if the local
+pass did not start it. If the server accepted a launch without `launch` for
+the caller's host, a person with a stolen `append` credential could put a
+prompt in the queue, and the launcher of that host would run it with the
+credentials of the host. The server knows the host only from the credential,
+so a rule that accepts only the caller's own host does not stop this.
+`launches = "own"` has the same limit.
 
 A local launch does not need the queue. The command runs on the target host,
 and it can start the session itself, as `claude --bg` does. Only the origin

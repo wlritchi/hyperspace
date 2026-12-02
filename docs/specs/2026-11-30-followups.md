@@ -244,22 +244,25 @@ both modes one rule.
   idle period, and again after `RECHECK`, as runner mode does today.
 - The time that a job is idle starts when its turn ended.
 
-| Status                    | The launcher stops the process when                                       |
-| ------------------------- | ------------------------------------------------------------------------- |
-| `done`                    | The job is idle for `IDLE_STOP`.                                          |
-| `ready`                   | The job is idle for `idle_stop_minutes`.                                  |
-| `waiting`, wake `message` | The job is idle for `idle_stop_minutes`, and this launcher acts on wakes. |
-| `waiting`, wake `local`   | Never: the event comes from inside the process.                           |
-| `working`, or no status   | Never.                                                                    |
+| Status                    | The launcher stops the process when                                     |
+| ------------------------- | ----------------------------------------------------------------------- |
+| `done`                    | The job is idle for `IDLE_STOP`.                                        |
+| `ready`                   | The job is idle for `idle_stop_minutes`.                                |
+| `waiting`, wake `message` | The job is idle for `idle_stop_minutes`, and the launcher has `--stay`. |
+| `waiting`, wake `local`   | Never: the event comes from inside the process.                         |
+| `working`, or no status   | Never.                                                                  |
 
 - `idle_stop_minutes` is 65 by default. The prompt cache of Claude Code
   expires after one hour. Thus a later resume does not cost more than a
   continued session, and a compaction that Claude Code does before the cache
   expires has occurred. `idle_stop_minutes = 0` turns off the stops of `ready`
   and `waiting` sessions.
-- A launcher acts on wakes in runner mode, and on a workstation with `--stay`.
-  A stopped `waiting` session needs a wake to continue, so a launcher that
-  does not act on wakes does not stop it.
+- A stopped `waiting` session needs a wake to continue, so only a launcher
+  with `--stay` stops it: a launcher without `--stay` can exit before the wake
+  comes. (Changed by the
+  [launcher options spec](2026-12-02-launcher-options.md). Before, the rule
+  was "this launcher acts on wakes", and only runner mode and `--stay` acted
+  on wakes.)
 - A message to a stopped `ready` session takes the wake path. If no launcher
   acts on wakes, the message waits until the user attaches the session. The
   session waits for the user in either case, so this is not a loss.
@@ -275,10 +278,10 @@ both modes one rule.
   `working` or `waiting` with wake `local` (`needs_process`). The launcher
   never stops a session with those statuses, so a resume does not undo a stop.
 
-The modes keep their other differences, which are not about stops: a runner
-restores its held sessions after a restart, resumes interrupted work, and
-never exits; a workstation launcher exits when no session runs (without
-`--stay`), and restores nothing.
+The launcher options keep their other differences, which are not about stops:
+`--resume-held` restores the held sessions after a restart and resumes
+interrupted work; `--stay` never exits; a launcher without `--stay` exits when
+no session runs.
 
 ## Measurements
 
