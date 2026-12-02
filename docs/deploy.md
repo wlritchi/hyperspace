@@ -452,11 +452,45 @@ session done. If a host is gone and cannot surrender its lease,
 first, then those that you can bring here, then those of other hosts. Select a
 session with the arrow keys and press Enter. The command connects the terminal
 to the session with `claude attach`, and resumes or restores the session first
-if necessary. For a session of another host, it shows the teleport command to
-run there, or lets you steal the lease if that host is gone. In Claude Code,
-Ctrl+Z (or ← and then Esc) goes back to the list, and the session continues in
-the background. `hyperspace attach <session id>` does the same for one session
-with no list.
+if necessary. In Claude Code, Ctrl+Z (or ← and then Esc) goes back to the
+list, and the session continues in the background.
+`hyperspace attach <session id>` does the same for one session with no list.
+
+For a session of another host, the command connects to that host with `ssh` or
+`kubectl exec` and runs `hyperspace attach` there. Each host tells the server
+how to reach it when it registers. With no configuration, a host in a
+Kubernetes pod offers `kubectl exec` into its pod, and any other host offers
+`ssh` to its system hostname. The first remote attach to a host shows the full
+command and asks you to confirm it. `T` shows the teleport command to run
+there, or lets you steal the lease if that host is gone. `v` selects a
+different way to reach the host.
+
+To change what a host offers, set `reach` in its `config.toml`:
+
+```toml
+[[reach]]
+via = "ssh"
+dest = "laptop.example.ts.net"  # or "user@name"; `port` is optional
+
+# reach = []                    # offer no remote attach
+```
+
+To change how this client connects, use `[attach]`. The settings of
+`[attach.hosts.<host>]` replace what that host sends:
+
+```toml
+[attach]
+via = ["ssh", "kubectl"]  # the kinds to use, in this sequence
+kube_context = "home"     # default: the current context of kubectl
+
+[attach.hosts.agent-1]
+reach = [{ via = "kubectl", namespace = "agents", pod = "deploy/agent-1" }]
+client = "/usr/local/bin/hyperspace"
+```
+
+The remote host needs a client with remote attach, and your own SSH keys or
+Kubernetes access (`pods/exec`) give the access. See the
+[remote attach spec](specs/2026-12-01-remote-attach.md).
 
 Sessions from before the session status have no status. To ask each one to set
 its own status, run the backfill on each host that has the sessions:

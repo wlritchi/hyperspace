@@ -248,6 +248,28 @@ runner. On the runner, `hyperspace restore <session id>` in the target
 workspace takes the lease. To send a session from a runner, run
 `hyperspace teleport` there after the session stops.
 
+## Attach from a workstation
+
+`hyperspace attach` on a workstation can connect to a session of the runner
+with `kubectl exec`. At registration, the runner sends its namespace, its pod
+name and, if set, its container. Give it these values with the downward API,
+if the service account token is not mounted:
+
+```yaml
+env:
+  - name: POD_NAME
+    valueFrom: { fieldRef: { fieldPath: metadata.name } }
+  - name: POD_NAMESPACE
+    valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+  - name: HYPERSPACE_K8S_CONTAINER
+    value: agent # only for a pod with more than one container
+```
+
+The user on the workstation needs the `create` permission on `pods/exec` in
+that namespace. The pod name changes at each restart. To use a stable name,
+set `pod = "deploy/<name>"` in `[attach.hosts.<host>]` on the workstation (see
+[deploy.md](deploy.md)).
+
 ## Start a session
 
 From a client with the `launch` scope, run:

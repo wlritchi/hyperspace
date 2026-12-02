@@ -1,6 +1,6 @@
 # Hyperspace: attach to a session on a different host
 
-Status: draft. Date: 2026-12-01. This spec uses the terms of the
+Status: accepted. Date: 2026-12-01. This spec uses the terms of the
 [main spec](2026-10-12-hyperspace.md) and the
 [attach spec](2026-11-29-attach.md). It changes the attach spec.
 
@@ -52,18 +52,21 @@ Measured with Claude Code 2.1.301 on 2026-11-30:
 The local client runs the same command on the remote host, in a terminal:
 
 ```
-ssh -t [-p <port>] -o ConnectTimeout=10 -- <dest> <client> attach <sid>
-kubectl [--context <ctx>] -n <namespace> exec -it <pod> [-c <container>] -- <client> attach <sid>
+ssh -t [-p <port>] -o ConnectTimeout=10 -- <dest> <client> attach --no-remote <sid>
+kubectl [--context <ctx>] -n <namespace> exec -it <pod> [-c <container>] -- <client> attach --no-remote <sid>
 ```
 
 `<sid>` is the full session id. `<client>` is the path of the `hyperspace`
 executable on the remote host (see "Reach").
 
-On the remote host, `hyperspace attach <sid>` does the action of the session
-(attach spec, "Actions"), with the credential of that host. It attaches to a
-job that runs, wakes a stopped job, or resumes the session and then attaches.
-When the user leaves Claude Code, `claude attach` ends, then the remote
-`hyperspace attach`, then `ssh` or `kubectl`. The local list then shows again.
+On the remote host, `hyperspace attach --no-remote <sid>` does the action of
+the session (attach spec, "Actions"), with the credential of that host. It
+attaches to a job that runs, wakes a stopped job, or resumes the session and
+then attaches. When the user leaves Claude Code, `claude attach` ends, then
+the remote `hyperspace attach`, then `ssh` or `kubectl`. The local list then
+shows again. `--no-remote` stops a second hop: if a different host holds the
+lease when the command runs, the remote command shows the teleport steps and
+does not connect to a third host.
 
 ## Reach
 

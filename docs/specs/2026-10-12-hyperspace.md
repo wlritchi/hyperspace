@@ -826,7 +826,7 @@ uncompressed data. The client splits larger appends.
 | Method and path                                               | Scope              | Purpose                                                                                                                                                                                                                                                                              |
 | ------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET /whoami`                                                 | any except `wake`  | Account, host, and scopes of the credential                                                                                                                                                                                                                                          |
-| `PUT /hosts/self`                                             | `append`           | Register or update the host's attributes                                                                                                                                                                                                                                             |
+| `PUT /hosts/self`                                             | `append`           | Register or update the host's attributes, with the ways to reach it (`client`, `reach`; see the [remote attach spec](2026-12-01-remote-attach.md))                                                                                                                                   |
 | `PUT /hosts/self/heartbeat`                                   | `append`           | Replace the live sessions of one config directory of the host (see the session status spec). `wakes: true` marks a launcher that acts on wakes (see the wake spec), and `launches: true` a launcher that acts on launches (see the launch spec)                                      |
 | `GET /hosts`, `GET /workspaces`                               | `read`             | List hosts and workspaces                                                                                                                                                                                                                                                            |
 | `GET /sessions?harness=&host=&workspace=&since=&title=`       | `read`             | List readable sessions with their latest metadata and placement, newest first. Status filters: `status=`, `open=1`, `lease_host=`, `liveness=`, `wake=pending`. Pages: `limit=`, `cursor=` (the `next` of the previous page). Children: `top_level=1`, `parent=`, `origin=`          |
@@ -1155,7 +1155,14 @@ token_file = "~/.config/hyperspace/token"  # optional; or HYPERSPACE_TOKEN
 token_cache_ttl = 86400                    # seconds with no read before the cache drops the token
 host = "laptop"                            # default: system hostname; required on runners
 exclude_cwd = ["/tmp/**"]
+# reach = [{ via = "ssh", dest = "laptop.example.ts.net" }]  # default: found
+
+[attach]                                   # for remote attach
+via = ["ssh", "kubectl"]
 ```
+
+`reach`, `[attach]` and `[attach.hosts.<host>]` are in the
+[remote attach spec](2026-12-01-remote-attach.md).
 
 If the URL or the token is missing, `hyperspace` commands stop with a clear
 error, and the hooks do nothing and write one line to the log.
@@ -1278,7 +1285,9 @@ sessions.
 `hyperspace attach` lists the open sessions of the account, and connects the
 terminal to the session that the user selects, in Claude Code. It resumes or
 restores the session first if necessary. See the
-[attach spec](2026-11-29-attach.md).
+[attach spec](2026-11-29-attach.md). For a session of a different host, it
+connects through SSH or `kubectl exec` (see the
+[remote attach spec](2026-12-01-remote-attach.md)).
 
 ### Checkpoint scheduling
 
