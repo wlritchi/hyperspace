@@ -962,6 +962,12 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     adapter = cast(ClaudeCode, ctx.adapter)
     cwd = str(Path.cwd().resolve())
     stalled_after = STALLED_AFTER * 60
+    if args.new and args.session:
+        raise Exit(1, "--new cannot have a session")
+    if not args.new and (args.host or args.workspace):
+        raise Exit(1, "--host and --workspace need --new")
+    if args.new and args.no_remote and args.host not in (None, cfg.host):
+        raise Exit(1, "--no-remote cannot start a session on a different host")
     try:
         ctx.api.require_capability(CAP_SESSION_STATUS)
         filters: dict[str, str | list[str]] = {"open": "1"}
@@ -1002,15 +1008,28 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
                 cfg.claude_bin,
                 cfg.heartbeat_interval,
                 None,
+                launches=cfg.launches,
                 claude_args=cfg.launcher_claude_args,
-                max_sessions=cfg.launcher_max_sessions,
+                max_sessions=_local_limit(cfg, adapter)[0],
                 workspace=cwd,
+                run_claude=attach.run_bg_trusting,
             ),
             cfg.claude_bin,
             cwd,
             no_remote=args.no_remote,
             kube_context=cfg.attach_kube_context,
+            remotes=remotes,
         )
+        actions.launcher.drop_empty_jobs()
+        if args.new:
+            if not attach.on_terminal():
+                raise Exit(2, "--new needs a terminal")
+            # A workspace with no host is a workspace on this host.
+            host = args.host or (cfg.host if args.workspace else None)
+            message, _ = actions.new(load, host, args.workspace)
+            if message:
+                raise Exit(1, message)
+            return 0
         if args.session:
             found = [r for r in load() if r.session_id.startswith(args.session)]
             if not found:
@@ -1645,6 +1664,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="for a session of a different host, show the teleport steps; "
         "do not connect to that host",
+    )
+    p.add_argument(
+        "--new", action="store_true", help="start a new session, then attach to it"
+    )
+    p.add_argument(
+        "--host",
+        help="with --new: the host of the session (default: this host with "
+        "--workspace, else ask)",
+    )
+    p.add_argument(
+        "--workspace",
+        help="with --new: the absolute path of the session's directory on the "
+        "host (default: ask)",
     )
     p.set_defaults(func=cmd_attach)
 

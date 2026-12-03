@@ -815,3 +815,11 @@ class State:
     def delete(self, key: str) -> None:
         with self._db:
             self._db.execute("DELETE FROM kv WHERE key = ?", (key,))
+
+    def items(self, prefix: str) -> list[tuple[str, str]]:
+        """A literal match: `%` and `_` in `prefix` are not wildcards."""
+        rows = self._db.execute(
+            "SELECT key, value FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key",
+            (len(prefix), prefix),
+        ).fetchall()
+        return [(str(k), str(v)) for k, v in rows]

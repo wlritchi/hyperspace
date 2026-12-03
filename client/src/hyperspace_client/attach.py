@@ -5,13 +5,19 @@ attach spec)."""
 from __future__ import annotations
 
 import curses
+import fcntl
 import logging
 import os
+import pty
+import re
+import select
 import shlex
 import signal
 import subprocess
 import sys
+import termios
 import time
+import tty
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -22,8 +28,9 @@ import httpx
 
 from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
 from hyperspace_client.api import ApiError
-from hyperspace_client.launcher import Launcher
-from hyperspace_client.reach import Remote, Way, argv, pin
+from hyperspace_client.backfill import RunResult, child_env
+from hyperspace_client.launcher import Launcher, launch_job_id, run_bg
+from hyperspace_client.reach import Remote, Way, argv, new_argv, pin, workspace_ok
 from hyperspace_client.state import State
 from hyperspace_client.status import printable
 from hyperspace_client.sync import Context
@@ -59,6 +66,15 @@ JOB_WAIT = 10.0
 # The sort key and the cells of a row: session, status, where, age, title,
 # note (`status_row` in the CLI).
 Cells = tuple[int, float, list[str]]
+# The output of `claude --bg` in a directory that the user did not trust (N-3
+# in the attach new session spec).
+UNTRUSTED = "Workspace not trusted"
+# The most output that `run_on_terminal` keeps.
+_MAX_OUTPUT = 64 * 1024
+# The escape sequences of a terminal: CSI, OSC and the short ones.
+_ESCAPES = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])"
+)
 
 
 @dataclass(frozen=True)
@@ -190,6 +206,106 @@ def run_attach(argv: list[str], cwd: str) -> int:
         signal.signal(signal.SIGINT, previous)
 
 
+def on_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def run_bg_trusting(
+    argv: list[str], cwd: str, timeout: float, env: Mapping[str, str] | None = None
+) -> RunResult:
+    """Run `claude --bg` as the launcher does. If Claude Code does not trust
+    the workspace, run it again on a pseudo-terminal of this terminal, so that
+    the user can answer the trust dialog of Claude Code (see "Trust" in the
+    attach new session spec). The first run made no job (N-3)."""
+    result = run_bg(argv, cwd, timeout, env)
+    if result.returncode in (0, None) or UNTRUSTED not in result.output:
+        return result
+    if not on_terminal():
+        return result
+    print(f"Claude Code does not trust {cwd}. It asks now.", flush=True)
+    code, output = run_on_terminal(argv, cwd, timeout, child_env(env))
+    output = _ESCAPES.sub("", output).replace("\r", "")
+    if code != 0 and launch_job_id(output) is None:
+        # The output is the dialog, so its first line is not a reason. "No,
+        # exit" in the dialog gives status 1 and no job.
+        output = f"no job after the trust dialog of Claude Code (status {code})"
+    return RunResult(code, output)
+
+
+def run_on_terminal(
+    argv: list[str],
+    cwd: str,
+    timeout: float,
+    env: Mapping[str, str],
+    stdin: int | None = None,
+    stdout: int | None = None,
+) -> tuple[int | None, str]:
+    """Run `argv` on a pseudo-terminal that this terminal drives. Return its
+    exit status (None after `timeout`) and its output. Wait for the process
+    to exit, not for the end of the output: a daemon that the process starts
+    can keep the pseudo-terminal open."""
+    tty_in = sys.stdin.fileno() if stdin is None else stdin
+    tty_out = sys.stdout.fileno() if stdout is None else stdout
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(cwd)
+            os.execvpe(argv[0], argv, dict(env))
+        finally:
+            os._exit(127)
+    try:
+        size = fcntl.ioctl(tty_out, termios.TIOCGWINSZ, b"\0" * 8)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, size)
+    except OSError:
+        pass
+    saved = termios.tcgetattr(tty_in)
+    out = bytearray()
+    code: int | None = None
+    readable = True
+    deadline = time.monotonic() + timeout
+
+    def copy_output(wait: float) -> None:
+        nonlocal readable
+        while readable and select.select([fd], [], [], wait)[0]:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                data = b""
+            if not data:
+                readable = False
+                return
+            os.write(tty_out, data)
+            out.extend(data[: max(0, _MAX_OUTPUT - len(out))])
+            wait = 0
+
+    tty.setraw(tty_in)
+    try:
+        while True:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                code = os.waitstatus_to_exitcode(status)
+                copy_output(0)
+                break
+            if time.monotonic() >= deadline:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                break
+            if select.select([tty_in], [], [], 0)[0]:
+                data = os.read(tty_in, 1024)
+                if data:
+                    try:
+                        os.write(fd, data)
+                    except OSError:
+                        pass
+            copy_output(0.05)
+            if not readable:
+                time.sleep(0.05)
+    finally:
+        termios.tcsetattr(tty_in, termios.TCSADRAIN, saved)
+        os.close(fd)
+    return code, out.decode(errors="replace")
+
+
 @dataclass
 class Actions:
     """The actions of the rows. Each action runs in the normal terminal, not
@@ -212,6 +328,8 @@ class Actions:
     no_remote: bool = False
     kube_context: str | None = None
     chosen: dict[str, Way] = field(default_factory=dict[str, Way])
+    # The ways to reach each other host, for a new session.
+    remotes: Callable[[], Mapping[str, Remote]] = dict
 
     def tell(self, text: str) -> None:
         """Write a line. Text from the server can hold escape sequences."""
@@ -308,25 +426,178 @@ class Actions:
         way = self.way(row)
         assert way is not None and row.remote is not None and row.holder is not None
         command = argv(way, row.remote.client, row.session_id, self.kube_context)
-        # The host sent these values. The user confirms them once, and again
-        # when they change.
-        key = f"remote-attach:{row.holder}"
-        pinned = pin(way, row.remote.client)
-        if not row.remote.local and self.ctx.state.get(key) != pinned:
-            self.tell(f"{row.session_id} {row.title}")
-            self.tell(f"{row.holder} holds the lease. To attach there, run:")
-            self.tell(f"    {shlex.join(command)}")
-            if self.ctx.state.get(key) is not None:
-                self.tell(f"{row.holder} sent a different way or client before.")
-            if self.query("run it? [y/N] ").strip() != "y":
-                return "cancelled"
-            self.ctx.state.put(key, pinned)
+        intro = [
+            f"{row.session_id} {row.title}",
+            f"{row.holder} holds the lease. To attach there, run:",
+        ]
+        if not self._confirmed(row.holder, row.remote, way, command, intro):
+            return "cancelled"
         code = self.run(command, self.cwd)
-        if code == 0:
-            return None
+        return None if code == 0 else self._remote_failure(way, code)
+
+    def _confirmed(
+        self, host: str, remote: Remote, way: Way, command: list[str], intro: list[str]
+    ) -> bool:
+        """The host sent these values. The user confirms them once, and again
+        when they change."""
+        key = f"remote-attach:{host}"
+        pinned = pin(way, remote.client)
+        if remote.local or self.ctx.state.get(key) == pinned:
+            return True
+        for line in intro:
+            self.tell(line)
+        self.tell(f"    {shlex.join(command)}")
+        if self.ctx.state.get(key) is not None:
+            self.tell(f"{host} sent a different way or client before.")
+        if self.query("run it? [y/N] ").strip() != "y":
+            return False
+        self.ctx.state.put(key, pinned)
+        return True
+
+    @staticmethod
+    def _remote_failure(way: Way, code: int) -> str:
         if way.via == "ssh" and code == 255:
             return f"{way.label()}: cannot connect (status 255)"
         return f"{way.label()} exited with status {code}"
+
+    def new(
+        self,
+        found: Callable[[], Sequence[Row]],
+        host: str | None = None,
+        workspace: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Start a new session on `host`, in `workspace`, and attach to it
+        (see the attach new session spec). Ask for the host and the workspace
+        if they are None. `found` gives the rows of the list. Return a message
+        for the list or None, and the new session id if it is known."""
+        try:
+            return self._new(found, host, workspace)
+        except (EOFError, KeyboardInterrupt):
+            self.tell("")
+            return "cancelled", None
+        except (ApiError, httpx.HTTPError, OSError, ValueError) as exc:
+            return f"new session: {exc}", None
+
+    def _new(
+        self,
+        found: Callable[[], Sequence[Row]],
+        host: str | None,
+        workspace: str | None,
+    ) -> tuple[str | None, str | None]:
+        remotes = {} if self.no_remote else dict(self.remotes())
+        if host is None:
+            host = self._choose_host(remotes)
+            if host is None:
+                return "cancelled", None
+        if host != self.ctx.host and host not in remotes:
+            return f"no way to reach {host}", None
+        if workspace is None:
+            workspace = self._choose_workspace(found(), host)
+            if workspace is None:
+                return "cancelled", None
+        if host == self.ctx.host:
+            return self._new_here(workspace)
+        return self._new_there(host, remotes[host], workspace), None
+
+    def _host_way(self, host: str, remote: Remote) -> Way:
+        chosen = self.chosen.get(host)
+        return chosen if chosen in remote.ways else remote.ways[0]
+
+    def _choose_host(self, remotes: Mapping[str, Remote]) -> str | None:
+        """This host if no other host can be reached, else the user's choice.
+        None if the user goes back."""
+        if not remotes:
+            return self.ctx.host
+        hosts = [self.ctx.host, *sorted(remotes)]
+        self.tell(f"  1. {self.ctx.host} (this host)")
+        for i, h in enumerate(hosts[1:], start=2):
+            self.tell(f"  {i}. {h} (via {self._host_way(h, remotes[h]).label()})")
+        answer = self.query(f"host of the new session [1-{len(hosts)}, Enter: 1]: ")
+        answer = answer.strip() or "1"
+        if not answer.isdigit() or not 0 < int(answer) <= len(hosts):
+            return None
+        return hosts[int(answer) - 1]
+
+    def workspaces(self, found: Sequence[Row], host: str) -> list[str]:
+        """The workspaces to offer on `host`: on this host, the current
+        directory first; then the workspaces of the leases that `host` holds,
+        the session with the latest append first."""
+        here = host == self.ctx.host
+        out = [self.cwd] if here else []
+        held = [
+            r.summary["state"]
+            for r in found
+            if r.summary["state"]["lease"]["state"] == "held"
+            and r.summary["state"]["lease"].get("host") == host
+        ]
+        held.sort(key=lambda s: s.get("last_append") or "", reverse=True)
+        for s in held:
+            path = s["lease"].get("workspace")
+            if not path or path in out or not workspace_ok(path):
+                continue
+            if here and not os.path.isdir(path):
+                continue
+            out.append(path)
+        return out
+
+    def _choose_workspace(self, found: Sequence[Row], host: str) -> str | None:
+        """The user's choice of a workspace on `host`. None if the user goes
+        back."""
+        options = self.workspaces(found, host)
+        for i, path in enumerate(options, start=1):
+            self.tell(f"  {i}. {path}")
+        other = len(options) + 1
+        self.tell(f"  {other}. other path")
+        answer = self.query(f"workspace on {host} [1-{other}, Enter: 1]: ").strip()
+        answer = answer or "1"
+        if not answer.isdigit() or not 0 < int(answer) <= other:
+            return None
+        if int(answer) < other:
+            return options[int(answer) - 1]
+        default = options[-1] if options else ""
+        shown = f" [{default}]" if default else ""
+        while True:
+            typed = self.query(f"absolute path on {host}{shown} (q: back): ").strip()
+            if typed == "q":
+                return None
+            path = os.path.expanduser(typed) if host == self.ctx.host else typed
+            path = path or default
+            if host == self.ctx.host and os.path.isabs(path) and os.path.isdir(path):
+                return str(Path(path).resolve())
+            if host != self.ctx.host and workspace_ok(path):
+                return path
+            self.tell(f"{path}: not an absolute path of a directory on {host}")
+
+    def _new_here(self, workspace: str) -> tuple[str | None, str | None]:
+        self.tell(f"Starting a session in {workspace} on {self.ctx.host}…")
+        result = self.launcher.start_idle(workspace)
+        if result.session is None or result.job is None:
+            job = f" (job {result.job})" if result.job else ""
+            return f"not started{job}: {result.reason}", None
+        code = self.run([self.claude, "attach", result.job], workspace)
+        removed = self.launcher.drop_empty(result.job, result.session)
+        if code != 0:
+            note = "; the job is removed" if removed else ""
+            return f"claude attach {result.job} exited with status {code}{note}", None
+        if removed:
+            self.tell("The new session got no message, so its job is removed.")
+            return None, None
+        return None, result.session
+
+    def _new_there(self, host: str, remote: Remote, workspace: str) -> str | None:
+        way = self._host_way(host, remote)
+        command = new_argv(way, remote.client, workspace, self.kube_context)
+        intro = [f"To start a session in {workspace} on {host}, run:"]
+        if not self._confirmed(host, remote, way, command, intro):
+            return "cancelled"
+        self.tell(f"Starting a session in {workspace} on {host}…")
+        code = self.run(command, self.cwd)
+        if code == 0:
+            return None
+        return (
+            f"{self._remote_failure(way, code)}; the client on {host} can be "
+            "too old for `attach --new`"
+        )
 
     def _attach(self, row: Row, short: str) -> str | None:
         workspace = row.summary["metadata"].get("workspace")
@@ -458,8 +729,8 @@ def _stderr_level(level: int) -> Iterator[None]:
 
 
 FOOTER = (
-    "↑↓ pgup pgdn move · enter attach · t tail · T teleport · v via · / filter"
-    " · s sort · r refresh · q quit"
+    "↑↓ pgup pgdn move · enter attach · n new · t tail · T teleport · v via"
+    " · / filter · s sort · r refresh · q quit"
     " · in Claude Code, ctrl+z comes back here"
 )
 
@@ -551,6 +822,8 @@ class Picker:
                 )
             elif key == ord("v") and current is not None:
                 self._outside_action(scr, current, self.actions.choose_way)
+            elif key == ord("n"):
+                self._new(scr)
             elif key == ord("s"):
                 self.by_time = not self.by_time
             elif key == ord("r"):
@@ -602,6 +875,15 @@ class Picker:
             except (EOFError, KeyboardInterrupt):
                 shown = "cancelled"
         self.reload()
+        self.status = shown or ""
+
+    def _new(self, scr: Any) -> None:
+        """Start a new session, attach to it, and then select its row."""
+        with self._outside(scr):
+            shown, sid = self.actions.new(lambda: self.found)
+        self.reload()
+        if sid is not None and any(r.session_id == sid for r in self.found):
+            self.selected = sid
         self.status = shown or ""
 
     def _tail(self, scr: Any, row: Row) -> None:

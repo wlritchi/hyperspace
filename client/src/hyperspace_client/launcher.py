@@ -69,6 +69,12 @@ OFF_ENV = "HYPERSPACE_LAUNCHER"
 # The state key of the jobs that `claude rm` refused, by job name. Each
 # harness config directory has its own key, with its source id at the end.
 UNCLOSED_KEY = "launcher_unclosed"
+# The state keys of the jobs that `attach --new` started, until the session
+# gets a message or the job goes: `new_job:<source id>:<job name>`.
+NEW_JOB_KEY = "new_job"
+# A new job with no message is removed after this time, if `attach --new`
+# did not remove it (see "Cleanup" in the attach new session spec).
+EMPTY_JOB_AGE = 600.0
 RM_TIMEOUT = 120.0
 # A stopped job whose session is not `done` is checked again after this time,
 # or at once when its state.json changes.
@@ -769,8 +775,11 @@ def needs_process(
     return message
 
 
-def launch_argv(claude: str, options: list[str], item: Launch) -> list[str]:
-    """Apply request options over the host defaults, without shell parsing."""
+def launch_argv(
+    claude: str, options: list[str], item: Launch, idle: bool = False
+) -> list[str]:
+    """Apply request options over the host defaults, without shell parsing.
+    With `idle`, the command has no prompt."""
     argv = [claude, *options]
     for key in ("model", "effort", "name"):
         value = item.get(key)
@@ -785,13 +794,21 @@ def launch_argv(claude: str, options: list[str], item: Launch) -> list[str]:
             if item.get(link):
                 marker["HYPERSPACE_LAUNCH_" + link.upper()] = item.get(link, "")
         argv.extend(["--settings", json.dumps({"env": marker})])
+    if idle:
+        # Claude Code starts a job that waits for the first message (N-1 in
+        # the attach new session spec).
+        return [*argv, "--bg"]
     return [*argv, "--bg", "--", item.get("prompt", "")]
 
 
 def launch_job_id(output: str) -> str | None:
-    """Read only the job announcement of this start process."""
+    """Read only the job announcement of this start process. Claude Code
+    2.1.301 adds ` · <name>` with `--name`, and a note in parentheses for an
+    idle job (N-1 in the attach new session spec)."""
     match = re.search(
-        r"^backgrounded · ([A-Za-z0-9_-]+)(?: · .*)?$", printable(output), re.MULTILINE
+        r"^backgrounded · ([A-Za-z0-9_-]+)(?: · .*| \(.*\))?$",
+        printable(output),
+        re.MULTILINE,
     )
     return match[1] if match else None
 
@@ -931,6 +948,7 @@ class Launcher:
         sync of it comes soon."""
         state, adapter = self.ctx.state, self.adapter
         now = self.clock()
+        self.drop_empty_jobs()
         jobs = adapter.jobs(state.continued_from(adapter.harness))
         end_continued(self.ctx, adapter, jobs=jobs)
         by_name = {j.short: j for j in jobs}
@@ -1230,10 +1248,11 @@ class Launcher:
                 log.error("launch %s: no session reported; do not retry", lid)
         return self._launch_capped
 
-    def launch_direct(self, item: LaunchRequest) -> DirectLaunch:
+    def launch_direct(self, item: LaunchRequest, idle: bool = False) -> DirectLaunch:
         """Start a session on this host with no launch record. See "The
         start" in the direct launch spec. It has no environment marker, so
-        only this method saves the links."""
+        only this method saves the links. With `idle`, the session gets no
+        first message, and the prompt of `item` is not used."""
         if not self.launches:
             return DirectLaunch(reason="launches are off on this host")
         workspace = item.get("workspace") or self.workspace
@@ -1241,7 +1260,7 @@ class Launcher:
             return DirectLaunch(
                 reason="workspace must be an absolute existing directory"
             )
-        if not item.get("prompt"):
+        if not idle and not item.get("prompt"):
             return DirectLaunch(reason="launch prompt is empty")
         running = len(
             self.adapter.live_processes(
@@ -1256,7 +1275,7 @@ class Launcher:
         try:
             # A request has no launch id, so the argv has no marker.
             result = self.run_claude(
-                launch_argv(self.claude, self.claude_args, cast(Launch, item)),
+                launch_argv(self.claude, self.claude_args, cast(Launch, item), idle),
                 workspace,
                 RESUME_TIMEOUT,
                 {},
@@ -1280,6 +1299,75 @@ class Launcher:
         return DirectLaunch(
             job=job, reason="no session reported; the session can run, do not retry"
         )
+
+    def start_idle(self, workspace: str) -> DirectLaunch:
+        """Start a session in `workspace` with no first message, for
+        `attach --new`. Record its job, so that `drop_empty` can remove the
+        job if the session gets no message."""
+        item: LaunchRequest = {
+            "host": self.ctx.host,
+            "prompt": "",
+            "workspace": workspace,
+        }
+        result = self.launch_direct(item, idle=True)
+        if result.session is not None and result.job is not None:
+            self.ctx.state.put(
+                self._new_job_prefix() + result.job,
+                json.dumps({"session": result.session, "at": self.wall()}),
+            )
+        return result
+
+    def _new_job_prefix(self) -> str:
+        return f"{NEW_JOB_KEY}:{source_id(self.adapter.config_dir)}:"
+
+    def drop_empty(self, short: str, sid: str) -> bool:
+        """Remove the job `short` of the new session `sid` if the session got
+        no message (see "Cleanup" in the attach new session spec). Such a
+        session has no transcript, so the server does not know it, and the
+        idle stop never stops it (N-2). Return True if the job was removed."""
+        adapter, state = self.adapter, self.ctx.state
+        key = self._new_job_prefix() + short
+        job = adapter.job(short)
+        if (
+            job is None
+            or job.own_id != sid
+            or job.resumes not in (None, sid)
+            or job.worktree is not None
+            or adapter.find_transcripts(sid)
+        ):
+            # The job is gone, or it is now a normal session. After a `/clear`
+            # or a `/resume` in the job, it continues a different session.
+            state.delete(key)
+            return False
+        if adapter.attached({short, sid}):
+            return False
+        if adapter.own_process_runs(sid) and adapter.idle_since(sid) is None:
+            return False
+        code, output = self.run_rm([self.claude, "rm", short])
+        if code != 0:
+            first = next(iter(printable(output).splitlines()), "")
+            log.warning(
+                "%s: claude rm %s exited with status %d: %s", sid, short, code, first
+            )
+            return False
+        state.delete(key)
+        log.info("%s: removed the job %s: the new session got no message", sid, short)
+        return True
+
+    def drop_empty_jobs(self) -> None:
+        """Remove the jobs of new sessions with no message that are older
+        than `EMPTY_JOB_AGE`. `attach --new` can end before its cleanup, for
+        example when an SSH connection breaks."""
+        prefix = self._new_job_prefix()
+        for key, value in self.ctx.state.items(prefix):
+            try:
+                record = json.loads(value)
+                sid, at = str(record["session"]), float(record["at"])
+            except (ValueError, TypeError, KeyError):
+                self.ctx.state.delete(key)
+                continue
+            if self.wall() - at >= EMPTY_JOB_AGE:
+                self.drop_empty(key[len(prefix) :], sid)
 
     def resume(self, sid: str, prompt: str | None, home: str | None = None) -> bool:
         """Resume a session as a background job, with `prompt` as its first

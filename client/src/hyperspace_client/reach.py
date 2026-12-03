@@ -37,6 +37,9 @@ _SUBDOMAIN = re.compile(r"[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?")
 _WORKLOAD = re.compile(r"[a-z][a-z0-9.]{0,62}/[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?")
 _CLIENT = re.compile(r"/[A-Za-z0-9._+/-]{0,4095}")
 _SESSION = re.compile(r"[A-Za-z0-9-]{1,128}")
+# A workspace for `attach --new` on a different host: an absolute path with
+# no control characters.
+_WORKSPACE = re.compile(r"/[^\x00-\x1f\x7f-\x9f]{0,4095}")
 
 
 def _label(value: object) -> str | None:
@@ -256,7 +259,27 @@ def argv(way: Way, client: str, session_id: str, kube_context: str | None) -> li
     values went through `parse`, so none of them can be an option."""
     if not _SESSION.fullmatch(session_id):
         raise ValueError(f"not a session id: {session_id!r}")
-    command = [client, "attach", "--no-remote", session_id]
+    return _remote(way, [client, "attach", "--no-remote", session_id], kube_context)
+
+
+def workspace_ok(path: str) -> bool:
+    return _WORKSPACE.fullmatch(path) is not None
+
+
+def new_argv(
+    way: Way, client: str, workspace: str, kube_context: str | None
+) -> list[str]:
+    """The command that starts a new session in `workspace` on the remote
+    host, and attaches to it (see the attach new session spec)."""
+    if not workspace_ok(workspace):
+        raise ValueError(f"not an absolute path: {workspace!r}")
+    command = [client, "attach", "--no-remote", "--new", f"--workspace={workspace}"]
+    return _remote(way, command, kube_context)
+
+
+def _remote(way: Way, command: list[str], kube_context: str | None) -> list[str]:
+    """`command` must hold only checked values: `argv` and `new_argv`
+    check them."""
     if way.via == SSH:
         out = ["ssh", "-t", "-o", "ConnectTimeout=10"]
         if way.port is not None:

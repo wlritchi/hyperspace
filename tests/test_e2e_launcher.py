@@ -3531,6 +3531,11 @@ def test_launch_argv_values() -> None:
     ]
 
 
+def test_an_idle_launch_argv_has_no_prompt() -> None:
+    item = cast(Launch, {"prompt": "ignored", "model": "haiku"})
+    assert launch_argv(FAKE, [], item, idle=True) == [FAKE, "--model=haiku", "--bg"]
+
+
 @pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact"])
 def test_launch_hook_marker(source: str) -> None:
     env = {
@@ -4143,6 +4148,8 @@ def test_launch_workspace_realpath(tmp_path: Path) -> None:
     assert launch_session(tmp_path, "job", str(ws)) == sid
     assert launch_job_id("note backgrounded · job") is None
     assert launch_job_id("backgrounded · job extra") is None
+    idle = "backgrounded · job (idle — send a prompt to start)"
+    assert launch_job_id(idle) == "job"
     assert launch_job_id("\x1b[32mbackgrounded · job\x1b[0m") == "job"
 
 

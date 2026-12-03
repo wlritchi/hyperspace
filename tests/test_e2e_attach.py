@@ -7,6 +7,8 @@ from __future__ import annotations
 import curses
 import json
 import os
+import pty
+import subprocess
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -575,6 +577,7 @@ class Screen:
 class Recorder:
     def __init__(self) -> None:
         self.done: list[str] = []
+        self.new_sid: str | None = None
 
     def message(self, row: Row) -> str | None:
         return None
@@ -597,6 +600,10 @@ class Recorder:
     def choose_way(self, row: Row) -> str | None:
         self.done.append(f"via {row.session_id}")
         return None
+
+    def new(self, found: Callable[[], list[Row]]) -> tuple[str | None, str | None]:
+        self.done.append("new")
+        return None, self.new_sid
 
 
 @pytest.fixture
@@ -919,3 +926,329 @@ def test_a_host_registers_its_ways_and_its_rows_get_them(
     assert row.remote == Remote(tuple(ways), client)
     assert reach.remotes(ctx.api.hosts(), {}, ["ssh"], "agent-1", lambda _: "/x") == {}
     agent.state.close()
+
+
+# --- New session -------------------------------------------------------------------
+
+
+class NewBg:
+    """A fake `claude --bg` with no prompt: it makes an idle job in the
+    workspace and registers this test process as its process (N-1)."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.calls: list[tuple[list[str], str]] = []
+        self.sid = str(uuid.uuid4())
+
+    def __call__(
+        self, argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
+    ) -> RunResult:
+        self.calls.append((argv, cwd))
+        short = self.sid[:8]
+        job(self.root, short, self.sid, resumeSessionId=self.sid, cwd=cwd)
+        register(
+            self.root,
+            sessionId=self.sid,
+            kind="bg",
+            jobId=short,
+            status="idle",
+            statusUpdatedAt=1000,
+        )
+        return RunResult(0, f"backgrounded · {short} (idle — send a prompt to start)")
+
+
+class Rm:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str]) -> tuple[int, str]:
+        self.calls.append(argv)
+        return 0, ""
+
+
+def new_actions(
+    ctx: Context,
+    fake: FakeClaude,
+    term: Terminal,
+    cwd: Path,
+    remotes: Mapping[str, Remote] | None = None,
+) -> tuple[Actions, NewBg, Rm]:
+    bg, rm = NewBg(fake.root), Rm()
+    a = actions(ctx, fake, term, cwd)
+    a.launcher.run_claude = bg
+    a.launcher.run_rm = rm
+    a.remotes = lambda: remotes or {}
+    return a, bg, rm
+
+
+@needs_proc
+def test_a_new_session_starts_with_no_prompt_and_attaches(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    term = Terminal()
+    a, bg, rm = new_actions(ctx, fake, term, tmp_path)
+
+    def attach_and_type(argv: list[str], cwd: str) -> int:
+        term.attached.append((argv, cwd))
+        conversation(fake, bg.sid)
+        return 0
+
+    a.run = attach_and_type
+    assert a.new(list, ctx.host, str(workspace)) == (None, bg.sid)
+    assert bg.calls[0][0][-1] == "--bg" and "--" not in bg.calls[0][0]
+    assert bg.calls[0][1] == str(workspace)
+    assert term.attached == [(["claude", "attach", bg.sid[:8]], str(workspace))]
+    # The session got a message: the job stays, and its record goes.
+    assert rm.calls == []
+    assert ctx.state.items("new_job:") == []
+
+
+@needs_proc
+def test_a_new_session_with_no_message_loses_its_job(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal()
+    a, bg, rm = new_actions(ctx, fake, term, tmp_path)
+    assert a.new(list, ctx.host, str(tmp_path)) == (None, None)
+    assert rm.calls == [["claude", "rm", bg.sid[:8]]]
+    assert ctx.state.items("new_job:") == []
+    assert any("no message" in line for line in term.said)
+
+
+@needs_proc
+def test_a_new_job_that_continues_a_different_session_stays(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal()
+    a, bg, rm = new_actions(ctx, fake, term, tmp_path)
+    other = str(uuid.uuid4())
+
+    def attach_and_resume(argv: list[str], cwd: str) -> int:
+        job(fake.root, bg.sid[:8], bg.sid, resumeSessionId=other, cwd=cwd)
+        return 0
+
+    a.run = attach_and_resume
+    assert a.new(list, ctx.host, str(tmp_path)) == (None, bg.sid)
+    assert rm.calls == []
+    assert ctx.state.items("new_job:") == []
+
+
+@needs_proc
+def test_the_launcher_removes_an_old_empty_new_job(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal()
+    a, bg, rm = new_actions(ctx, fake, term, tmp_path)
+    launcher = a.launcher
+    now = [10_000.0]
+    launcher.wall = lambda: now[0]
+    result = launcher.start_idle(str(tmp_path))
+    assert result.session == bg.sid
+    launcher.drop_empty_jobs()
+    assert rm.calls == []
+    now[0] += 600
+    launcher.drop_empty_jobs()
+    assert rm.calls == [["claude", "rm", bg.sid[:8]]]
+    assert ctx.state.items("new_job:") == []
+
+
+@needs_proc
+def test_a_new_session_follows_the_launcher_rules(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal()
+    a, bg, _ = new_actions(ctx, fake, term, tmp_path)
+    a.launcher.launches = False
+    message, sid = a.new(list, ctx.host, str(tmp_path))
+    assert sid is None and message is not None and "launches are off" in message
+    assert bg.calls == []
+
+
+def test_the_workspaces_are_the_cwd_then_the_leases_of_the_host(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    old, new, gone = tmp_path / "old", tmp_path / "new", tmp_path / "gone"
+    old.mkdir()
+    new.mkdir()
+
+    def held(host: str, workspace: Path, last: str) -> Row:
+        s = summary({"state": "held", "host": host, "workspace": str(workspace)})
+        s["state"]["last_append"] = last
+        return rows([s], {}, set(), "laptop")[0]
+
+    found = [
+        held("laptop", old, "2026-12-01T10:00:00Z"),
+        held("laptop", new, "2026-12-02T10:00:00Z"),
+        held("laptop", gone, "2026-12-03T10:00:00Z"),
+        held("laptop", tmp_path, "2026-12-03T10:00:00Z"),
+        held("agent-1", Path("/srv/far"), "2026-12-01T10:00:00Z"),
+    ]
+    a = actions(ctx, fake, Terminal(), tmp_path)
+    assert a.workspaces(found, "laptop") == [str(tmp_path), str(new), str(old)]
+    assert a.workspaces(found, "agent-1") == ["/srv/far"]
+
+
+def test_a_new_session_on_another_host_runs_the_remote_command(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    s = summary({"state": "held", "host": "agent-1", "workspace": "/srv/far"})
+    found = rows([s], {}, set(), "laptop", {"agent-1": LAPTOP2})
+    # Host 2, the first workspace, then the confirmation of the way.
+    term = Terminal("2", "", "y")
+    a, bg, _ = new_actions(ctx, fake, term, tmp_path, {"agent-1": LAPTOP2})
+    assert a.new(lambda: found) == (None, None)
+    command = [
+        "ssh",
+        "-t",
+        "-o",
+        "ConnectTimeout=10",
+        "--",
+        "agent-1.example.ts.net",
+        (
+            'exec "${SHELL:-/bin/sh}" -l -c '
+            "'/opt/hs/bin/hyperspace attach --no-remote --new "
+            "--workspace=/srv/far'"
+        ),
+    ]
+    assert term.attached == [(command, str(tmp_path))]
+    assert bg.calls == []
+
+
+def test_a_new_session_types_a_path_on_another_host(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal("2", "1", "relative", "/srv/other dir", "y")
+    a, _, _ = new_actions(ctx, fake, term, tmp_path, {"agent-1": LAPTOP2})
+    assert a.new(list) == (None, None)
+    assert any("not an absolute path" in line for line in term.said)
+    assert term.attached[0][0][-1].endswith("'--workspace=/srv/other dir'\"'\"''")
+
+
+def test_a_failed_remote_start_names_an_old_client(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal("y")
+    a, _, _ = new_actions(ctx, fake, term, tmp_path, {"agent-1": LAPTOP2})
+    a.run = lambda argv, cwd: 2
+    message, _ = a.new(list, "agent-1", "/srv/far")
+    assert message is not None and "too old" in message
+
+
+def test_with_no_other_host_a_new_session_does_not_ask_for_the_host(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    # Only the workspace question: the user goes back.
+    term = Terminal("9")
+    a, bg, _ = new_actions(ctx, fake, term, tmp_path)
+    assert a.new(list) == ("cancelled", None)
+    assert not any("host of the new session" in line for line in term.said)
+    assert bg.calls == []
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_n_starts_a_new_session_and_selects_it() -> None:
+    found = rows(
+        [summary({"state": "held", "host": "laptop"}, title=t) for t in ("a", "b")],
+        {},
+        set(),
+        "laptop",
+    )
+    recorder = Recorder()
+    p = picker(found, recorder)
+    shown = attach.ordered(found, p.cells)
+    recorder.new_sid = shown[1].session_id
+    assert p._main(Screen(ord("n"), ord("q"))) == 0  # pyright: ignore[reportPrivateUsage]
+    assert recorder.done == ["new"]
+    assert p.selected == shown[1].session_id
+
+
+# --- Trust -------------------------------------------------------------------------
+
+
+def test_an_untrusted_workspace_runs_claude_again_on_the_terminal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs: list[str] = []
+
+    def first(
+        argv: list[str], cwd: str, timeout: float, env: Mapping[str, str] | None = None
+    ) -> RunResult:
+        runs.append("bg")
+        return RunResult(1, "Workspace not trusted. Run `claude` in /ws once")
+
+    def second(
+        argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
+    ) -> tuple[int | None, str]:
+        runs.append("terminal")
+        return 0, "\x1b[2J trust? \r\nbackgrounded · \x1b[36mabc\x1b[0m (idle)\r\n"
+
+    monkeypatch.setattr(attach, "run_bg", first)
+    monkeypatch.setattr(attach, "run_on_terminal", second)
+    monkeypatch.setattr(attach, "on_terminal", lambda: True)
+    result = attach.run_bg_trusting(["claude", "--bg"], "/ws", 10.0, {})
+    assert runs == ["bg", "terminal"]
+    assert result.returncode == 0
+    assert "backgrounded · abc (idle)\n" in result.output
+    assert "does not trust /ws" in capsys.readouterr().out
+
+    # "No, exit" in the dialog: the reason is not a line of the dialog.
+    def refused(
+        argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
+    ) -> tuple[int | None, str]:
+        return 1, "\x1b[1m Accessing workspace:\r\n ❯ No, exit\r\n"
+
+    monkeypatch.setattr(attach, "run_on_terminal", refused)
+    result = attach.run_bg_trusting(["claude", "--bg"], "/ws", 10.0, {})
+    assert result.returncode == 1
+    assert result.output == "no job after the trust dialog of Claude Code (status 1)"
+
+    # With no terminal, the first result stays.
+    runs.clear()
+    monkeypatch.setattr(attach, "on_terminal", lambda: False)
+    result = attach.run_bg_trusting(["claude", "--bg"], "/ws", 10.0, {})
+    assert runs == ["bg"] and result.returncode == 1
+
+
+def test_run_on_terminal_gives_input_to_the_process_and_keeps_its_output(
+    tmp_path: Path,
+) -> None:
+    master, slave = pty.openpty()
+    # Input before the start is flushed, so that a key that the user pressed
+    # earlier does not answer the trust dialog.
+    os.write(master, b"early\r")
+    # A process, not a thread: a fork with threads can deadlock.
+    typing = subprocess.Popen(["sh", "-c", "sleep 0.5; printf 'yes\\r'"], stdout=master)
+    try:
+        script = 'read -r a; printf "got %s\\n" "$a"; echo "backgrounded · abc"'
+        code, output = attach.run_on_terminal(
+            ["sh", "-c", script],
+            str(tmp_path),
+            10.0,
+            dict(os.environ),
+            stdin=slave,
+            stdout=slave,
+        )
+    finally:
+        typing.wait()
+        os.close(master)
+        os.close(slave)
+    assert code == 0
+    assert "got yes" in output
+    assert "backgrounded · abc" in output
+
+
+@needs_proc
+def test_a_failed_attach_of_a_new_session_shows_the_failure(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    a, bg, rm = new_actions(ctx, fake, Terminal(), tmp_path)
+    a.run = lambda argv, cwd: 1
+    message, sid = a.new(list, ctx.host, str(tmp_path))
+    assert sid is None
+    assert (
+        message
+        == f"claude attach {bg.sid[:8]} exited with status 1; the job is removed"
+    )
+    assert rm.calls == [["claude", "rm", bg.sid[:8]]]

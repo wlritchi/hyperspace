@@ -235,6 +235,30 @@ def test_the_commands_of_ssh_and_kubectl() -> None:
         reach.argv(Way(SSH, dest="laptop"), "hyperspace", "x; reboot", None)
 
 
+def test_the_command_of_a_new_session_has_the_workspace_as_one_argument() -> None:
+    way = Way(KUBECTL, namespace="agents", pod="agent-1")
+    assert reach.new_argv(way, "hyperspace", "/srv/a b; c", None)[-5:] == [
+        "hyperspace",
+        "attach",
+        "--no-remote",
+        "--new",
+        "--workspace=/srv/a b; c",
+    ]
+    ssh = reach.new_argv(Way(SSH, dest="laptop"), "hyperspace", "/srv/$(x)", None)
+    assert ssh[-1].endswith("""'--workspace=/srv/$(x)'"'"''""")
+
+
+@pytest.mark.parametrize(
+    "path", ["", "relative", "-rf", "/a\nb", "/a\x1bb", "/" * 4097]
+)
+def test_a_workspace_of_a_new_session_must_be_absolute_with_no_controls(
+    path: str,
+) -> None:
+    assert not reach.workspace_ok(path)
+    with pytest.raises(ValueError):
+        reach.new_argv(Way(SSH, dest="laptop"), "hyperspace", path, None)
+
+
 def write(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "config.toml"
     path.write_text(text)
