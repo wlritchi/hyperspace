@@ -630,6 +630,10 @@ def _command_lines() -> list[list[str]] | None:
 # The kinds of registry records that make `claude --bg --resume` start a copy.
 _BG_KINDS = frozenset({"bg", "daemon-worker"})
 
+# The registry statuses of a process that does not run a turn: "idle" after a
+# turn, "waiting" while a question or a permission prompt waits for the user.
+_IDLE_STATUSES = frozenset({"idle", "waiting"})
+
 # The prompt of harness events: one or more blocks of channel events, task
 # notifications or subagent messages, and nothing else. The prompt starts
 # with an opening tag and ends with a closing tag. There is no repeated
@@ -1350,10 +1354,12 @@ class ClaudeCode:
 
     def idle_since(self, session_id: str) -> tuple[str, float] | None:
         """The job name of the session's own live background process, and the
-        time (seconds since the epoch) when its turn ended. None if no such
-        process is idle. Claude Code 2.1.301 sets `status` in the registry
-        record to "busy" during a turn and to "idle" after it, with
-        `statusUpdatedAt` in milliseconds."""
+        time (seconds since the epoch) when its turn ended or started to wait
+        for the user. None if no such process is idle. Claude Code 2.1.301
+        sets `status` in the registry record to "busy" during a turn, to
+        "idle" after it, and to "waiting" while a question or a permission
+        prompt shows, with `statusUpdatedAt` in milliseconds. A resume shows
+        an open question as declined, and the user answers it in text."""
         sessions = self.config_dir / "sessions"
         if not sessions.is_dir():
             return None
@@ -1369,7 +1375,7 @@ class ClaudeCode:
             if (
                 record.get("sessionId") == session_id
                 and record.get("kind") in _BG_KINDS
-                and record.get("status") == "idle"
+                and record.get("status") in _IDLE_STATUSES
                 and isinstance(job, str)
                 and _JOB_NAME.fullmatch(job)
                 and isinstance(since, int | float)

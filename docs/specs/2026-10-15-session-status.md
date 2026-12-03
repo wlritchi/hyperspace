@@ -540,7 +540,17 @@ Each launcher stops the processes of idle background jobs, with the rule of
 each live background job at each sweep, and never at a foreground session. The
 live-session registry record of the process gives the idle time: `status` is
 `idle`, and `statusUpdatedAt` is the end of the turn (Claude Code 2.1.301).
-While a task or a Monitor runs, `status` is `shell`, so the job is not idle.
+While a question or a permission prompt shows (a `ready` session with reason
+`asked`), `status` is `waiting`, and `statusUpdatedAt` is the start of the
+wait; this is also idle. While a task or a Monitor runs, `status` is `shell`,
+so the job is not idle.
+
+A stop removes an open question from the screen. After a resume, Claude Code
+shows the question as "User declined to answer questions", and the user
+answers it in text. The model gets a result that tells it that the session
+ended before an answer (2.1.301, measured on 2026-12-03). A permission prompt
+is the same: the model gets the same result for the tool call, and it can run
+the call again.
 
 | Status                    | The launcher stops the process when                                     |
 | ------------------------- | ----------------------------------------------------------------------- |

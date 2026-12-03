@@ -2779,7 +2779,7 @@ def test_current_job_finds_the_record_of_a_grandparent_on_macos(
         job.wait()
 
 
-def test_idle_since_reads_the_idle_bg_record_of_a_live_process(
+def test_idle_since_reads_the_idle_or_waiting_bg_record_of_a_live_process(
     fake: FakeClaude,
 ) -> None:
     sid, other = str(uuid.uuid4()), str(uuid.uuid4())
@@ -2805,8 +2805,12 @@ def test_idle_since_reads_the_idle_bg_record_of_a_live_process(
     write(os.getpid())
     assert adapter.idle_since(sid) == ("aa11", 1_793_954_905.482)
     assert adapter.idle_since(other) is None
+    # An open question or permission prompt: the wait starts the idle time.
+    write(os.getpid(), status="waiting", waitingFor="input needed")
+    assert adapter.idle_since(sid) == ("aa11", 1_793_954_905.482)
     for fields in (
         {"status": "busy"},
+        {"status": "shell"},
         {"kind": "interactive"},
         {"procStart": "1"},
         {"jobId": "-x"},
