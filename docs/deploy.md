@@ -492,6 +492,17 @@ The remote host needs a client with remote attach, and your own SSH keys or
 Kubernetes access (`pods/exec`) give the access. See the
 [remote attach spec](specs/2026-12-01-remote-attach.md).
 
+`n` in the list starts a new session and attaches to it. Select the host (only
+if a different host is reachable) and the workspace: the current directory, a
+workspace of an open session on that host, or a path that you type. The
+session starts with no first message: type it in Claude Code. If you leave
+Claude Code before you send a message, the command removes the new job. On the
+command line, `hyperspace attach --new [--host H] [--workspace W]` does the
+same. A new session on a different host needs a client with `attach --new` on
+that host. If Claude Code does not trust the workspace, the command shows the
+trust dialog of Claude Code, also when it resumes a session. See the
+[attach new session spec](specs/2026-12-03-attach-new-session.md).
+
 Sessions from before the session status have no status. To ask each one to set
 its own status, run the backfill on each host that has the sessions:
 

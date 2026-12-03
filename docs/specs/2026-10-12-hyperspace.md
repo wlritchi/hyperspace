@@ -1303,7 +1303,9 @@ terminal to the session that the user selects, in Claude Code. It resumes or
 restores the session first if necessary. See the
 [attach spec](2026-11-29-attach.md). For a session of a different host, it
 connects through SSH or `kubectl exec` (see the
-[remote attach spec](2026-12-01-remote-attach.md)).
+[remote attach spec](2026-12-01-remote-attach.md)). With `--new`, or `n` in
+the list, it starts a new session with no first message and attaches to it
+(see the [attach new session spec](2026-12-03-attach-new-session.md)).
 
 ### Checkpoint scheduling
 

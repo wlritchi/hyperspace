@@ -62,7 +62,9 @@ The command of an SSH session with no terminal login gets a short `PATH`
 user on the remote host. `kubectl exec` gets the environment of the container.
 
 `<sid>` is the full session id. `<client>` is the path of the `hyperspace`
-executable on the remote host (see "Reach").
+executable on the remote host (see "Reach"). To start a new session there, the
+remote command is `<client> attach --no-remote --new --workspace=<W>` (see the
+[attach new session spec](2026-12-03-attach-new-session.md)).
 
 On the remote host, `hyperspace attach --no-remote <sid>` does the action of
 the session (attach spec, "Actions"), with the credential of that host. It

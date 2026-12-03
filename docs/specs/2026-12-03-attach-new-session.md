@@ -1,6 +1,6 @@
 # Hyperspace: start a new session from the attach list
 
-Status: proposed. Date: 2026-12-03. This spec extends the
+Status: accepted. Date: 2026-12-03. This spec extends the
 [attach spec](2026-11-29-attach.md) and the
 [remote attach spec](2026-12-01-remote-attach.md), and uses their terms. It
 also uses the terms of the [launch spec](2026-11-10-launch.md) and the
@@ -66,7 +66,11 @@ Measured with Claude Code 2.1.301 on 2026-12-03, with a temporary
 - **N-4.** In the same directory, with a terminal on standard input and
   standard output, `claude --bg` first shows the trust dialog of Claude Code.
   After "Yes, I trust this folder", it starts the job and prints the same line
-  as in N-1.
+  as in N-1. After "No, exit", it exits with status 1 and makes no job.
+- **N-5.** The run of N-3 fails in about 1 second, and it does not start the
+  Claude Code daemon. Thus, if no daemon runs, the second run of "Trust"
+  starts it. In that case too, the runner of "Trust" got the exit of
+  `claude --bg` at once.
 
 ## Command
 
@@ -76,35 +80,37 @@ Measured with Claude Code 2.1.301 on 2026-12-03, with a temporary
   different host"), and then attaches to it. When Claude Code ends, the
   command removes the job if the session got no message (see "Cleanup"), and
   exits.
-- `--host` selects the host. With no `--host`, or with the host of the
-  configuration, the start is on this host.
-- `--workspace` is an absolute path on that host. With no `--workspace`, the
-  command asks for the workspace, as the list does (see "In the list").
-- `--new` cannot have a session argument. `--new --no-remote` with a `--host`
-  that is not this host is an error.
+- `--host` selects the host. With `--workspace` and no `--host`, the start is
+  on this host. With neither, the command asks for both, as the list does (see
+  "In the list").
+- `--workspace` is an absolute path on that host.
+- `--new` cannot have a session argument. `--host` and `--workspace` need
+  `--new`. `--new --no-remote` with a `--host` that is not this host is an
+  error. These errors give exit status 1.
 - The command needs a terminal. With no TTY, it exits with status 2.
 
 ## In the list
 
-The key `n` starts a new session. The footer shows `n new`.
+The key `n` starts a new session. The footer shows `n new`. The command ends
+the list screen, as for an attach, and asks its questions in the terminal with
+numbered rows, as `v` does. Enter selects row 1. A number that is not a row
+goes back to the list.
 
 1. **Host.** If remote attach can reach no other host, the command uses this
-   host and does not ask. Else it shows a short list: this host first, then
-   each host that has a usable way (remote attach spec, "Selection"), in name
-   order, with the way.
-2. **Workspace.** A list of paths on the selected host:
+   host and does not ask. Else it shows this host first, then each host that
+   has a usable way (remote attach spec, "Selection"), in name order, with the
+   way.
+2. **Workspace.** The paths on the selected host:
    - for this host, the current directory first;
    - then the workspaces of the leases that the host holds, from the open
      sessions of the list, the session with the latest append first, with no
      duplicate paths. For this host, only paths that are directories here.
 
-   The last row is "other path". It opens an input line, with the path of the
-   row before it as the default text. The path must be absolute. Esc goes back
-   to the list of sessions.
+   The last row is "other path". It asks for an absolute path, with the path
+   of the row before it as the default. `q` goes back to the list.
 
-3. **Start.** The command ends the list screen, as for an attach, and the
-   terminal shows the output of the start. The start takes about 20 seconds
-   (N-1), so the command first prints `Starting a session in <W> on <H>…`.
+3. **Start.** The start takes about 20 seconds (N-1), so the command first
+   prints `Starting a session in <W> on <H>…`.
 4. **Attach.** As for a job that runs (attach spec, "Actions").
 5. **Return.** After the cleanup, the list shows again. A session that got a
    message shows after its first sync. The list asks the server again at once,
@@ -114,10 +120,11 @@ An error in a step shows in the list, as an error of an action does.
 
 ## The start on this host
 
-1. The command checks the workspace: it is an absolute path of a directory
-   that exists. It counts the Claude Code processes on the host against the
-   `max_sessions` limit, as a direct launch does (direct launch spec, "The
-   start", step 1). At the limit, it starts nothing and shows the limit.
+1. The command does the checks of a direct launch (direct launch spec, "When
+   the command uses a direct launch" and "The start", step 1), but it needs no
+   prompt. With `launches = false`, it starts nothing. The workspace must be
+   an absolute path of a directory that exists. At the `max_sessions` limit,
+   it starts nothing and shows the limit.
 2. It runs Claude Code in the workspace, with the launcher options
    (`launcher_claude_args`), with no prompt and no environment marker:
 
@@ -129,9 +136,11 @@ An error in a step shows in the list, as an error of an action does.
 
 3. It reads the job id from its own output, and reads the job state, as the
    launcher does after a launch (launch spec, "Which session a launch made").
+   The line of an idle job has a note in parentheses after the job id (N-1).
    The real path of the job's `cwd` must be the real path of the workspace.
 4. It records the job in local state as a new empty job:
-   `new_job:<harness>:<short>`, with the session id and the time.
+   `new_job:<source id>:<short>`, with the session id and the time. The source
+   id is the id of the config directory, as in the other launcher keys.
 5. It runs `claude attach <short>`.
 
 The command does not run `claude --bg` again after step 2, except for the
@@ -181,17 +190,22 @@ its job.
 When `claude attach` ends, the command removes the job with
 `claude rm <short>` only if all of these are true:
 
-- The job state has `sessionId` and `resumeSessionId` equal to the new session
-  id. (After a `/clear` or a `/resume` in the job, the job continues a
-  different session. The command must not remove that session's job.)
+- The job state has `sessionId` equal to the new session id, and
+  `resumeSessionId` equal to it or absent. (After a `/clear` or a `/resume` in
+  the job, the job continues a different session. The command must not remove
+  that session's job.)
+- The job has no worktree.
 - This host has no transcript of the new session.
 - No client is attached to the job (`attached`, as for the idle stop). The
   user can attach from a different terminal.
 - The process of the job is not in a turn: it has no process, or its registry
   status is `idle`.
 
-In all cases, the command then removes the `new_job` record. If the job stays,
-it is a normal session: its first sync tells the server about it.
+When the job is gone, or when the session has a transcript or is no longer the
+session of the job, the command removes the `new_job` record. The job is then
+a normal session: its first sync tells the server about it. When an attached
+client or a turn keeps the job, or when `claude rm` fails, the record stays
+for the next check.
 
 The command can end before the cleanup, for example when an SSH connection
 breaks. Thus the launcher, at each tick, and `hyperspace attach`, when it
@@ -208,11 +222,12 @@ with no job (attach spec, "Resume with no first message"). The launcher's
 this runner to its launcher.
 
 1. The runner runs `claude --bg` with no terminal, as the launcher does now.
-2. If the exit status is not 0 and the output has `Workspace not trusted`
-   (N-3), the runner prints that Claude Code does not trust the workspace and
-   asks now. It then runs the same command again, on a pseudo-terminal that it
-   connects to the terminal of the user. Claude Code shows its trust dialog
-   (N-4). The runner copies the output to the terminal and keeps it.
+2. If the exit status is not 0, the output has `Workspace not trusted` (N-3),
+   and standard input and standard output are terminals, the runner prints
+   that Claude Code does not trust the workspace and asks now. It then runs
+   the same command again, on a pseudo-terminal that it connects to the
+   terminal of the user. Claude Code shows its trust dialog (N-4). The runner
+   copies the output to the terminal and keeps it.
 3. It removes the terminal escape sequences from the output that it kept, and
    gives the exit status and the output to its caller, as in step 1. The
    caller reads the job id as before.
@@ -223,11 +238,16 @@ as one resume.
 
 During the second run, the runner puts the terminal in raw mode, gives the
 pseudo-terminal the size of the terminal, and sets the terminal back after the
-run. It waits for the process to exit, not for the end of the output, because
-a daemon that the run starts can keep the pseudo-terminal open (see `run_bg`).
+run. The change to raw mode discards the keys that the user pressed before, so
+that an earlier Enter cannot select "No, exit", the default row of the dialog.
+The runner waits for the process to exit, not for the end of the output,
+because a daemon that the run starts can keep the pseudo-terminal open (see
+`run_bg` and N-5).
 
-If the user selects "No, exit", Claude Code makes no job. The command shows
-the first line of the output and does not attach.
+If the user selects "No, exit", Claude Code makes no job (N-4). The output is
+then the dialog, so the runner gives
+`no job after the trust dialog of Claude Code (status 1)` as the output, and
+the command does not attach.
 
 A remote start or a remote resume gets the dialog too, because the remote
 command runs in a terminal (`ssh -t`, `kubectl exec -it`).
@@ -278,14 +298,6 @@ Recorded on 2026-12-03:
   no message.
 - The attach command shows the trust dialog of Claude Code, for a new session
   and for a resume.
-
-## Open questions
-
-- N-4 measured only "Yes, I trust this folder". Measure the exit status and
-  the output for "No, exit".
-- Does the first run (no terminal) start the daemon if no daemon runs? If not,
-  the second run starts it, and the daemon can keep the pseudo-terminal open.
-  Measure this during the implementation.
 
 ## Later
 
