@@ -15,7 +15,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from hyperspace_protocol import MAX_REACH_ENTRIES
 
@@ -23,6 +23,8 @@ SSH = "ssh"
 KUBECTL = "kubectl"
 VIAS = (SSH, KUBECTL)
 DEFAULT_VIA = [SSH, KUBECTL]
+# The command that runs ssh when the local configuration has no `ssh`.
+DEFAULT_SSH = (SSH,)
 # The client on the remote host when no value names its path.
 DEFAULT_CLIENT = "hyperspace"
 SERVICE_ACCOUNT_NAMESPACE = Path(
@@ -183,6 +185,21 @@ class HostOverride:
 
     reach: tuple[Way, ...] | None = None
     client: str | None = None
+    ssh: tuple[str, ...] | None = None
+
+
+def parse_ssh(value: object) -> tuple[str, ...] | None:
+    """The command that runs ssh, from `ssh` of `[attach]` or
+    `[attach.hosts.<host>]`, or None if it is not valid. A string is a
+    program, and a list is a program and its first arguments. A program that
+    starts with `-` is not valid. Only the local configuration sets it."""
+    items: list[object] = [value] if isinstance(value, str) else []
+    if isinstance(value, list):
+        items = cast(list[object], value)
+    if not items or not all(isinstance(i, str) and i and "\0" not in i for i in items):
+        return None
+    out = tuple(str(i) for i in items)
+    return None if out[0].startswith("-") else out
 
 
 @dataclass(frozen=True)
@@ -194,6 +211,8 @@ class Remote:
     # True if the ways come from the local configuration. Ways that a host
     # sends need a confirmation (see `pin`).
     local: bool = False
+    # The command that runs ssh, from the local configuration.
+    ssh: tuple[str, ...] = DEFAULT_SSH
 
 
 def pin(way: Way, client: str) -> str:
@@ -211,9 +230,11 @@ def remote(
     override: HostOverride | None,
     via: Sequence[str],
     which: Callable[[str], str | None],
+    ssh: tuple[str, ...] = DEFAULT_SSH,
 ) -> Remote | None:
     """The usable ways to reach a host, in the sequence of the spec, or None
-    if there is no usable way. `record` is the host's entry of `GET /hosts`."""
+    if there is no usable way. `record` is the host's entry of `GET /hosts`,
+    and `ssh` is `ssh` of `[attach]`."""
     local = override is not None and override.reach is not None
     if override is not None and override.reach is not None:
         found = list(override.reach)
@@ -223,7 +244,10 @@ def remote(
             sent[:MAX_REACH_ENTRIES] if isinstance(sent, list) else []
         )  # pyright: ignore[reportUnknownVariableType]
         found = [w for w in (parse(e, trusted=False) for e in entries) if w is not None]
-    usable = [w for w in found if w.via in via and which(w.via) is not None]
+    if override is not None and override.ssh is not None:
+        ssh = override.ssh
+    programs = {SSH: ssh[0], KUBECTL: KUBECTL}
+    usable = [w for w in found if w.via in via and which(programs[w.via]) is not None]
     usable.sort(key=lambda w: list(via).index(w.via))
     if not usable:
         return None
@@ -231,7 +255,7 @@ def remote(
     # A local way gets no confirmation, so the host must not choose its client.
     if client is None and record is not None and not local:
         client = parse_client(record.get("client"))
-    return Remote(tuple(usable), client or DEFAULT_CLIENT, local)
+    return Remote(tuple(usable), client or DEFAULT_CLIENT, local, ssh)
 
 
 def remotes(
@@ -240,6 +264,7 @@ def remotes(
     via: Sequence[str],
     host: str,
     which: Callable[[str], str | None],
+    ssh: tuple[str, ...] = DEFAULT_SSH,
 ) -> dict[str, Remote]:
     """The usable ways to reach each other host. `records` is `GET /hosts`,
     and `host` the name of this host."""
@@ -248,18 +273,25 @@ def remotes(
     for name in by_name.keys() | overrides.keys():
         if name == host:
             continue
-        found = remote(by_name.get(name), overrides.get(name), via, which)
+        found = remote(by_name.get(name), overrides.get(name), via, which, ssh)
         if found is not None:
             out[name] = found
     return out
 
 
-def argv(way: Way, client: str, session_id: str, kube_context: str | None) -> list[str]:
+def argv(
+    way: Way,
+    client: str,
+    session_id: str,
+    kube_context: str | None,
+    ssh: Sequence[str] = DEFAULT_SSH,
+) -> list[str]:
     """The command that attaches to the session on the remote host. The
     values went through `parse`, so none of them can be an option."""
     if not _SESSION.fullmatch(session_id):
         raise ValueError(f"not a session id: {session_id!r}")
-    return _remote(way, [client, "attach", "--no-remote", session_id], kube_context)
+    command = [client, "attach", "--no-remote", session_id]
+    return _remote(way, command, kube_context, ssh)
 
 
 def workspace_ok(path: str) -> bool:
@@ -267,21 +299,27 @@ def workspace_ok(path: str) -> bool:
 
 
 def new_argv(
-    way: Way, client: str, workspace: str, kube_context: str | None
+    way: Way,
+    client: str,
+    workspace: str,
+    kube_context: str | None,
+    ssh: Sequence[str] = DEFAULT_SSH,
 ) -> list[str]:
     """The command that starts a new session in `workspace` on the remote
     host, and attaches to it (see the attach new session spec)."""
     if not workspace_ok(workspace):
         raise ValueError(f"not an absolute path: {workspace!r}")
     command = [client, "attach", "--no-remote", "--new", f"--workspace={workspace}"]
-    return _remote(way, command, kube_context)
+    return _remote(way, command, kube_context, ssh)
 
 
-def _remote(way: Way, command: list[str], kube_context: str | None) -> list[str]:
+def _remote(
+    way: Way, command: list[str], kube_context: str | None, ssh: Sequence[str]
+) -> list[str]:
     """`command` must hold only checked values: `argv` and `new_argv`
-    check them."""
+    check them. `ssh` comes only from the local configuration."""
     if way.via == SSH:
-        out = ["ssh", "-t", "-o", "ConnectTimeout=10"]
+        out = [*ssh, "-t", "-o", "ConnectTimeout=10"]
         if way.port is not None:
             out += ["-p", str(way.port)]
         # ssh gives the remote shell one line of text. The command of an ssh

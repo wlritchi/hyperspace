@@ -425,7 +425,9 @@ class Actions:
     def _remote_attach(self, row: Row) -> str | None:
         way = self.way(row)
         assert way is not None and row.remote is not None and row.holder is not None
-        command = argv(way, row.remote.client, row.session_id, self.kube_context)
+        command = argv(
+            way, row.remote.client, row.session_id, self.kube_context, row.remote.ssh
+        )
         intro = [
             f"{row.session_id} {row.title}",
             f"{row.holder} holds the lease. To attach there, run:",
@@ -586,7 +588,7 @@ class Actions:
 
     def _new_there(self, host: str, remote: Remote, workspace: str) -> str | None:
         way = self._host_way(host, remote)
-        command = new_argv(way, remote.client, workspace, self.kube_context)
+        command = new_argv(way, remote.client, workspace, self.kube_context, remote.ssh)
         intro = [f"To start a session in {workspace} on {host}, run:"]
         if not self._confirmed(host, remote, way, command, intro):
             return "cancelled"

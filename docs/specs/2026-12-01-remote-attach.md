@@ -52,9 +52,12 @@ Measured with Claude Code 2.1.301 on 2026-11-30:
 The local client runs the same command on the remote host, in a terminal:
 
 ```
-ssh -t [-p <port>] -o ConnectTimeout=10 -- <dest> 'exec "${SHELL:-/bin/sh}" -l -c "<client> attach --no-remote <sid>"'
+<ssh> -t -o ConnectTimeout=10 [-p <port>] -- <dest> 'exec "${SHELL:-/bin/sh}" -l -c "<client> attach --no-remote <sid>"'
 kubectl [--context <ctx>] -n <namespace> exec -it <pod> [-c <container>] -- <client> attach --no-remote <sid>
 ```
+
+`<ssh>` is `ssh`, or the program and arguments of the `ssh` setting (see
+"Configuration on the client that attaches").
 
 The command of an SSH session with no terminal login gets a short `PATH`
 (measured on 2026-12-02: `/usr/local/sbin:/usr/local/bin:/usr/bin`, with no
@@ -145,9 +148,11 @@ If `config.toml` has no `reach`, the client finds the value:
 [attach]
 via = ["ssh", "kubectl"]  # the kinds that this client uses, in this sequence
 kube_context = "home"     # default: the current context of kubectl
+ssh = "ssh"               # the program that runs ssh, or a list: program, arguments
 
 [attach.hosts.laptop]
 reach = [{ via = "ssh", dest = "luc@laptop.example.ts.net" }]
+ssh = ["/usr/local/bin/ssh-wrap", "--agents"]
 
 [attach.hosts.agent-1]
 reach = [{ via = "kubectl", namespace = "agents", pod = "deploy/agent-1" }]
@@ -165,15 +170,25 @@ client = "/usr/local/bin/hyperspace"
   of the host. The default is `["ssh", "kubectl"]`.
 - If `client` is absent everywhere, the command uses `hyperspace` and the
   `PATH` of the remote host.
+- `ssh` is the program that an `ssh` entry runs, in place of `ssh`: a name on
+  the `PATH` or an absolute path. A list gives the program and its first
+  arguments. The command adds the arguments of "How it works" after them. The
+  default is `"ssh"`. `ssh` of `[attach.hosts.<host>]` replaces `ssh` of
+  `[attach]` for that host. This includes the entries that the host sends.
+  With this setting, the user can use an SSH wrapper, for example one that
+  forwards agents to the remote host. The wrapper must accept the options of
+  `ssh` in the command. It must give the remote command to the remote host as
+  `ssh` does. It must keep the exit status of `ssh` (255 for a failed
+  connection).
 
 ### Selection
 
 The command uses the first entry that it can use: its kind is in `via`, and
-its program (`ssh` or `kubectl`) is on the `PATH`. The command does not try a
-different entry after the program starts, because a failure of the program and
-a failure of the remote command can have the same exit status. The row then
-shows the error, and a key lets the user select a different entry (see "The
-list").
+its program (the program of `ssh`, or `kubectl`) is on the `PATH`. The command
+does not try a different entry after the program starts, because a failure of
+the program and a failure of the remote command can have the same exit status.
+The row then shows the error, and a key lets the user select a different entry
+(see "The list").
 
 If no entry is usable, the row shows the teleport steps, as the attach spec
 does now.
@@ -237,6 +252,10 @@ prompt-injected agent on that host can change them (main spec, "Threats", item
   that the user sees a changed destination. A host can change only the pod
   name in its namespace with no new confirmation.
 - The local configuration has priority over the values of the host.
+- The program that runs ssh (`ssh` of `[attach]` and `[attach.hosts.<host>]`)
+  comes only from the local configuration. A host cannot send it. The
+  confirmation shows the full command with this program and its arguments. The
+  pin of a host does not contain the program, because only the user sets it.
 
 An attacker who changes `dest` can send the user to a different machine. SSH
 host key checks protect a host that the user connected to before. A host that
@@ -279,6 +298,14 @@ Recorded on 2026-12-01:
   `hyperspace attach` then reads the keyring as any command that the user runs
   does (main spec, "Credentials"), and the keyring can ask for its passphrase
   in the SSH terminal.
+
+Recorded on 2026-12-03:
+
+- The user can set the program that runs ssh, for all hosts and for each host,
+  so that remote attach can use an SSH wrapper. A string is the program, and a
+  list is the program and its first arguments. The value replaces only `ssh`
+  in the command. The command adds its own arguments after it. `port` stays a
+  field of a `reach` entry, because it belongs to the destination.
 
 ## Open questions
 

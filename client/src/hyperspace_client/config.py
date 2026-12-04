@@ -41,12 +41,14 @@ from urllib.parse import urlsplit
 from hyperspace_client import credentials
 from hyperspace_client.credentials import CredentialError, KeyringUse, TokenSource
 from hyperspace_client.reach import (
+    DEFAULT_SSH,
     DEFAULT_VIA,
     VIAS,
     HostOverride,
     Way,
     parse,
     parse_client,
+    parse_ssh,
 )
 from hyperspace_protocol import (
     MAX_HEARTBEAT_INTERVAL,
@@ -133,6 +135,8 @@ class Config:
     # `[attach]`: the kinds of ways that this client uses, in this sequence.
     attach_via: list[str] = field(default_factory=lambda: list(DEFAULT_VIA))
     attach_kube_context: str | None = None
+    # The command that runs ssh: a program and its first arguments.
+    attach_ssh: tuple[str, ...] = DEFAULT_SSH
     attach_hosts: dict[str, HostOverride] = field(
         default_factory=dict[str, HostOverride]
     )
@@ -298,6 +302,8 @@ def _load_attach(cfg: Config, attach: object) -> None:
     if context is not None and (not isinstance(context, str) or not context):
         raise ConfigError("attach.kube_context must be a context name")
     cfg.attach_kube_context = context
+    if "ssh" in table:
+        cfg.attach_ssh = _ssh(table["ssh"], "attach.ssh")
     hosts = table.get("hosts", {})
     if not isinstance(hosts, dict):
         raise ConfigError("attach.hosts must be a table")
@@ -314,7 +320,17 @@ def _load_attach(cfg: Config, attach: object) -> None:
             client = parse_client(host["client"], trusted=True)
             if client is None:
                 raise ConfigError(f"{where}.client must be an absolute path")
-        cfg.attach_hosts[name] = HostOverride(reach, client)
+        ssh = _ssh(host["ssh"], f"{where}.ssh") if "ssh" in host else None
+        cfg.attach_hosts[name] = HostOverride(reach, client, ssh)
+
+
+def _ssh(value: object, where: str) -> tuple[str, ...]:
+    ssh = parse_ssh(value)
+    if ssh is None:
+        raise ConfigError(
+            f"{where} must be a program, or a list of a program and its arguments"
+        )
+    return ssh
 
 
 def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:

@@ -991,6 +991,7 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
                 cfg.attach_via,
                 cfg.host,
                 shutil.which,
+                cfg.attach_ssh,
             )
 
         def load() -> list[attach.Row]:

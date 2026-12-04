@@ -178,6 +178,25 @@ def test_the_local_configuration_replaces_each_field() -> None:
     assert found.client == "/usr/local/bin/hyperspace" and not found.local
 
 
+def test_the_ssh_program_comes_from_attach_or_the_host_override() -> None:
+    wrap = ("ssh-wrap", "--agents")
+    found = reach.remote(record(LAPTOP), None, ["ssh"], present, wrap)
+    assert found is not None and found.ssh == wrap
+    own = HostOverride(ssh=("/opt/bin/other",))
+    found = reach.remote(record(LAPTOP), own, ["ssh"], present, wrap)
+    assert found is not None and found.ssh == ("/opt/bin/other",)
+    found = reach.remote(record(LAPTOP), None, ["ssh"], present)
+    assert found is not None and found.ssh == ("ssh",)
+
+
+def test_an_ssh_way_needs_the_configured_program() -> None:
+    def only_ssh(name: str) -> str | None:
+        return present(name) if name == "ssh" else None
+
+    assert reach.remote(record(LAPTOP), None, ["ssh"], only_ssh) is not None
+    assert reach.remote(record(LAPTOP), None, ["ssh"], only_ssh, ("ssh-wrap",)) is None
+
+
 def test_a_host_can_name_only_a_client_called_hyperspace() -> None:
     assert reach.parse_client("/opt/hs/bin/hyperspace") == "/opt/hs/bin/hyperspace"
     assert reach.parse_client("/usr/bin/python3") is None
@@ -233,6 +252,17 @@ def test_the_commands_of_ssh_and_kubectl() -> None:
     assert not any(a.startswith("--context") for a in command)
     with pytest.raises(ValueError):
         reach.argv(Way(SSH, dest="laptop"), "hyperspace", "x; reboot", None)
+
+
+def test_the_ssh_program_replaces_only_ssh() -> None:
+    wrap = ("ssh-wrap", "--agents")
+    way = Way(SSH, dest="laptop", port=2222)
+    plain = reach.argv(way, "hyperspace", SID, None)
+    assert reach.argv(way, "hyperspace", SID, None, wrap) == [*wrap, *plain[1:]]
+    plain = reach.new_argv(way, "hyperspace", "/srv/a", None)
+    assert reach.new_argv(way, "hyperspace", "/srv/a", None, wrap)[2:] == plain[1:]
+    kube = Way(KUBECTL, namespace="agents", pod="agent-1")
+    assert reach.argv(kube, "hyperspace", SID, None, wrap)[0] == "kubectl"
 
 
 def test_the_command_of_a_new_session_has_the_workspace_as_one_argument() -> None:
@@ -294,7 +324,32 @@ client = "/usr/local/bin/hyperspace"
     )
     empty = load({}, write(tmp_path, "reach = []\n"))
     assert empty.reach == [] and empty.attach_via == ["ssh", "kubectl"]
+    assert empty.attach_ssh == ("ssh",)
     assert load({}, write(tmp_path, "")).reach is None
+
+
+def test_the_configuration_of_the_ssh_program(tmp_path: Path) -> None:
+    cfg = load(
+        {},
+        write(
+            tmp_path,
+            """
+[attach]
+ssh = "ssh-wrap"
+
+[attach.hosts.laptop]
+ssh = ["/opt/bin/ssh-wrap", "--agents"]
+
+[attach.hosts.agent-1]
+client = "/usr/local/bin/hyperspace"
+""",
+        ),
+    )
+    assert cfg.attach_ssh == ("ssh-wrap",)
+    assert cfg.attach_hosts["laptop"] == HostOverride(
+        ssh=("/opt/bin/ssh-wrap", "--agents")
+    )
+    assert cfg.attach_hosts["agent-1"].ssh is None
 
 
 @pytest.mark.parametrize(
@@ -307,6 +362,13 @@ client = "/usr/local/bin/hyperspace"
         'attach = { kube_context = "" }',
         'attach.hosts.h = { client = "hyperspace" }',
         'attach.hosts.h = { reach = [{ via = "ssh" }] }',
+        'attach = { ssh = "" }',
+        "attach = { ssh = [] }",
+        'attach = { ssh = ["ssh-wrap", ""] }',
+        'attach = { ssh = ["ssh-wrap", 1] }',
+        'attach = { ssh = "-oProxyCommand=x" }',
+        'attach = { ssh = "ssh\\u0000x" }',
+        "attach.hosts.h = { ssh = 1 }",
     ],
 )
 def test_bad_configuration_is_an_error(tmp_path: Path, text: str) -> None:

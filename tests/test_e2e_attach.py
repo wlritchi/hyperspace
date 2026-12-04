@@ -8,6 +8,7 @@ import curses
 import json
 import os
 import pty
+import shlex
 import subprocess
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -793,6 +794,19 @@ def test_a_remote_attach_runs_the_command_after_a_confirmation(
     # The user confirmed this host in this run.
     assert acts.do(remote_row()) is None
     assert len(term.attached) == 2 and term.answers == []
+
+
+def test_the_confirmation_shows_the_configured_ssh_program(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    wrapped = Remote(LAPTOP2.ways, LAPTOP2.client, ssh=("ssh-wrap", "--agents"))
+    s = summary({"state": "held", "host": "agent-1"})
+    (row,) = rows([s], {}, set(), "laptop", {"agent-1": wrapped})
+    term = Terminal("y")
+    assert actions(ctx, fake, term, tmp_path).do(row) is None
+    ((command, _),) = term.attached
+    assert command[:3] == ["ssh-wrap", "--agents", "-t"]
+    assert any(line.strip() == shlex.join(command) for line in term.said)
 
 
 def test_a_remote_attach_that_the_user_refuses_runs_nothing(

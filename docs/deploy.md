@@ -482,11 +482,22 @@ To change how this client connects, use `[attach]`. The settings of
 [attach]
 via = ["ssh", "kubectl"]  # the kinds to use, in this sequence
 kube_context = "home"     # default: the current context of kubectl
+ssh = "ssh"               # the program that runs ssh, or a list: program, arguments
+
+[attach.hosts.laptop]
+ssh = ["/usr/local/bin/ssh-wrap", "--agents"]  # for this host only
 
 [attach.hosts.agent-1]
 reach = [{ via = "kubectl", namespace = "agents", pod = "deploy/agent-1" }]
 client = "/usr/local/bin/hyperspace"
 ```
+
+Use `ssh` for an SSH wrapper, for example one that forwards your agents to the
+remote host. The client runs
+`<ssh> -t -o ConnectTimeout=10 [-p PORT] -- <dest> '<remote command>'`, so the
+wrapper must accept these options of `ssh` and keep the exit status of `ssh`.
+If the program is not on the `PATH` of each process that runs
+`hyperspace attach`, give an absolute path.
 
 The remote host needs a client with remote attach, and your own SSH keys or
 Kubernetes access (`pods/exec`) give the access. See the
