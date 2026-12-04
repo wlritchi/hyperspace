@@ -200,11 +200,11 @@ class Suspended(KeyboardInterrupt):
 
 
 def run_attach(argv: list[str], cwd: str) -> int:
-    """Run `claude attach` in this terminal, as a shell runs a job: in a
-    process group of its own, which gets the terminal. Thus Ctrl+C goes only
-    to the command. Claude Code puts the terminal in raw mode, and Ctrl+Z then
-    ends `claude attach` (A-2). A Ctrl+Z before that stops the command: kill
-    it, take the terminal back, and raise Suspended."""
+    """Run `claude attach` in this terminal, in a process group of its own.
+    That group gets the terminal, so Ctrl+C goes only to the command. After
+    Claude Code sets raw mode, Ctrl+Z ends `claude attach` (attach spec, A-2).
+    A Ctrl+Z before that stops the command. Then kill it, take the terminal
+    back, and raise Suspended."""
     try:
         fd = sys.stdin.fileno()
         saved = termios.tcgetattr(fd)
@@ -807,7 +807,7 @@ class Picker:
 
     def on_suspend(self, signum: int, frame: object) -> None:
         """Ctrl+Z. In an action, cancel the action. In the list, stop this
-        process. The next refresh shows the list again."""
+        process. After `fg`, the main loop draws the list again."""
         if self.outside:
             raise Suspended
         with suppress(curses.error):

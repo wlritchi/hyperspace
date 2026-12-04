@@ -1329,7 +1329,7 @@ def run_attach_on_terminal(command: str, keys: bytes, cwd: Path) -> str:
 
 
 def test_run_attach_gives_the_terminal_to_the_command(tmp_path: Path) -> None:
-    # A command in the background that reads the terminal stops.
+    # A command that reads the terminal stops (SIGTTIN) if it does not have it.
     out = run_attach_on_terminal("echo ready; read -r x; exit 3", b"go\r", tmp_path)
     assert "result: exit 3, foreground: True" in out
 
