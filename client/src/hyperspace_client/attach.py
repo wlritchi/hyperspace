@@ -19,7 +19,7 @@ import termios
 import time
 import tty
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -194,16 +194,50 @@ class _Collect(logging.Handler):
             self.messages.append(message[len(self.prefix) :])
 
 
+class Suspended(KeyboardInterrupt):
+    """Ctrl+Z before Claude Code has the terminal. It cancels the action, as
+    Ctrl+C does (see "Return to the list" in the attach spec)."""
+
+
 def run_attach(argv: list[str], cwd: str) -> int:
-    """Run `claude attach` in this terminal. Claude Code puts the terminal in
-    raw mode, but a Ctrl+C before that must not stop this command while the
-    attach continues. A handler, not SIG_IGN, because the child inherits an
-    ignored signal."""
-    previous = signal.signal(signal.SIGINT, lambda *_: None)
+    """Run `claude attach` in this terminal, as a shell runs a job: in a
+    process group of its own, which gets the terminal. Thus Ctrl+C goes only
+    to the command. Claude Code puts the terminal in raw mode, and Ctrl+Z then
+    ends `claude attach` (A-2). A Ctrl+Z before that stops the command: kill
+    it, take the terminal back, and raise Suspended."""
     try:
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+    except (OSError, ValueError, termios.error):
         return subprocess.run(argv, cwd=cwd, check=False).returncode
+    # This process is in the background while the command has the terminal.
+    # The kernel stops a background process that changes the terminal.
+    ttou = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(argv, cwd=cwd, process_group=0)
+        with suppress(OSError):
+            # The command can exit before this call.
+            os.tcsetpgrp(fd, proc.pid)
+        while True:
+            _, status = os.waitpid(proc.pid, os.WUNTRACED)
+            if not os.WIFSTOPPED(status):
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                return proc.returncode
+            if os.WSTOPSIG(status) in (signal.SIGTTIN, signal.SIGTTOU):
+                # It used the terminal before this process gave it.
+                os.tcsetpgrp(fd, proc.pid)
+                os.killpg(proc.pid, signal.SIGCONT)
+                continue
+            raise Suspended
     finally:
-        signal.signal(signal.SIGINT, previous)
+        if proc is not None and proc.returncode is None:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        os.tcsetpgrp(fd, os.getpgrp())
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        signal.signal(signal.SIGTTOU, ttou)
 
 
 def on_terminal() -> bool:
@@ -576,7 +610,11 @@ class Actions:
         if result.session is None or result.job is None:
             job = f" (job {result.job})" if result.job else ""
             return f"not started{job}: {result.reason}", None
-        code = self.run([self.claude, "attach", result.job], workspace)
+        try:
+            code = self.run([self.claude, "attach", result.job], workspace)
+        except KeyboardInterrupt:
+            self.launcher.drop_empty(result.job, result.session)
+            raise
         removed = self.launcher.drop_empty(result.job, result.session)
         if code != 0:
             note = "; the job is removed" if removed else ""
@@ -753,10 +791,32 @@ class Picker:
     by_time: bool = False
     loaded_at: float = float("-inf")
     clock: Callable[[], float] = time.monotonic
+    # True while an action has the normal terminal.
+    outside: bool = False
 
     def run(self) -> int:
-        with _stderr_level(logging.CRITICAL + 1):
-            return curses.wrapper(self._main)
+        # Curses has a SIGTSTP handler only if the signal has none at the
+        # start. Its handler shows the list again after `fg`, also while an
+        # action has the terminal.
+        previous = signal.signal(signal.SIGTSTP, self.on_suspend)
+        try:
+            with _stderr_level(logging.CRITICAL + 1):
+                return curses.wrapper(self._main)
+        finally:
+            signal.signal(signal.SIGTSTP, previous)
+
+    def on_suspend(self, signum: int, frame: object) -> None:
+        """Ctrl+Z. In an action, cancel the action. In the list, stop this
+        process. The next refresh shows the list again."""
+        if self.outside:
+            raise Suspended
+        with suppress(curses.error):
+            curses.endwin()
+        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+        try:
+            os.kill(os.getpid(), signal.SIGTSTP)
+        finally:
+            signal.signal(signal.SIGTSTP, self.on_suspend)
 
     def visible(self) -> list[Row]:
         text = self.text.lower()
@@ -853,10 +913,14 @@ class Picker:
     def _outside(self, scr: Any) -> Iterator[None]:
         """Give the normal terminal to an action, then take it back."""
         curses.endwin()
+        self.outside = True
         with _stderr_level(logging.WARNING):
             try:
                 yield
+            except Suspended:
+                self.status = "cancelled"
             finally:
+                self.outside = False
                 scr.clear()
                 scr.refresh()
 
@@ -912,7 +976,11 @@ class Picker:
             while True:
                 _put(scr, height - 1, 0, (prompt + text)[: width - 1], 0, width)
                 scr.clrtoeol()
-                key = scr.get_wch()
+                try:
+                    key = scr.get_wch()
+                except curses.error:
+                    # A signal, for example after Ctrl+Z and `fg`.
+                    continue
                 if key in ("\n", "\r", curses.KEY_ENTER):
                     return text
                 if key == "\x1b":

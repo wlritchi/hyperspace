@@ -8,8 +8,12 @@ import curses
 import json
 import os
 import pty
+import select
 import shlex
+import signal
 import subprocess
+import sys
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -541,7 +545,7 @@ def test_an_end_of_input_cancels_an_action(
 class Screen:
     """A curses window that gives keys from a list."""
 
-    def __init__(self, *keys: int | str) -> None:
+    def __init__(self, *keys: int | str | Exception) -> None:
         self.keys = list(keys)
         self.lines: dict[int, str] = {}
 
@@ -572,7 +576,10 @@ class Screen:
         return key
 
     def get_wch(self) -> int | str:
-        return self.keys.pop(0)
+        key = self.keys.pop(0)
+        if isinstance(key, Exception):
+            raise key
+        return key
 
 
 class Recorder:
@@ -582,6 +589,9 @@ class Recorder:
 
     def message(self, row: Row) -> str | None:
         return None
+
+    def tell(self, text: str) -> None:
+        pass
 
     def do(
         self, row: Row, action: Callable[[Row], str | None] | None = None
@@ -1266,3 +1276,112 @@ def test_a_failed_attach_of_a_new_session_shows_the_failure(
         == f"claude attach {bg.sid[:8]} exited with status 1; the job is removed"
     )
     assert rm.calls == [["claude", "rm", bg.sid[:8]]]
+
+
+# --- Ctrl+Z ------------------------------------------------------------------------
+
+# Runs `run_attach` with the pseudo-terminal on fd 0 as its controlling
+# terminal, and prints the result.
+RUN_ATTACH = """
+import fcntl, os, sys, termios
+from hyperspace_client import attach
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+try:
+    result = f"exit {attach.run_attach(sys.argv[1:], '.')}"
+except attach.Suspended:
+    result = "suspended"
+print(f"result: {result}, foreground: {os.tcgetpgrp(0) == os.getpgrp()}")
+"""
+
+
+def run_attach_on_terminal(command: str, keys: bytes, cwd: Path) -> str:
+    """Run `sh -c command` through `run_attach` on a pseudo-terminal. Type
+    `keys` when the command prints `ready`. Return the output."""
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", RUN_ATTACH, "sh", "-c", command],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        cwd=cwd,
+        start_new_session=True,
+    )
+    os.close(slave)
+    out = b""
+    typed = False
+    deadline = time.monotonic() + 20
+    try:
+        while b"result:" not in out and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    out += os.read(master, 4096)
+                except OSError:
+                    break
+            if not typed and b"ready" in out:
+                os.write(master, keys)
+                typed = True
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        os.close(master)
+    return out.decode(errors="replace").replace("\r", "")
+
+
+def test_run_attach_gives_the_terminal_to_the_command(tmp_path: Path) -> None:
+    # A command in the background that reads the terminal stops.
+    out = run_attach_on_terminal("echo ready; read -r x; exit 3", b"go\r", tmp_path)
+    assert "result: exit 3, foreground: True" in out
+
+
+def test_ctrl_c_goes_only_to_the_command(tmp_path: Path) -> None:
+    out = run_attach_on_terminal("echo ready; exec sleep 30", b"\x03", tmp_path)
+    assert f"result: exit {-signal.SIGINT}, foreground: True" in out
+
+
+def test_ctrl_z_before_claude_code_has_the_terminal_stops_the_attach(
+    tmp_path: Path,
+) -> None:
+    command = "echo $$ > pid; echo ready; exec sleep 30"
+    out = run_attach_on_terminal(command, b"\x1a", tmp_path)
+    assert "result: suspended, foreground: True" in out
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "pid").read_text()), 0)
+
+
+@needs_proc
+def test_ctrl_z_before_the_attach_of_a_new_session_removes_its_job(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    a, bg, rm = new_actions(ctx, fake, Terminal(), tmp_path)
+
+    def suspended(argv: list[str], cwd: str) -> int:
+        raise attach.Suspended
+
+    a.run = suspended
+    assert a.new(list, ctx.host, str(tmp_path)) == ("cancelled", None)
+    assert rm.calls == [["claude", "rm", bg.sid[:8]]]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_ctrl_z_in_an_action_cancels_it_and_shows_the_list() -> None:
+    found = rows([summary({"state": "held", "host": "laptop"})], {}, set(), "laptop")
+    p = picker(found, Recorder())
+
+    def suspend(sid: str) -> str:
+        assert p.outside
+        p.on_suspend(signal.SIGTSTP, None)
+        return sid
+
+    p.tail = suspend
+    assert p._main(Screen(ord("t"), ord("q"))) == 0  # pyright: ignore[reportPrivateUsage]
+    assert p.status == "cancelled"
+    assert not p.outside
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_the_filter_continues_after_a_signal() -> None:
+    p = picker([], Recorder())
+    screen = Screen(ord("/"), curses.error("no input"), "a", "\n", ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    assert p.text == "a"
