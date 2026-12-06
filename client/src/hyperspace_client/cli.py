@@ -115,7 +115,7 @@ class Exit(Exception):
         self.message = message
 
 
-def _setup_logging(cfg: Config, quiet: bool) -> None:
+def _setup_logging(cfg: Config, stderr: bool) -> None:
     cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     handler = RotatingFileHandler(
         cfg.state_dir / "log", maxBytes=1_000_000, backupCount=2
@@ -125,7 +125,7 @@ def _setup_logging(cfg: Config, quiet: bool) -> None:
     )
     root = logging.getLogger()
     root.addHandler(handler)
-    if not quiet:
+    if stderr:
         stream = logging.StreamHandler(sys.stderr)
         stream.setLevel(logging.WARNING)
         root.addHandler(stream)
@@ -1509,7 +1509,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--quiet",
         action="store_true",
-        help="hook mode: log errors to the state directory and exit 0",
+        help="hook mode: do not ask for a passphrase; log errors to the state "
+        "directory and exit 0 (a launcher with --stay exits non-zero)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1823,15 +1824,20 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     func: Callable[[argparse.Namespace, Config], int] = args.func
-    # A hook must never fail the session, whatever the configuration.
-    quiet = args.quiet or args.command == "hook"
+    # A hook must never fail the session, whatever the configuration, and the
+    # harness shows what a hook writes to stderr.
+    hook = args.command == "hook"
+    quiet = args.quiet or hook
+    # A service manager restarts a launcher with --stay. A non-zero exit and
+    # the error on stderr show it why the launcher stopped.
+    service = args.command == "launcher" and (args.stay or args.runner)
     try:
         cfg = config_mod.load()
         if not quiet:
             cfg.keyring_use = "interactive"
         elif getattr(args, "unlock", False):
             cfg.keyring_use = "once"
-        _setup_logging(cfg, quiet)
+        _setup_logging(cfg, stderr=not hook)
         return func(args, cfg)
     except Exit as exc:
         if exc.message:
@@ -1841,8 +1847,10 @@ def main(argv: list[str] | None = None) -> int:
         message = _error_message(exc)
         if quiet:
             log.warning("%s: %s", type(exc).__name__, message)
-            return 0
-        print(f"hyperspace: {message}", file=sys.stderr)
+            if not service:
+                return 0
+        else:
+            print(f"hyperspace: {message}", file=sys.stderr)
         return 2 if isinstance(exc, ConfigError) else 1
 
 

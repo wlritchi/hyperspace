@@ -648,6 +648,14 @@ resumes it at any time (see the [wake spec](2026-10-28-wake.md)), can run
 `hyperspace launcher --stay` from a systemd user unit or a launchd agent.
 `docs/deploy.md` has examples of both.
 
+The unit runs the launcher with `--quiet`, so that it does not ask for a
+passphrase. A quiet command logs its errors and warnings to the state
+directory and exits 0. It also writes them to stderr, except in
+`hyperspace hook`, because the harness shows what a hook writes. A quiet
+launcher with `--stay` exits non-zero on an error. The service manager then
+shows the failure and the reason, for example an empty token cache, and starts
+the launcher again.
+
 #### The launcher lock
 
 One launcher runs for each host and harness config directory. It holds a lock

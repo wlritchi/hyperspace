@@ -302,13 +302,20 @@ Description=Hyperspace launcher
 
 [Service]
 ExecStart=%h/.local/bin/hyperspace --quiet launcher --stay
-# With no token in the cache yet, the launcher stops; try again later.
+# With no token in the cache yet, the launcher fails; try again later.
 Restart=always
 RestartSec=60
 
 [Install]
 WantedBy=default.target
 ```
+
+The launcher does not read the keyring, so that it never asks for a
+passphrase. It gets the token from the token cache, which any `hyperspace`
+command fills. While the cache is empty, the launcher fails with `no token`,
+and `journalctl --user -u hyperspace-launcher` shows the error. On a host
+where nobody logs in to unlock the keyring, for example a host that you use
+only over SSH, set `token_file` (mode 0600) instead.
 
 ```sh
 systemctl --user enable --now hyperspace-launcher.service

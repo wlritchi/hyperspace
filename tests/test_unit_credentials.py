@@ -305,6 +305,35 @@ def test_a_hook_command_does_not_read_the_keyring(
     assert fake_keyring.reads == 0
 
 
+@pytest.mark.usefixtures("cli_env")
+def test_a_quiet_command_writes_its_error_to_stderr(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(monkeypatch, "--quiet", "launcher", "--if-absent") == 0
+    assert "no token" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_a_quiet_launcher_with_stay_fails_with_no_token(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The service manager restarts it, and shows the failure and the reason.
+    assert run(monkeypatch, "--quiet", "launcher", "--stay") == 2
+    assert "no token" in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_a_hook_does_not_log_to_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Other tests can leave handlers on the root logger, so look only at the
+    # handlers that this call adds.
+    root = logging.getLogger()
+    before = list(root.handlers)
+    assert run(monkeypatch, "hook", stdin="not json") == 0
+    added = [h for h in root.handlers if h not in before]
+    assert added
+    assert all(isinstance(h, logging.FileHandler) for h in added)
+
+
 # --- The kernel keyring -------------------------------------------------------
 
 
