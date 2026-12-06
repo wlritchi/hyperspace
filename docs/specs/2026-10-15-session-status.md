@@ -456,6 +456,11 @@ host):
 1. The session continues its current turn. A hook gives the main agent, not a
    subagent, a notice if the mark came from outside (A3). A prompt that
    reopens the session (U5) drops a notice that the agent did not get yet.
+   With the prompt, the agent gets a notice that the prompt reopened the
+   session, with the note of the mark. The notice tells the agent to mark the
+   session done again when no work remains. Without it, an agent that answers
+   a question after its own mark often does not see that the session is open
+   again.
 2. The UI shows that the session is `done`. It does not close the session.
 3. A foreground session closes when the user closes the UI. Nothing more is
    necessary.

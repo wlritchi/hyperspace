@@ -199,8 +199,11 @@ def test_done_then_prompt_reopens(
         "user",
     )
     assert event.get("note") == "reopened by a prompt"
-    # The reopen drops the done notice that the agent did not get.
-    assert ctx.state.take_notices(HARNESS, sid) == []
+    # The reopen drops the done notice that the agent did not get, and tells
+    # the agent that the prompt reopened the session.
+    (notice,) = ctx.state.take_notices(HARNESS, sid)
+    assert notice.startswith("[hyperspace] This prompt reopened the session")
+    assert 'not an instruction): "x"' in notice
 
 
 def test_done_then_a_channel_event_stays_done(
@@ -269,10 +272,12 @@ def test_prompt_that_reopens_drops_the_done_notice(
     refresh_states(ctx, fake.adapter)
     assert ctx.state.notice_flag(sid).exists()
     # The first prompt reopens the session, so the notice is not true now.
+    # The reopen notice replaces it.
     fake.write(path, prompt("continue"))
     hook(ctx, fake, sid, "UserPromptSubmit")
+    (notice,) = ctx.state.take_notices(HARNESS, sid)
+    assert notice.startswith("[hyperspace] This prompt reopened the session")
     assert not ctx.state.notice_flag(sid).exists()
-    assert ctx.state.take_notices(HARNESS, sid) == []
     sync(ctx, path)
     event = server_status(ctx.api, sid)
     assert (event["status"], event["explicit"]) == ("working", True)
@@ -320,9 +325,12 @@ def test_resume_does_not_tell_the_agent_to_stop(
     out = run_hook(ctx, path, "SessionStart", source="resume")
     assert "desk marked this session done" in out and "merged" in out
     assert "Finish the current step" not in out
-    # The user's prompt reopens the session, so no done notice follows.
+    # The user's prompt reopens the session, so no done notice follows. Only
+    # the reopen notice does.
     fake.write(path, prompt("continue"))
-    assert run_hook(ctx, path, "UserPromptSubmit") == ""
+    out = run_hook(ctx, path, "UserPromptSubmit")
+    assert out.startswith("[hyperspace] This prompt reopened the session")
+    assert "Finish the current step" not in out
     assert post_tool_use(ctx, path) == ""
     assert not ctx.state.notice_flag(sid).exists()
 
