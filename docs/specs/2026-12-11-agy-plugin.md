@@ -315,6 +315,16 @@ the agent to take the note from the text after `/hyperspace:done` in the
 user's request, and to run `hyperspace done --by-user --note '<note>'`, as the
 Claude Code command does.
 
+## Follow-ups from an agy session
+
+`hyperspace launch` with no `--harness` starts a session of the caller's
+harness: `agy` when the CLI finds the current session from
+`ANTIGRAVITY_CONVERSATION_ID`, `claude-code` when it finds it from
+`CLAUDE_CODE_SESSION_ID`, and `claude-code` when there is no current session.
+The CLI uses the rule that it uses to find the current session. `--harness`
+still selects a harness. The followups skill says that a follow-up runs in the
+harness of this session unless the brief needs a different one.
+
 ## Install and update
 
 The launcher's agy driver installs and updates the plugin, so that the plugin
@@ -422,6 +432,6 @@ These were not measured. The implementation checks them first.
 
 ## Open questions
 
-- Which harness does `hyperspace launch` use in an agy session? Today the
-  default is `claude-code` for each caller, and the followups skill does not
-  say.
+- The default of `agy_idle_stop_minutes`. 10 is a placeholder until the spike
+  "agy: prompt cache behavior (spike)" reports. This spec stays a draft until
+  then.
