@@ -85,8 +85,8 @@ CLOSE_WAIT = 300.0
 IDLE_STOP = 120.0
 # The default idle time before the process of a `ready` session, or of a
 # session that waits for a message, stops. It is more than the one hour of
-# the prompt cache of Claude Code, so a later resume costs no more than a
-# continued session.
+# the prompt cache of Claude Code, so that Claude Code has the time to do its
+# own compaction before the cache expires.
 IDLE_STOP_OPEN = 65 * 60.0
 _POLL = 1.0
 # The first message of a session that a runner resumes, by its status.

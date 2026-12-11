@@ -11,6 +11,8 @@ on:
     paths:
       - 'protocol/**'
       - 'client/**'
+      # The agy plugin in the client package links to these skills.
+      - 'plugin/hyperspace/skills/**'
 
 concurrency:
   group: release-packages
@@ -46,7 +48,12 @@ jobs:
           git config user.email "${RELEASE_EMAIL}"
           for PACKAGE in protocol client; do
             PREFIX="${PACKAGE}-v"
-            VERSION="$(sh .forgejo/scripts/next-version.sh "${PREFIX}" "${PACKAGE}/")"
+            PATHS="${PACKAGE}/"
+            # The agy plugin in the client package links to these skills.
+            [ "${PACKAGE}" = client ] && PATHS="client/ plugin/hyperspace/skills/"
+            # Word splitting of PATHS is intended.
+            # shellcheck disable=SC2086
+            VERSION="$(sh .forgejo/scripts/next-version.sh "${PREFIX}" ${PATHS})"
             if [ -z "${VERSION}" ]; then
               echo "${PACKAGE}: no changes."
               continue

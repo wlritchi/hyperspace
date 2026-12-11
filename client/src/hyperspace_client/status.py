@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from hyperspace_client.adapters import LocalSession
+from hyperspace_client.adapters.agy import HARNESS as AGY
+from hyperspace_client.adapters.agy import Agy
 from hyperspace_client.adapters.claude_code import ClaudeCode, Job, event_prompt
 from hyperspace_client.api import ApiError, NotFound, StatusConflict
 from hyperspace_client.state import SessionRecord, State
@@ -238,15 +240,94 @@ def on_hook(
     record = state.session(harness, session_id)
     in_flight = adapter.in_flight() if event == "Stop" else 0
     want = transition(event, payload, _known(record, queued), in_flight)
+    _apply(
+        state,
+        record,
+        queued,
+        want,
+        turn_edge=event in ("Stop", "UserPromptSubmit"),
+        prompt=event == "UserPromptSubmit",
+    )
+
+
+def agy_transition(
+    event: str, payload: dict[str, Any], known: Known, user_prompt: bool
+) -> dict[str, Any] | None:
+    """The status write that an agy hook event causes, or None. The
+    `PreInvocation` event here is the first model call of a turn, and
+    `user_prompt` tells if the user started the turn. See "Transitions" in
+    the agy plugin spec."""
+    current = known.status
+    if event == "PreInvocation":
+        if current == "done":
+            if not user_prompt:
+                # A task, a subagent or a message does not reopen it.
+                return None
+            return _want(
+                "working",
+                note="reopened by a prompt",
+                explicit=True,
+                source_kind="user",
+            )
+        return None if current == "working" else _want("working")
+    if current == "done":
+        return None
+    if event == "PreToolUse":
+        return _want("ready", reason="asked")
+    if event == "PostToolUse":
+        if current == "ready" and known.reason == "asked":
+            return _want("working")
+        return None
+    if event == "Stop":
+        if known.declared is not None:
+            return None if known.explicit else {**known.declared}
+        if payload.get("fullyIdle") is False:
+            return _want("waiting", wake="local", excerpt=True)
+        return _want("ready", reason="idle", excerpt=True)
+    return None
+
+
+def on_agy_hook(
+    state: State,
+    session_id: str,
+    event: str,
+    payload: dict[str, Any],
+    user_prompt: bool = False,
+) -> None:
+    """Queue the status write that an agy hook event causes."""
+    queued = state.wanted_status(AGY, session_id)
+    record = state.session(AGY, session_id)
+    want = agy_transition(event, payload, _known(record, queued), user_prompt)
+    _apply(
+        state,
+        record,
+        queued,
+        want,
+        turn_edge=event in ("Stop", "PreInvocation"),
+        prompt=event == "PreInvocation" and user_prompt,
+    )
+
+
+def _apply(
+    state: State,
+    record: SessionRecord,
+    queued: tuple[dict[str, Any], float] | None,
+    want: dict[str, Any] | None,
+    turn_edge: bool,
+    prompt: bool,
+) -> None:
+    """Queue `want`. `turn_edge` is the start or the end of a turn, and
+    `prompt` a turn start by a prompt of the user."""
+    harness, session_id = record.harness, record.session_id
     # An explicit declaration applies to one turn.
-    if event in ("Stop", "UserPromptSubmit") and record.declared is not None:
+    if turn_edge and record.declared is not None:
         state.set_declared(harness, session_id, None)
     if want is not None:
         # The write is based on what the hook saw, not on what the sync sees
         # when it sends the write later.
         want["base_seq"] = seq(record.status)
         queue(state, harness, session_id, want, queued)
-        if event == "UserPromptSubmit" and want["explicit"]:
+        if prompt and want["explicit"]:
             # The prompt reopens a done session. A done notice that the agent
             # did not get is not true now. The agent often does not see that
             # the prompt reopened the session, so tell it.
@@ -517,7 +598,7 @@ def send_wanted(ctx: Context, session: LocalSession) -> None:
         if not supported(ctx):
             return
         request = {k: v for k, v in body.items() if k not in _QUEUE_KEYS}
-        if body.get(WITH_EXCERPT) and isinstance(ctx.adapter, ClaudeCode):
+        if body.get(WITH_EXCERPT) and isinstance(ctx.adapter, ClaudeCode | Agy):
             excerpt = ctx.adapter.excerpt(session.transcript)
             if excerpt:
                 request["excerpt"] = excerpt

@@ -41,9 +41,10 @@ You set the status only in these cases:
   Monitor or a background task in this process checks for it, `message` if a
   PR notification or a message tells you.
 
-  When you wait for an event, do not use AskUserQuestion, before or after you
-  set `waiting`: it holds the turn open, so wakes and messages cannot arrive.
-  If you need the user, start a follow-up session that asks (see the skill
+  When you wait for an event, do not use a question tool (AskUserQuestion in
+  Claude Code, ask_question in agy), before or after you set `waiting`: it
+  holds the turn open, so wakes and messages cannot arrive. If you need the
+  user, start a follow-up session that asks (see the skill
   hyperspace:followups).
 
 - **You ask the user a question.** Do nothing: the hooks set `ready`.
