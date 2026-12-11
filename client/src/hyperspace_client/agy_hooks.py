@@ -8,8 +8,8 @@ JSON on stdin. See "Hook actions" in the agy plugin spec.
 | SessionStart              | The brief and the notices; start a checkpoint, the launcher if it does not run, and a sweep at most once an hour |
 | PreInvocation, a turn start | The status; at the first turn of the agy process, the brief, the resume check, and the start work of SessionStart; the notices; start a checkpoint |
 | PreInvocation, other calls | The notices (the script runs the CLI only if a notice waits) |
-| PreToolUse, ask_question  | `ready`, reason `asked`                        |
-| PostToolUse, ask_question | `working` after the answer                     |
+| PreToolUse, ask_question  | `ready`, reason `asked`; start a checkpoint    |
+| PostToolUse, ask_question | `working` after the answer; start a checkpoint |
 | Stop                      | The status; start a checkpoint                 |
 
 Only the hooks of the root conversation act. agy runs hooks synchronously,
@@ -173,10 +173,12 @@ class _Hook:
         if self.event == "PreToolUse":
             self._status(state)
             self._turn(state, asked=time.time())
+            self._checkpoint()
             return ""
         if self.event == "PostToolUse":
             self._status(state)
             self._turn(state, asked=None)
+            self._checkpoint()
             return ""
         self._status(state)
         self._turn(

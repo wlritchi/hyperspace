@@ -549,7 +549,9 @@ def test_questions_stop_and_the_turn_record(cfg: Config, tmp_path: Path) -> None
     act(cfg, payload(tmp_path, "PreInvocation", invocationNum=0, initialNumSteps=4))
     ask: dict[str, Any] = {"id": "c1", "name": "ask_question", "args": {}}
     out, started = act(cfg, payload(tmp_path, "PreToolUse", toolCall=ask))
-    assert (out, started) == ("", [])
+    assert out == ""
+    # A sync sends the status now, not at the next tick of the launcher.
+    assert [a[:3] for a in started] == [["--quiet", "sync", "--checkpoint"]]
     assert wanted(cfg)["reason"] == "asked"  # pyright: ignore[reportOptionalSubscript]
     state = State(cfg.state_dir)
     turn = agy_turns.load(state, SID)
@@ -557,10 +559,15 @@ def test_questions_stop_and_the_turn_record(cfg: Config, tmp_path: Path) -> None
     assert turn is not None and turn.running and turn.asked is not None
     # The hook's parent process is the agy process.
     assert turn.of(os.getppid(), process_start(os.getppid()))
-    act(cfg, payload(tmp_path, "PostToolUse", toolCall=ask, result="A1: B"))
+    _, started = act(
+        cfg, payload(tmp_path, "PostToolUse", toolCall=ask, result="A1: B")
+    )
+    assert [a[:3] for a in started] == [["--quiet", "sync", "--checkpoint"]]
     assert wanted(cfg)["status"] == "working"  # pyright: ignore[reportOptionalSubscript]
-    out, _ = act(cfg, payload(tmp_path, "PreToolUse", toolCall={"name": "run_command"}))
-    assert out == ""
+    out, started = act(
+        cfg, payload(tmp_path, "PreToolUse", toolCall={"name": "run_command"})
+    )
+    assert (out, started) == ("", [])
     assert wanted(cfg)["status"] == "working"  # pyright: ignore[reportOptionalSubscript]
     out, started = act(
         cfg,
