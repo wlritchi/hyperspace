@@ -11,11 +11,11 @@ from typing import Any
 
 import pytest
 
+from agy_db_fixture import add_step, make_db
 from hyperspace_client import cli
-from hyperspace_client.adapters.agy import LOG, Agy
+from hyperspace_client.adapters.agy import LOG, Agy, parse_locks
 from hyperspace_client.agy_driver import (
     TMUX_CONF,
-    parse_locks,
     tmux_config,
     unavailable,
 )
@@ -104,8 +104,15 @@ def test_discover_and_files(tmp_path: Path) -> None:
     )
     assert agy.session_for_transcript(log) == session
     assert agy.session_for_transcript(tmp_path / "x.jsonl") is None
-    [f] = agy.files(session, {})
+    # An empty database file gives a row log with an empty schema.
+    [f, rows] = agy.files(session, {})
     assert (f.rel_path, f.kind, f.path) == (LOG, "log", log)
+    assert (rows.rel_path, rows.kind, rows.path) == (
+        "db.jsonl",
+        "log",
+        agy.rows_path(SID),
+    )
+    assert agy.rows_path(SID).is_relative_to(tmp_path / "state-home")
     assert agy.find_transcripts(SID) == [log]
     assert agy.conversation_ids() == {SID, SUB}
 
@@ -290,3 +297,59 @@ def test_current_session_in_agy(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(cli.Exit):
         cli._current()  # pyright: ignore[reportPrivateUsage]
     assert os.environ["ANTIGRAVITY_CONVERSATION_ID"] == "../x"
+
+
+def test_files_of_a_conversation(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    conversation(data, SID, STEPS, db=False)
+    make_db(data / "conversations" / f"{SID}.db", SID, "/w")
+    brain = data / "brain" / SID
+    side = {
+        ".system_generated/steps/2/output.txt": "ok",
+        ".system_generated/steps/x/output.txt": "not a step",
+        ".system_generated/messages/a b.json": "{}",
+        ".system_generated/subagents/" + SUB + ".json": "{}",
+        ".system_generated/tasks/task-1.log": "",
+        ".user_uploaded/pic.png": "png",
+        "scratch/clone.txt": "not backed up",
+        ".system_generated/logs/transcript.jsonl": "a copy",
+        ".system_generated/logs/chunks/transcript_full/00000000.jsonl": "a copy",
+    }
+    for rel, text in side.items():
+        (brain / rel).parent.mkdir(parents=True, exist_ok=True)
+        (brain / rel).write_text(text)
+    agy = Agy(data, state_dir=tmp_path / "state")
+    [session] = agy.discover()
+    files = agy.files(session, {})
+    assert [(f.rel_path, f.kind) for f in files] == [
+        (LOG, "log"),
+        ("db.jsonl", "log"),
+        ("brain/.system_generated/steps/2/output.txt", "blob"),
+        ("brain/.system_generated/messages/a%20b.json", "blob"),
+        (f"brain/.system_generated/subagents/{SUB}.json", "blob"),
+        ("brain/.system_generated/tasks/task-1.log", "blob"),
+        ("brain/.user_uploaded/pic.png", "blob"),
+    ]
+    rows = files[1].path
+    assert rows.is_relative_to(tmp_path / "state")
+    size = rows.stat().st_size
+    stamp = agy.change_stamp(SID)
+    assert agy.files(session, {})[1].path.stat().st_size == size
+    add_step(data / "conversations" / f"{SID}.db", SID, 7)
+    assert agy.change_stamp(SID) != stamp
+    agy.files(session, {})
+    assert rows.stat().st_size > size
+
+
+def test_is_running(tmp_path: Path) -> None:
+    (tmp_path / "presence").mkdir()
+    lock = tmp_path / "presence" / f"{SID}.lock"
+    lock.touch()
+    locks = tmp_path / "locks"
+    locks.write_text(
+        f"1: FLOCK  ADVISORY  WRITE 4242 00:26:{lock.stat().st_ino} 0 EOF\n"
+    )
+    agy = Agy(tmp_path, locks=locks)
+    assert agy.holders() == {4242: {SID}}
+    assert agy.is_running(SID)
+    assert not agy.is_running(SUB)

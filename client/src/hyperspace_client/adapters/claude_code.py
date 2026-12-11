@@ -953,6 +953,41 @@ class ClaudeCode:
     def project_dir(self, workspace: str) -> Path:
         return self.config_dir / "projects" / sanitize_path(workspace)
 
+    # --- Restore -------------------------------------------------------------
+
+    transcript_rel = TRANSCRIPT
+    restores_children = False
+
+    def restore_target(self, session_id: str, workspace: str) -> Path:
+        return self.project_dir(workspace) / f"{session_id}.jsonl"
+
+    def restore_path(self, target: Path, rel_path: str) -> Path | None:
+        return self.local_path(target.with_suffix(""), rel_path)
+
+    @staticmethod
+    def is_tool_result(rel_path: str) -> bool:
+        return rel_path.startswith("tool-results/")
+
+    @staticmethod
+    def is_stub_data(data: bytes) -> bool:
+        return is_stub(data)
+
+    @staticmethod
+    def prepare_restore(
+        session_id: str, workspace: str, files: dict[str, bytes], force: bool
+    ) -> None:
+        return None
+
+    @staticmethod
+    def arrival_paths(target: Path) -> dict[str, str]:
+        return {
+            "target_tool_results": str(target.with_suffix("") / "tool-results") + "/"
+        }
+
+    @staticmethod
+    def resume_argv(session_id: str) -> list[str]:
+        return ["claude", "--resume", session_id]
+
     # --- Files ---------------------------------------------------------------
 
     def files(self, session: LocalSession, metadata: dict[str, Any]) -> list[LocalFile]:

@@ -50,6 +50,8 @@ def no_agy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path / "agy-data"))
     monkeypatch.setenv("HYPERSPACE_AGY", "hyperspace-test-no-agy")
     monkeypatch.setenv("HYPERSPACE_TMUX_SOCKET", f"hyperspace-test-{os.getpid()}")
+    # The agy adapter writes its row logs in the client state directory.
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state-home"))
 
 
 @pytest.fixture(autouse=True)

@@ -79,3 +79,69 @@ class Adapter(Protocol):
         """True if the transcript holds no conversation, only records that
         name it. The client does not start the backup of such a session."""
         ...
+
+
+class RestoreRefused(Exception):
+    """A restore that must stop before it changes local files. The message
+    tells the user what to do."""
+
+
+class HarnessRestore(Protocol):
+    """The part of a restore that only the adapter knows, for example a
+    file that it makes from the restored files. The restore calls `commit`
+    after it writes the files and before it takes the lease, `rollback` if
+    the lease request fails, and `done` after the lease request succeeds."""
+
+    def commit(self) -> None: ...
+
+    def rollback(self) -> None: ...
+
+    def done(self) -> None: ...
+
+
+class Restorer(Adapter, Protocol):
+    """An adapter that can restore and resume a session."""
+
+    # The session file path of the main log.
+    transcript_rel: str
+    # True if a restore of a session also restores its child sessions.
+    restores_children: bool
+
+    def is_running(self, session_id: str) -> bool: ...
+
+    def find_transcripts(self, session_id: str) -> list[Path]:
+        """The resumable local copies of the main log."""
+        ...
+
+    def restore_target(self, session_id: str, workspace: str) -> Path:
+        """The local path of the main log after a restore into `workspace`."""
+        ...
+
+    def restore_path(self, target: Path, rel_path: str) -> Path | None:
+        """The local path of a session file, for a session whose main log is
+        at `target`. None for a file that the adapter does not restore. The
+        path comes from the server: the adapter checks it."""
+        ...
+
+    def is_tool_result(self, rel_path: str) -> bool:
+        """True for a file that `restore --no-tool-results` skips."""
+        ...
+
+    def is_stub_data(self, data: bytes) -> bool:
+        """True if the main log holds no conversation (see `is_stub`)."""
+        ...
+
+    def prepare_restore(
+        self, session_id: str, workspace: str, files: dict[str, bytes], force: bool
+    ) -> HarnessRestore | None:
+        """Prepare the adapter's part of a restore, from the downloaded
+        files. Raise `RestoreRefused` to stop the restore."""
+        ...
+
+    def arrival_paths(self, target: Path) -> dict[str, str]:
+        """The local paths that the arrival record holds for the notice."""
+        ...
+
+    def resume_argv(self, session_id: str) -> list[str]:
+        """The command that resumes the session in its workspace."""
+        ...

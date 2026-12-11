@@ -151,9 +151,9 @@ The adapter backs up a db as a log of its rows, not as a copy of its file.
   list, it opens the db read-only, reads all tables in one read transaction,
   and compares each row with the hash that it recorded for that key. It
   appends a `put` for each new or changed row and a `del` for each key that is
-  gone, then records the new hashes in the state database. If the hashes are
-  lost, it reads them again from the local `db.jsonl`. It reads the db only
-  when the db or its WAL changed size or mtime since the last read.
+  gone, then records the new hashes in a file next to `db.jsonl`. If the
+  hashes are lost, it reads them again from the local `db.jsonl`. It reads the
+  db only when the db or its WAL changed size or mtime since the last read.
 - **Order.** The file list gives `transcript_full.jsonl` first and `db.jsonl`
   after it. Thus the backup of the db is as new as the backup of the log, or
   newer. A restore can then give a log that lacks the last steps of the db.
@@ -188,16 +188,20 @@ grows past the body limit becomes a log, as the main spec says.
 Part 1 makes each agy subagent a child session (`links.parent`). The child
 sessions of an agy session move with it:
 
-- A restore of an agy session restores its child sessions too, recursively, in
-  the same target workspace. A child that is conflicted, or whose lease a
-  different host holds, stops the restore before any local change, as for the
-  session itself. `--force` and `--steal` apply to the children too.
+- After a restore of an agy session, the client restores each child session
+  that has no local copy (the `parent=` filter of the session list), with the
+  same options and in the same target workspace, and then the children of that
+  child. Each child is a separate restore, with its own lease request. A child
+  that fails (for example, it is conflicted, or a different host holds its
+  lease) does not stop the other children, and does not undo the restore of
+  the parent. The restore names the children that it restored and those that
+  failed.
 - A teleport (send) of an agy session surrenders the leases of its children
   too.
-- `hyperspace restore` and `teleport` of a child session stop, and name the
-  root session.
-- `restore --held` restores only root sessions, and each restore brings its
-  children.
+- A child session can also be restored alone.
+- `restore --held` brings the children of each session that it restores. A
+  held child that has no local copy, and whose parent the host does not
+  restore, is restored alone.
 
 ## Restore
 
@@ -220,8 +224,9 @@ spec. The steps that are specific to agy:
    `trajectory_metadata_blob`, in the new db only. It first checks that field
    6 is the session id. If the check fails (a different agy format), the
    restore stops and says that it can restore the session only in its recorded
-   workspace. The server bytes do not change; this is the same rule as the use
-   of the start directory by Claude Code.
+   workspace. A db that records no workspace does not change: agy then uses
+   its start directory. The server bytes do not change; this is the same rule
+   as the use of the start directory by Claude Code.
 5. **The other files.** The log and the blobs, with the server bytes, into
    `brain/<id>/`. The local `db.jsonl` with its cursor, and the row hashes.
 6. **Project.** If `~/.gemini/config/projects/default-cli-project.json` does

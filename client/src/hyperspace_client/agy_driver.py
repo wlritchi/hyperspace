@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
 import subprocess
 import time
@@ -32,6 +31,7 @@ from hyperspace_client.launcher import (
     FOREIGN_LAUNCH,
     MAX_RESUMES,
     MAX_SESSIONS,
+    RESTORE_RETRY_MAX,
     RESUME_WINDOW,
     DirectLaunch,
     needs_process,
@@ -40,6 +40,7 @@ from hyperspace_client.launcher import (
 )
 from hyperspace_client.status import printable
 from hyperspace_client.sync import Context, Syncer
+from hyperspace_client.teleport import restore_held
 from hyperspace_protocol import (
     CAP_LAUNCH,
     CAP_WAKE,
@@ -75,25 +76,6 @@ TRUST_PROMPT = "Do you trust the contents of this project?"
 _NOT_INHERITED = ("TMUX", "TMUX_PANE", "CLAUDE_CODE_MESSAGING_SOCKET")
 # The lines of the pane that a failure logs.
 _LOG_LINES = 5
-# A line of /proc/locks for a held lock:
-# "34: FLOCK  ADVISORY  WRITE 280489 00:26:35226332 0 EOF". A blocked request
-# has "->" after the number, and is not a held lock.
-_LOCK_LINE = re.compile(
-    r"^\d+:\s+FLOCK\s+\S+\s+\S+\s+(\d+)\s+[0-9a-f]+:[0-9a-f]+:(\d+)\s"
-)
-
-
-def parse_locks(text: str) -> dict[int, set[int]]:
-    """The pids that hold a `flock`, by inode. A lock does not give the
-    device of the stat of its file: on btrfs, `/proc/locks` gives the device
-    of the file system and `stat` the device of the subvolume. Thus only the
-    inode identifies a file."""
-    out: dict[int, set[int]] = {}
-    for line in text.splitlines():
-        found = _LOCK_LINE.match(line)
-        if found is not None:
-            out.setdefault(int(found.group(2)), set()).add(int(found.group(1)))
-    return out
 
 
 def unavailable(
@@ -254,12 +236,11 @@ class AgyDriver:
     workspace: str = ""
     # True if the client configuration excludes a workspace from backups.
     excluded: Callable[[str], bool] = lambda _: False
-    locks: Path = Path("/proc/locks")
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
-    # Session id to (size, mtime) of its log at the last sync.
-    _seen: dict[str, tuple[int, int]] = field(
-        default_factory=dict[str, tuple[int, int]]
+    # Session id to the change stamp of its files at the last sync.
+    _seen: dict[str, tuple[int, ...]] = field(
+        default_factory=dict[str, tuple[int, ...]]
     )
     # The sessions that a process of the driver ran at the last tick.
     _managed: set[str] = field(default_factory=set[str])
@@ -267,6 +248,10 @@ class AgyDriver:
     _limited: set[str] = field(default_factory=set[str])
     _exists_logged: set[str] = field(default_factory=set[str])
     _capped: bool = False
+    # With `resume_held`: the time of the next restore of the held
+    # sessions, or None after a restore with no failure.
+    _restore_at: float | None = float("-inf")
+    _restore_wait: float = 0.0
 
     harness = HARNESS
 
@@ -287,27 +272,7 @@ class AgyDriver:
 
     def _held(self) -> dict[int, set[str]]:
         """The conversations whose presence lock each pid holds."""
-        try:
-            locks = parse_locks(self.locks.read_text())
-        except OSError as exc:
-            log.warning("agy: %s: %s", self.locks, exc)
-            return {}
-        held: dict[int, set[str]] = {}
-        presence = self.adapter.presence_dir
-        try:
-            entries = list(os.scandir(presence))
-        except OSError:
-            return held
-        for entry in entries:
-            if not entry.name.endswith(".lock"):
-                continue
-            try:
-                inode = entry.inode()
-            except OSError:
-                continue
-            for pid in locks.get(inode, ()):
-                held.setdefault(pid, set()).add(entry.name.removesuffix(".lock"))
-        return held
+        return self.adapter.holders()
 
     def live(self) -> dict[str, Live]:
         """The conversations that a process on this host has open."""
@@ -329,16 +294,14 @@ class AgyDriver:
     # --- Sync --------------------------------------------------------------------
 
     def sync_changed(self, also: set[str] | None = None) -> int:
-        """Sync each session whose log changed since its last sync, and the
-        sessions in `also`. Return the number of syncs."""
+        """Sync each session whose log or database changed since its last
+        sync, and the sessions in `also`. Return the number of syncs."""
         count = 0
         for session in self.adapter.discover():
-            try:
-                st = session.transcript.stat()
-            except OSError:
-                continue
-            stamp = (st.st_size, st.st_mtime_ns)
             sid = session.session_id
+            stamp = self.adapter.change_stamp(sid)
+            if stamp[:2] == (-1, -1):
+                continue
             if self._seen.get(sid) == stamp and sid not in (also or ()):
                 continue
             try:
@@ -422,6 +385,8 @@ class AgyDriver:
             # sync.
             self.heartbeat(live, wakes, launches)
             self.sync_changed(exited)
+            if self.resume_held:
+                self.restore()
             if self.resume_held or wakes:
                 self.resume_needed(found)
             if launches:
@@ -431,6 +396,26 @@ class AgyDriver:
         except (ApiError, httpx.HTTPError, OSError) as exc:
             log.warning("agy: %s: %s", type(exc).__name__, exc)
         return live
+
+    def restore(self) -> None:
+        """With `--resume-held`: restore the held agy sessions that have no
+        local conversation, at the first tick. After a failure, try again at
+        later ticks with a doubling wait, as the Claude Code launcher does."""
+        if self._restore_at is None or self.clock() < self._restore_at:
+            return
+        try:
+            result = restore_held(self.context(), self.adapter, self.workspace)
+        except (ApiError, httpx.HTTPError, OSError) as exc:
+            log.warning("agy: restore of held sessions: %s", exc)
+        else:
+            log.info("agy: restored %d held sessions", result.restored)
+            if not result.failed:
+                self._restore_at = None
+                return
+        wait = max(self._restore_wait * 2, self.interval)
+        self._restore_wait = min(wait, RESTORE_RETRY_MAX)
+        self._restore_at = self.clock() + self._restore_wait
+        log.info("agy: restore again in %d s", self._restore_wait)
 
     def resume_needed(self, found: Mapping[str, Live]) -> None:
         filters: dict[str, str | list[str]] = (

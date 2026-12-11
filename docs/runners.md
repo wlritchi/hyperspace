@@ -62,9 +62,13 @@ and the [launcher options spec](specs/2026-12-02-launcher-options.md).
 makes it act on launches. `--resume-held` makes it restore and resume the
 sessions whose lease the runner holds. If the image has `agy` and `tmux`, the
 launcher also runs agy sessions (see the
-[agy sessions spec](specs/2026-12-11-agy-sessions.md)). Hyperspace does not
-restore agy sessions, so `~/.gemini/antigravity-cli` must be on the persistent
-volume, or the runner loses its agy conversations when the pod restarts. The
+[agy sessions spec](specs/2026-12-11-agy-sessions.md)). It restores held agy
+sessions too (see the [agy restore spec](specs/2026-12-11-agy-restore.md)), so
+the conversations in `~/.gemini/antigravity-cli` come back after a restart.
+The runner's setup must still give agy its login and trust its workspace: add
+the workspace to `trustedWorkspaces` in
+`~/.gemini/antigravity-cli/settings.json`. Hyperspace never changes that file,
+and agy does not resume a session in a workspace that it does not trust. The
 launcher:
 
 1. Registers the host. If the server or the proxy is not available, it waits

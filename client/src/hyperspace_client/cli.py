@@ -7,6 +7,7 @@ import getpass
 import json
 import logging
 import os
+import shlex
 import shutil
 import sys
 import time
@@ -30,7 +31,7 @@ from hyperspace_client import (
     reach,
 )
 from hyperspace_client import config as config_mod
-from hyperspace_client.adapters import LocalSession
+from hyperspace_client.adapters import LocalSession, Restorer
 from hyperspace_client.adapters.agy import HARNESS as AGY
 from hyperspace_client.adapters.agy import LOG as AGY_LOG
 from hyperspace_client.adapters.agy import SESSION_ENV as AGY_SESSION_ENV
@@ -154,7 +155,12 @@ def _context(cfg: Config, state: State) -> Context:
 def _agy_context(cfg: Config, ctx: Context) -> Context:
     """The context of the agy adapter, with the API and the state of
     `ctx`."""
-    return Context(ctx.api, ctx.state, Agy(agy=cfg.agy_bin), ctx.host)
+    return Context(
+        ctx.api,
+        ctx.state,
+        Agy(agy=cfg.agy_bin, state_dir=cfg.state_dir),
+        ctx.host,
+    )
 
 
 def _agy_driver(cfg: Config, ctx: Context, **options: Any) -> agy_driver.AgyDriver:
@@ -1699,19 +1705,26 @@ def cmd_teleport(args: argparse.Namespace, cfg: Config) -> int:
     return _with_context(cfg, run)
 
 
-def _exec_resume(session_id: str, workspace: str) -> None:
+def _exec_resume(argv: list[str], workspace: str) -> None:
     os.chdir(workspace)
-    os.execvp("claude", ["claude", "--resume", session_id])
+    os.execvp(argv[0], argv)
+
+
+def _restorer(cfg: Config, ctx: Context, harness: str) -> Restorer:
+    if harness == AGY:
+        return cast(Agy, _agy_context(cfg, ctx).adapter)
+    return ClaudeCode()
 
 
 def cmd_restore(args: argparse.Namespace, cfg: Config) -> int:
     workspace = str(Path(args.cwd or os.getcwd()).resolve())
 
-    def run(ctx: Context, adapter: ClaudeCode) -> int:
+    def run(ctx: Context, _: ClaudeCode) -> int:
         if args.held:
-            return _restore_held(ctx, adapter, workspace)
+            return _restore_all_held(cfg, ctx, workspace)
         if args.session is None:
             raise Exit(2, "restore needs a session id, or --held")
+        adapter = _restorer(cfg, ctx, harness_of(ctx.api, args.session))
         result = restore(
             ctx,
             adapter,
@@ -1727,16 +1740,32 @@ def cmd_restore(args: argparse.Namespace, cfg: Config) -> int:
         )
         if result.skipped:
             print(f"skipped: {', '.join(result.skipped)}")
+        if result.children:
+            print(f"restored child sessions: {', '.join(result.children)}")
+        for failed in result.failed_children:
+            print(f"child session not restored: {failed}")
+        argv = adapter.resume_argv(result.session_id)
         if args.resume:
-            _exec_resume(result.session_id, workspace)
-        print(f"next: cd {workspace} && claude --resume {result.session_id}")
+            _exec_resume(argv, workspace)
+        print(f"next: cd {workspace} && {shlex.join(argv)}")
         return 0
 
     return _with_context(cfg, run)
 
 
-def _restore_held(ctx: Context, adapter: ClaudeCode, workspace: str) -> int:
-    print(f"restored {restore_held(ctx, adapter, workspace).restored} sessions")
+def _restore_all_held(cfg: Config, ctx: Context, workspace: str) -> int:
+    """Restore the held sessions of each harness that the configuration
+    permits."""
+    allowed = cfg.harnesses if cfg.harnesses is not None else list(HARNESSES)
+    for harness in HARNESSES:
+        if harness in allowed:
+            _restore_held(ctx, _restorer(cfg, ctx, harness), workspace)
+    return 0
+
+
+def _restore_held(ctx: Context, adapter: Restorer, workspace: str) -> int:
+    result = restore_held(ctx, adapter, workspace)
+    print(f"restored {result.restored} {adapter.harness} sessions")
     return 0
 
 
@@ -1746,9 +1775,10 @@ def cmd_fork(args: argparse.Namespace, cfg: Config) -> int:
     def run(ctx: Context, adapter: ClaudeCode) -> int:
         result = fork(ctx, adapter, args.session, workspace, args.branch)
         print(f"forked {result.old_id} ({result.generation}) as {result.new_id}")
+        argv = adapter.resume_argv(result.new_id)
         if args.resume:
-            _exec_resume(result.new_id, workspace)
-        print(f"next: cd {workspace} && claude --resume {result.new_id}")
+            _exec_resume(argv, workspace)
+        print(f"next: cd {workspace} && {shlex.join(argv)}")
         return 0
 
     return _with_context(cfg, run)
@@ -2010,7 +2040,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("session", nargs="?")
     p.add_argument("--cwd", help="the workspace (default: the current directory)")
-    p.add_argument("--resume", action="store_true", help="then run claude --resume")
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="then resume the session (claude --resume, or agy --conversation)",
+    )
     p.add_argument(
         "--held",
         action="store_true",

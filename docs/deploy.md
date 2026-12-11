@@ -392,6 +392,15 @@ Claude Code login is. To keep the launcher away from agy, set
 `hyperspace launcher --harness <name>` limits one launcher. The launcher that
 the SessionStart hook starts runs only Claude Code sessions.
 
+The backup of an agy session also holds its conversation database, as a log of
+its rows (`db.jsonl`, kept in the client state directory), and its side files.
+Thus `hyperspace restore <sid>` restores an agy session on a different host or
+in a different workspace, with its subagents' conversations, and prints the
+`agy --conversation <sid>` command that resumes it (see the
+[agy restore spec](specs/2026-12-11-agy-restore.md)). An agy session that a
+client older than this backed up has no database in its backup, and its
+restore stops until a newer client on its host syncs it.
+
 If `config.toml` has `host_kind`, delete it: the client has no host kind (see
 the [launcher options spec](specs/2026-12-02-launcher-options.md)), and the
 launcher logs a warning at its start. If `config.toml` has `launcher_env` or

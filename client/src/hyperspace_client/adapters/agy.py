@@ -8,21 +8,59 @@ its end (G-2 in the spec).
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
 import subprocess
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from hyperspace_client.adapters import LocalFile, LocalSession
+from hyperspace_client.adapters import (
+    LocalFile,
+    LocalSession,
+    RestoreRefused,
+    agy_db,
+    decode_segment,
+    encode_segment,
+)
+from hyperspace_client.adapters.agy_db import RowLog
+
+log = logging.getLogger("hyperspace")
 
 HARNESS = "agy"
 FLAVOR = "agy"
 LOG = "transcript_full.jsonl"
+# The row log of the conversation database (see "The row log" in the agy
+# restore spec). The adapter writes it in the client state directory.
+ROWS = "db.jsonl"
+# The files of `brain/<id>/` that the adapter backs up as blobs, by their
+# path in that directory (R-11). Not `scratch/`, the chunks of the log, or
+# `transcript.jsonl` (a copy of the log with cut fields).
+BRAIN = "brain"
+_SIDE_DIRS = (
+    (".system_generated", "messages"),
+    (".system_generated", "subagents"),
+    (".system_generated", "tasks"),
+    (".user_uploaded",),
+)
+_STEPS = (".system_generated", "steps")
+_OUTPUT = "output.txt"
+# agy reads the project of a conversation from this directory next to the
+# data directory (R-8). A new data directory has no such file until agy
+# makes a new conversation; this is the content that agy 1.5.22 writes.
+_PROJECTS = ("config", "projects")
+DEFAULT_PROJECT = "default-cli-project"
+_DEFAULT_PROJECT_JSON = (
+    b'{\n  "id":  "default-cli-project",\n  "name":  "CLI Project",\n'
+    b'  "projectResources":  {}\n}'
+)
+SURRENDERED = ".hyperspace-surrendered-"
 # agy sets this in the environment of the agent's shells (G-6). It is also
 # the agy option of the data directory.
 DATA_ENV = "ANTIGRAVITY_APP_DATA_DIR"
@@ -44,10 +82,43 @@ _RESPONSE = "PLANNER_RESPONSE"
 # other elements (for example the local time) after it.
 _REQUEST = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.DOTALL)
 
+# A line of /proc/locks for a held lock:
+# "34: FLOCK  ADVISORY  WRITE 280489 00:26:35226332 0 EOF". A blocked request
+# has "->" after the number, and is not a held lock.
+_LOCK_LINE = re.compile(
+    r"^\d+:\s+FLOCK\s+\S+\s+\S+\s+(\d+)\s+[0-9a-f]+:[0-9a-f]+:(\d+)\s"
+)
+
+
+def parse_locks(text: str) -> dict[int, set[int]]:
+    """The pids that hold a `flock`, by inode. A lock does not give the
+    device of the stat of its file: on btrfs, `/proc/locks` gives the device
+    of the file system and `stat` the device of the subvolume. Thus only the
+    inode identifies a file."""
+    out: dict[int, set[int]] = {}
+    for line in text.splitlines():
+        found = _LOCK_LINE.match(line)
+        if found is not None:
+            out.setdefault(int(found.group(2)), set()).add(int(found.group(1)))
+    return out
+
+
+def default_state_dir() -> Path:
+    value = os.environ.get("XDG_STATE_HOME")
+    base = Path(value) if value else Path.home() / ".local" / "state"
+    return base / "hyperspace"
+
 
 def default_data_dir() -> Path:
     value = os.environ.get(DATA_ENV)
     return Path(value) if value else Path.home() / ".gemini" / "antigravity-cli"
+
+
+def _children(path: Path) -> list[Path]:
+    try:
+        return sorted(path.iterdir())
+    except OSError:
+        return []
 
 
 def _steps(data: bytes) -> list[dict[str, Any]]:
@@ -111,9 +182,17 @@ class Agy:
     harness = HARNESS
     flavor = FLAVOR
 
-    def __init__(self, data_dir: Path | None = None, agy: str = "agy") -> None:
+    def __init__(
+        self,
+        data_dir: Path | None = None,
+        agy: str = "agy",
+        state_dir: Path | None = None,
+        locks: Path = Path("/proc/locks"),
+    ) -> None:
         self.data_dir = data_dir or default_data_dir()
         self.agy = agy
+        self.state_dir = state_dir or default_state_dir()
+        self.locks = locks
         self._version: str | None = None
         self._version_read = False
         self._metadata: tuple[tuple[int, int], dict[str, Any]] | None = None
@@ -133,6 +212,61 @@ class Agy:
 
     def brain_dir(self, session_id: str) -> Path:
         return self.data_dir / "brain" / session_id
+
+    def db_path(self, session_id: str) -> Path:
+        return self.data_dir / "conversations" / f"{session_id}.db"
+
+    def rows_path(self, session_id: str) -> Path:
+        """The local row log: in the client state directory, for each data
+        directory, never in the data directory."""
+        source = hashlib.sha256(str(self.data_dir.resolve()).encode()).hexdigest()
+        return self.state_dir / "agy" / source[:16] / session_id / ROWS
+
+    def row_log(self, session_id: str) -> RowLog:
+        return RowLog(self.db_path(session_id), self.rows_path(session_id))
+
+    def change_stamp(self, session_id: str) -> tuple[int, ...]:
+        """Sizes and mtimes of the log, the database and its WAL: a change
+        of one of them needs a sync."""
+        out: list[int] = []
+        db = self.db_path(session_id)
+        for path in (self.log_path(session_id), db, Path(f"{db}-wal")):
+            try:
+                st = path.stat()
+            except OSError:
+                out += [-1, -1]
+                continue
+            out += [st.st_size, st.st_mtime_ns]
+        return tuple(out)
+
+    # --- Liveness (G-4) ------------------------------------------------------------
+
+    def holders(self) -> dict[int, set[str]]:
+        """The conversations whose presence lock each pid holds."""
+        try:
+            locks = parse_locks(self.locks.read_text())
+        except OSError as exc:
+            log.warning("agy: %s: %s", self.locks, exc)
+            return {}
+        held: dict[int, set[str]] = {}
+        try:
+            entries = list(os.scandir(self.presence_dir))
+        except OSError:
+            return held
+        for entry in entries:
+            if not entry.name.endswith(".lock"):
+                continue
+            try:
+                inode = entry.inode()
+            except OSError:
+                continue
+            for pid in locks.get(inode, ()):
+                held.setdefault(pid, set()).add(entry.name.removesuffix(".lock"))
+        return held
+
+    def is_running(self, session_id: str) -> bool:
+        """True if a process on this host has the conversation open."""
+        return any(session_id in sids for sids in self.holders().values())
 
     # --- Discovery -----------------------------------------------------------
 
@@ -170,8 +304,10 @@ class Agy:
         return LocalSession(HARNESS, sid, path)
 
     def find_transcripts(self, session_id: str) -> list[Path]:
+        """The log of the conversation, if agy can resume it here: a log
+        with no database (G-15) is not a resumable copy."""
         path = self.log_path(session_id)
-        return [path] if _ID.fullmatch(session_id) and path.is_file() else []
+        return [path] if path.is_file() and self.has_conversation(session_id) else []
 
     # --- Conversation metadata (G-8) -------------------------------------------
 
@@ -343,7 +479,40 @@ class Agy:
     # --- Files and content -------------------------------------------------------
 
     def files(self, session: LocalSession, metadata: dict[str, Any]) -> list[LocalFile]:
-        return [LocalFile(LOG, "log", session.transcript)]
+        """The log, then the row log (so that the backup of the database is
+        not older than the backup of the log), then the side files. The row
+        log gets the changes of the database first."""
+        sid = session.session_id
+        out = [LocalFile(LOG, "log", session.transcript)]
+        if self.has_conversation(sid):
+            rows = self.row_log(sid)
+            try:
+                rows.update()
+            except sqlite3.Error as exc:
+                log.warning("%s: row log: %s", sid, exc)
+            if rows.log.exists():
+                out.append(LocalFile(ROWS, "log", rows.log))
+        out += self._side_files(sid)
+        return out
+
+    def _side_files(self, session_id: str) -> list[LocalFile]:
+        brain = self.brain_dir(session_id)
+        out: list[LocalFile] = []
+        steps = brain.joinpath(*_STEPS)
+        for path in _children(steps):
+            output = path / _OUTPUT
+            if path.name.isdigit() and output.is_file() and not output.is_symlink():
+                out.append(self._side(brain, output))
+        for parts in _SIDE_DIRS:
+            for path in _children(brain.joinpath(*parts)):
+                if path.is_file() and not path.is_symlink():
+                    out.append(self._side(brain, path))
+        return out
+
+    @staticmethod
+    def _side(brain: Path, path: Path) -> LocalFile:
+        rel = "/".join(encode_segment(p) for p in path.relative_to(brain).parts)
+        return LocalFile(f"{BRAIN}/{rel}", "blob", path)
 
     def commit_boundary(self, rel_path: str, data: bytes) -> int:
         return data.rfind(b"\n") + 1
@@ -388,6 +557,106 @@ class Agy:
     def is_stub(self, session: LocalSession) -> bool:
         return False
 
+    # --- Restore ------------------------------------------------------------------
+
+    transcript_rel = LOG
+    restores_children = True
+
+    def restore_target(self, session_id: str, workspace: str) -> Path:
+        return self.log_path(session_id)
+
+    def restore_path(self, target: Path, rel_path: str) -> Path | None:
+        sid = target.parts[-4]
+        parts = [decode_segment(p) for p in rel_path.split("/")]
+        if any(p in ("", ".", "..") or "/" in p or "\x00" in p for p in parts):
+            return None
+        if rel_path == LOG:
+            return target
+        if rel_path == ROWS:
+            return self.rows_path(sid)
+        if parts[0] != BRAIN or len(parts) < 3:
+            return None
+        inner = tuple(parts[1:])
+        allowed = (
+            inner[:2] == _STEPS and len(inner) == 4 and inner[3] == _OUTPUT
+        ) or any(inner[: len(d)] == d and len(inner) == len(d) + 1 for d in _SIDE_DIRS)
+        if not allowed:
+            return None
+        brain = self.brain_dir(sid)
+        path = brain.joinpath(*inner)
+        if not path.resolve().is_relative_to(brain.resolve()):
+            return None
+        return path
+
+    @staticmethod
+    def is_tool_result(rel_path: str) -> bool:
+        return rel_path.startswith(f"{BRAIN}/{'/'.join(_STEPS)}/")
+
+    @staticmethod
+    def is_stub_data(data: bytes) -> bool:
+        return False
+
+    def prepare_restore(
+        self, session_id: str, workspace: str, files: dict[str, bytes], force: bool
+    ) -> AgyRestore:
+        """Build the conversation database from the row log, in the target
+        workspace (R-5, R-7)."""
+        data = files.get(ROWS)
+        if data is None:
+            raise RestoreRefused(
+                "the backup has no conversation database (db.jsonl): a client"
+                " older than the agy restore backed it up. Sync it on its host"
+                " with a newer client first"
+            )
+        snap = agy_db.replay(data)
+        if not snap.schema.get("sql"):
+            raise RestoreRefused("the backup of the conversation database is empty")
+        uri = Path(workspace).as_uri()
+        recorded = agy_db.workspace_uri(snap)
+        if recorded not in (None, uri) and not agy_db.set_workspace(
+            snap, session_id, uri
+        ):
+            raise RestoreRefused(
+                f"cannot change the workspace of {session_id}: its database has an"
+                f" unknown format. Restore it in its own workspace, {recorded}"
+            )
+        db = self.db_path(session_id)
+        if db.exists():
+            try:
+                local = agy_db.read(db)
+            except sqlite3.Error:
+                local = None
+            if local is not None and agy_db.same(local, snap):
+                return AgyRestore(self, session_id, data, None, False, snap)
+            if not force:
+                raise RestoreRefused(
+                    f"a different copy of the conversation is in {db}. Use --force"
+                    " to move it aside"
+                )
+        db.parent.mkdir(parents=True, exist_ok=True)
+        tmp = db.with_name(f".{session_id}.hyperspace-{time.time_ns()}")
+        try:
+            agy_db.write(snap, tmp)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return AgyRestore(self, session_id, data, tmp, db.exists(), snap)
+
+    def project_file(self, snap: agy_db.Snapshot) -> Path | None:
+        """The default project file, if the conversation names that project
+        and the file does not exist."""
+        if agy_db.project(snap) != DEFAULT_PROJECT:
+            return None
+        path = self.data_dir.parent.joinpath(*_PROJECTS, f"{DEFAULT_PROJECT}.json")
+        return None if path.exists() else path
+
+    @staticmethod
+    def arrival_paths(target: Path) -> dict[str, str]:
+        return {}
+
+    def resume_argv(self, session_id: str) -> list[str]:
+        return [self.agy, "--conversation", session_id]
+
     # --- Tail ----------------------------------------------------------------------
 
     @staticmethod
@@ -414,3 +683,50 @@ class Agy:
     @staticmethod
     def prompts(data: bytes) -> int:
         return sum(1 for s in _steps(data) if s.get("type") == _PROMPT)
+
+
+@dataclass
+class AgyRestore:
+    """The database of a restore. `tmp` is the new database, or None if the
+    local database already has the same rows. `replaces` is True if a local
+    database is there; a restore with `--force` moves it aside."""
+
+    agy: Agy
+    session_id: str
+    rows: bytes
+    tmp: Path | None
+    replaces: bool
+    snap: agy_db.Snapshot
+    _moved: list[tuple[Path, Path]] = field(default_factory=list[tuple[Path, Path]])
+    _made: list[Path] = field(default_factory=list[Path])
+
+    def commit(self) -> None:
+        db = self.agy.db_path(self.session_id)
+        if self.tmp is not None:
+            if self.replaces:
+                stamp = time.time_ns()
+                for suffix in ("", "-wal", "-shm"):
+                    old = Path(f"{db}{suffix}")
+                    if old.exists():
+                        aside = old.with_name(f"{old.name}{SURRENDERED}{stamp}")
+                        os.rename(old, aside)
+                        self._moved.append((old, aside))
+            os.replace(self.tmp, db)
+            self.tmp = None
+            self._made.append(db)
+        project = self.agy.project_file(self.snap)
+        if project is not None:
+            project.parent.mkdir(parents=True, exist_ok=True)
+            project.write_bytes(_DEFAULT_PROJECT_JSON)
+            self._made.append(project)
+
+    def rollback(self) -> None:
+        if self.tmp is not None:
+            self.tmp.unlink(missing_ok=True)
+        for path in reversed(self._made):
+            path.unlink(missing_ok=True)
+        for old, aside in reversed(self._moved):
+            os.replace(aside, old)
+
+    def done(self) -> None:
+        self.agy.row_log(self.session_id).adopt(self.rows)

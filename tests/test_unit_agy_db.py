@@ -1,0 +1,177 @@
+# vim: filetype=python
+"""The row log of an agy conversation database (see "The row log" in the
+agy restore spec): updates, deletes, schema changes, compaction, lost
+hashes, the replay, and the workspace edit."""
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from agy_db_fixture import add_step, ld, make_db, rewind
+from hyperspace_client.adapters import agy_db
+from hyperspace_client.adapters.agy_db import RowLog
+
+SID = "4444bddc-7a7d-4e46-babf-0af101212e59"
+
+
+def records(log: Path) -> list[dict[str, object]]:
+    return [json.loads(line) for line in log.read_bytes().splitlines()]
+
+
+def test_log_follows_the_database(tmp_path: Path) -> None:
+    db = tmp_path / "conversations" / f"{SID}.db"
+    make_db(db, SID, "/w/one")
+    rows = RowLog(db, tmp_path / "state" / "db.jsonl")
+    assert rows.update()
+    first = records(rows.log)
+    assert first[0]["op"] == "schema"
+    assert first[0]["user_version"] == 1
+    assert first[0]["page_size"] == 32768
+    assert {r["op"] for r in first[1:]} == {"put"}
+    # No change: no read, no record.
+    assert not rows.update()
+    size = rows.log.stat().st_size
+    add_step(db, SID, 2)
+    assert rows.update()
+    new = records(rows.log)[len(first) :]
+    # The new step and the changed generation row only.
+    assert sorted((r["table"], r["key"]) for r in new) == [
+        ("gen_metadata", 0),
+        ("steps", 2),
+    ]
+    assert rows.log.read_bytes()[:size] == b"".join(
+        json.dumps(r, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+        for r in first
+    )
+    rewind(db, 1)
+    assert rows.update()
+    dels = [r for r in records(rows.log) if r["op"] == "del"]
+    assert sorted((r["table"], r["key"]) for r in dels if r["table"] == "steps") == [
+        ("steps", 1),
+        ("steps", 2),
+    ]
+    assert agy_db.same(agy_db.replay(rows.log.read_bytes()), agy_db.read(db))
+
+
+def test_lost_hashes_come_from_the_log(tmp_path: Path) -> None:
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, None)
+    rows = RowLog(db, tmp_path / "db.jsonl")
+    rows.update()
+    rows.hashes_path.unlink()
+    add_step(db, SID, 5)
+    assert rows.update()
+    [new] = records(rows.log)[-1:]
+    assert (new["table"], new["key"]) == ("steps", 5)
+    # Hashes of a different log length are not used either.
+    with open(rows.log, "ab") as f:
+        f.write(b'{"op":"del","table":"steps","key":5}\n')
+    add_step(db, SID, 6)
+    rows.update()
+    tail = records(rows.log)[-2:]
+    assert [(r["op"], r["key"]) for r in tail] == [("put", 5), ("put", 6)]
+
+
+def test_schema_change_and_unknown_tables(tmp_path: Path) -> None:
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, None)
+    rows = RowLog(db, tmp_path / "db.jsonl")
+    rows.update()
+    conn = sqlite3.connect(db)
+    # A table with no primary key uses the rowid.
+    conn.execute("CREATE TABLE extra (a text, b blob)")
+    conn.execute("INSERT INTO extra VALUES ('x', x'00ff')")
+    conn.commit()
+    conn.close()
+    rows.update()
+    schemas = [r for r in records(rows.log) if r["op"] == "schema"]
+    assert len(schemas) == 2
+    snap = agy_db.replay(rows.log.read_bytes())
+    out = tmp_path / "out.db"
+    agy_db.write(snap, out)
+    assert agy_db.same(agy_db.read(out), agy_db.read(db))
+    conn = sqlite3.connect(out)
+    assert conn.execute("SELECT rowid, a, b FROM extra").fetchall() == [
+        (1, "x", b"\x00\xff")
+    ]
+    assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+    assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    assert conn.execute("PRAGMA page_size").fetchone() == (32768,)
+    conn.close()
+    assert not Path(f"{out}-wal").exists()
+
+
+def test_replay_skips_an_incomplete_line(tmp_path: Path) -> None:
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, None)
+    rows = RowLog(db, tmp_path / "db.jsonl")
+    rows.update()
+    data = rows.log.read_bytes()
+    assert agy_db.same(agy_db.replay(data + b'{"op":"del","tab'), agy_db.read(db))
+    with pytest.raises(ValueError):
+        agy_db.write(agy_db.Snapshot(), tmp_path / "empty.db")
+
+
+def test_compaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agy_db, "COMPACT_MIN", 1000)
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, None, steps=1)
+    rows = RowLog(db, tmp_path / "db.jsonl")
+    rows.update()
+    inode = rows.log.stat().st_ino
+    for _ in range(20):
+        # The same rows change again and again.
+        rewind(db, 0)
+        add_step(db, SID, 0)
+        rows.update()
+        if rows.log.stat().st_ino != inode:
+            break
+    else:
+        pytest.fail("no compaction")
+    assert records(rows.log)[0]["op"] == "schema"
+    assert not any(r["op"] == "del" for r in records(rows.log))
+    assert agy_db.same(agy_db.replay(rows.log.read_bytes()), agy_db.read(db))
+    # The hashes follow the new log.
+    assert not rows.update()
+
+
+def test_adopt(tmp_path: Path) -> None:
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, None)
+    rows = RowLog(db, tmp_path / "a" / "db.jsonl")
+    rows.update()
+    other = RowLog(db, tmp_path / "b" / "db.jsonl")
+    other.log.parent.mkdir()
+    other.log.write_bytes(rows.log.read_bytes())
+    other.adopt(rows.log.read_bytes())
+    # The first update reads the database, and finds no change.
+    assert not other.update()
+    assert other.log.read_bytes() == rows.log.read_bytes()
+    add_step(db, SID, 9)
+    assert other.update()
+
+
+def test_set_workspace() -> None:
+    snap = agy_db.Snapshot()
+    key = ("trajectory_metadata_blob", '"main"')
+    blob = ld(2, b"\x08\x01") + ld(6, SID.encode()) + ld(18, b"p")
+    snap.rows[key] = {"id": "main", "data": blob}
+    assert agy_db.workspace_uri(snap) is None
+    assert agy_db.set_workspace(snap, SID, "file:///new/place")
+    assert agy_db.workspace_uri(snap) == "file:///new/place"
+    data = snap.rows[key]["data"]
+    assert isinstance(data, bytes)
+    assert data.startswith(ld(1, ld(1, b"file:///new/place") + ld(3, b"")))
+    assert ld(18, b"p") in data
+    # A second change replaces the fields in place.
+    assert agy_db.set_workspace(snap, SID, "file:///other")
+    data = snap.rows[key]["data"]
+    assert isinstance(data, bytes)
+    assert data.count(b"file://") == 2
+    assert agy_db.workspace_uri(snap) == "file:///other"
+    # A different conversation id: a format that the adapter does not know.
+    assert not agy_db.set_workspace(snap, "f1ab4b11-2868-4837-96a7-0aad23e09f95", "x")
+    bad = agy_db.Snapshot(rows={key: {"id": "main", "data": b"\x0a\xff"}})
+    assert not agy_db.set_workspace(bad, SID, "file:///x")
