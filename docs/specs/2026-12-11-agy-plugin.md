@@ -48,7 +48,9 @@ points.
 Measured with agy 1.5.22 on 2026-12-11, with a probe plugin that logged each
 hook's input and environment, in a tmux server of its own (P-1 to P-14). P-15
 comes from the hook reference that agy has in its executable. The subspace agy
-spike (agy 1.5.28, 2026-12-10) found P-2 and P-11 first.
+spike (agy 1.5.28, 2026-12-10) found P-2 and P-11 first. The subspace session
+measured P-16 with agy 1.5.22 on 2026-12-11, with two probe plugins in an agy
+home of their own.
 
 - **P-1. Events.** agy has six hook events: `SessionStart`, `PreInvocation`
   (before each model call), `PostInvocation`, `PreToolUse`, `PostToolUse` and
@@ -61,7 +63,7 @@ spike (agy 1.5.28, 2026-12-10) found P-2 and P-11 first.
   at the first call of a turn. A turn that a background task starts when it
   ends also starts at `invocationNum` 0.
 - **P-3. Synchronous.** Each hook blocks the agent loop until it exits. Hooks
-  of several plugins for one event run one after the other.
+  of several plugins for one event run one after the other (order: P-16).
 - **P-4. Input.** The input is camelCase JSON on stdin. Each event has
   `conversationId`, `rootConversationId`, `transcriptPath` (the
   `transcript_full.jsonl` of the conversation), `workspacePaths`, `cwd`,
@@ -117,6 +119,17 @@ spike (agy 1.5.28, 2026-12-10) found P-2 and P-11 first.
 - **P-15. Skill options.** A skill's front matter can have
   `disable-model-invocation: true`, which keeps the skill out of the model's
   list but in the user's `/` menu (see "Checks", 3).
+- **P-16. The order of plugins.** agy runs the hooks of several plugins in the
+  order of the plugin names, not in the order of the installs. `pa` ran before
+  `pb` in 7 of 7 processes. Probe plugins with the names `hyperspace` and
+  `subspace` ran `hyperspace` first in 3 of 3 processes, also when `subspace`
+  was installed first. When a `PreInvocation` hook returns
+  `terminationBehavior: terminate`, agy does not run the `PreInvocation` hooks
+  of the plugins that come after it. `Stop` runs for all plugins, with
+  `terminationReason` `TERMINAL_CUSTOM_HOOK`. `PostInvocation` does not run,
+  because it runs only after a model call. The steps that the earlier hooks
+  injected stay in the transcript, before the `ERROR_MESSAGE` step, and the
+  model got them at the next turn of that conversation.
 
 ## The plugin
 
@@ -410,15 +423,26 @@ this spec do not use the environment for the session.
 
 ## Coordination with subspace
 
-- Both plugins have `PreInvocation` hooks, and their order is not known (P-3).
-  When the resume check blocks a prompt, a subspace claim in the same turn can
-  ack items that the model does not get. This occurs only at the first turn of
-  a resumed process on a host that does not hold the lease. Subspace gets a
-  note of this.
+- Both plugins have `PreInvocation` hooks. agy runs the Hyperspace hook first,
+  because `hyperspace` sorts before `subspace`. When the resume check blocks a
+  prompt, agy does not run the subspace hook (P-16). Thus subspace does not
+  claim items in that turn, and acks nothing. The block occurs only at the
+  first turn of a resumed process on a host that does not hold the lease.
+- This order is a rule of this spec: the name of the plugin must sort before
+  `subspace`. If the order changes (a rename of either plugin, or a later agy
+  that orders hooks in a different way), a subspace claim can run before the
+  block, and subspace can ack items that the model does not get. For that
+  case, the subspace agy spec (section "The Hyperspace agy plugin") acks a
+  claim at the next `PostInvocation`, not at `done`. Subspace must make that
+  change before a rename. After an update of agy that changes its plugin
+  hooks, measure P-16 again.
 - The subspace agy spec has a tmux "nudge" fallback that types a line into the
   pane. A typed line is a `USER_INPUT` step, so it would reopen a `done`
-  session. The nudge is not implemented. If subspace adds it, this spec must
-  learn its text, as the Claude Code adapter knows the channel events.
+  session. The nudge is not implemented. The subspace spec gives the line a
+  fixed form: it starts with `subspace: ` (for example
+  `subspace: 2 new messages`). Before the nudge ships, the agy adapter must
+  take a `USER_INPUT` step with that prefix as a turn that the user did not
+  start, as the Claude Code adapter knows the channel events.
 
 ## Security
 
