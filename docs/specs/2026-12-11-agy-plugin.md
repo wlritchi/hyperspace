@@ -1,6 +1,6 @@
 # Hyperspace: the agy plugin
 
-Status: draft. Date: 2026-12-11. This spec is part 1 of "Later parts" in the
+Status: accepted. Date: 2026-12-11. This spec is part 1 of "Later parts" in the
 [agy sessions spec](2026-12-11-agy-sessions.md), and uses its terms. It also
 uses the terms of the [status spec](2026-10-15-session-status.md) and the
 [follow-ups spec](2026-11-30-followups.md).
