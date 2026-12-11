@@ -1861,8 +1861,29 @@ def _status_values(value: str) -> list[str]:
     return values
 
 
+class _Version(argparse.Action):
+    """Print the client version and exit. Read the version only when the
+    option is used, to keep the start of the CLI fast for hooks."""
+
+    def __init__(self, option_strings: list[str], dest: str, help: str) -> None:
+        super().__init__(option_strings, dest, nargs=0, help=help)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        print(f"{parser.prog} {launcher.installed_version() or 'unknown'}")
+        parser.exit()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hyperspace", description=__doc__)
+    parser.add_argument(
+        "--version", action=_Version, help="show the client version and exit"
+    )
     parser.add_argument(
         "--quiet",
         action="store_true",
