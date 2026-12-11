@@ -178,6 +178,11 @@ The CLI acts only on a hook whose `conversationId` equals its
 uses `CLAUDE_CODE_SESSION_ID` or `CLAUDE_JOB_DIR` in an agy hook: a tmux
 server can give agy these variables of a different session (P-5).
 
+**The agy process.** The CLI is not a child of agy: agy runs the hook script
+in a shell, and the script runs the CLI. On Linux, the agy process is the
+ancestor of the CLI that holds the presence lock of the conversation (G-4).
+The driver sees the same pid. Off Linux, the CLI takes its parent.
+
 ## Hook actions
 
 `hyperspace hook --harness agy` reads the agy input and does the work. The
