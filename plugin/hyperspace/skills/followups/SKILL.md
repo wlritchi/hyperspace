@@ -24,10 +24,10 @@ the list as a task of its own.
 - If design work or iteration remains, one general follow-up session continues
   the conversation.
 - If you are not sure that the user wants a follow-up, start the session. In
-  its brief, tell it that its first step is to ask the user, with
-  AskUserQuestion, if the task is necessary. A follow-up that waits for an
-  answer is better for the backlog than an origin session that waits for the
-  user to decide.
+  its brief, tell it that its first step is to ask the user, with a question
+  tool (AskUserQuestion in Claude Code, ask_question in agy), if the task is
+  necessary. A follow-up that waits for an answer is better for the backlog
+  than an origin session that waits for the user to decide.
 
 ## When to start it
 
@@ -86,6 +86,8 @@ Put the brief in a quoted heredoc, as shown, so that quotes in the brief do
 not break the command.
 
 - `--name` is the name in the list. Use the task, not a sequence number.
+- The follow-up runs in the harness of this session (Claude Code or agy). Add
+  `--harness <claude-code|agy>` only if the brief needs a different harness.
 - The workspace is the absolute path of the root of the repository, not the
   worktree of this session, because this session can remove its worktree. The
   follow-up makes its own worktree if the repository uses worktrees.

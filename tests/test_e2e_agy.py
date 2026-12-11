@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 from _hs import Server, make_server
-from hyperspace_client import attach, cli
+from hyperspace_client import agy_turns, attach, cli
 from hyperspace_client.adapters.agy import Agy
 from hyperspace_client.agy_driver import (
     NEW_PREFIX,
@@ -375,6 +375,73 @@ def test_status_from_the_agy_session(
     assert event is not None and event["status"] == "waiting"
     assert ctx.api.state("agy", sid)["status"]["note"] == "for a review"
     assert cli.tail(ctx.api, sid, 1, "agy").splitlines()[1:] == ["hello", "", "ok"]
+
+
+PLUGIN = (
+    Path(__file__).resolve().parent.parent / "client/src/hyperspace_client/agy_plugin"
+)
+
+
+def hook_runs(data: Path) -> list[dict[str, Any]]:
+    path = data / "hooks.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_plugin_hooks_and_idle_stop(
+    ctx: Context,
+    driver: AgyDriver,
+    data: Path,
+    workspace: str,
+    tmux: Tmux,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The fake agy runs the plugin's hook script, and the script runs this
+    # client with the state of `ctx` and no server: the test's server is in
+    # this process, so the driver's tick sends the status.
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    (xdg / "hyperspace").symlink_to(tmp_path / "state")
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config-home"))
+    for name in ("HYPERSPACE_URL", "HYPERSPACE_TOKEN", "HYPERSPACE_TOKEN_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HYPERSPACE_LAUNCHER", "off")
+    monkeypatch.setenv("HYPERSPACE_CLI", f"{sys.executable} -m hyperspace_client.cli")
+    monkeypatch.setenv("FAKE_AGY_PLUGIN", str(PLUGIN))
+    sid = started(ctx, driver, workspace)
+    wait_for(lambda: len(hook_runs(data)) == 3, timeout=60)
+    start, turn, stop = hook_runs(data)
+    assert "Hyperspace tracks this session" in start["stdout"]
+    assert (turn["stdout"], stop["stdout"]) == ("{}\n", "{}\n")
+    pid = driver.live()[sid].pid
+    record = agy_turns.load(ctx.state, sid)
+    assert record is not None and record.pid == pid
+    assert not record.running and record.ended is not None
+    driver.tick()
+    assert ctx.api.state("agy", sid)["status"]["status"] == "ready"
+    # A tmux client keeps the idle TUI.
+    name = session_name(sid)
+    client = subprocess.Popen(
+        ["tmux", "-L", tmux.socket, "-f", str(tmux.config), "-C", "attach-session"]
+        + ["-t", f"={name}"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_for(lambda: name in tmux.clients())
+        driver.wall = lambda: time.time() + 700
+        driver.stop_idle(driver.live())
+        assert sid in driver.live()
+    finally:
+        client.terminate()
+        client.wait()
+    wait_for(lambda: not tmux.clients())
+    driver.stop_idle(driver.live())
+    wait_for(lambda: sid not in driver.live())
 
 
 # A process that holds the lock of the presence file in its first argument.

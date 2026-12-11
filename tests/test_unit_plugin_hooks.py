@@ -261,7 +261,8 @@ def test_followups_skill() -> None:
         "hyperspace ls --open --json",
         "hyperspace launch --wait --name",
         "--workspace <repository root>",
-        "with AskUserQuestion, if the task is necessary",
+        "(AskUserQuestion in Claude Code, ask_question in agy), if the task is",
+        "Add `--harness <claude-code|agy>` only if the brief needs",
         "`hyperspace tail <session id>`",
         "Do not refer to files that only this session has",
         "Do not mark this session done",
@@ -278,7 +279,10 @@ def test_status_skill() -> None:
     assert "each follow-up session has started" in body
     assert "a follow-up that failed to start, is not finished" in body
     assert "open follow-ups" not in body
-    assert "do not use AskUserQuestion" in body
+    assert (
+        "do not use a question tool (AskUserQuestion in Claude Code, ask_question in agy)"
+        in body
+    )
 
 
 def test_overview_skill_shows_follow_ups() -> None:

@@ -20,6 +20,8 @@ environment.
 | Launcher harnesses |                           | `harnesses`          |
 | Resume process cap | `HYPERSPACE_LAUNCHER_MAX_SESSIONS` | `launcher_max_sessions` |
 | Idle stop minutes  | `HYPERSPACE_IDLE_STOP_MINUTES` | `idle_stop_minutes` |
+| agy idle stop min. | `HYPERSPACE_AGY_IDLE_STOP_MINUTES` | `agy_idle_stop_minutes` |
+| agy plugin install | `HYPERSPACE_AGY_PLUGIN`   | `agy_plugin`         |
 | Ways to reach host |                           | `reach`              |
 | Remote attach      |                           | `[attach]`           |
 
@@ -137,6 +139,11 @@ class Config:
     # The launcher stops the idle process of a `ready` or `waiting` session
     # after this many minutes. 0 turns these stops off.
     idle_stop_minutes: int = 65
+    # The same for the managed agy TUIs. The cache of agy does not depend on
+    # the process, so a stop costs no cache (see the agy plugin spec).
+    agy_idle_stop_minutes: int = 10
+    # True: the launcher installs and updates the agy plugin.
+    agy_plugin: bool = True
     # The ways to reach this host that it advertises. None: found at
     # registration (see `reach.detect`).
     reach: list[Way] | None = None
@@ -315,6 +322,18 @@ def check_token(token: str, where: str) -> str:
     return token
 
 
+_BOOLS = {"true": True, "1": True, "false": False, "0": False}
+
+
+def _minutes(value: object, name: str) -> int:
+    """A number of minutes from config.toml or the environment."""
+    if isinstance(value, str) and value.isdigit():
+        value = int(value)
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ConfigError(f"{name} must be a whole number >= 0")
+    return value
+
+
 def _read_token(path: Path) -> str:
     try:
         token = path.expanduser().read_text().strip()
@@ -483,14 +502,24 @@ def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         raise ConfigError("launcher_max_sessions must be a whole number >= 1")
     cfg.launcher_max_sessions = cap
-    stop: object = env.get("HYPERSPACE_IDLE_STOP_MINUTES") or data.get(
-        "idle_stop_minutes", 65
+    cfg.idle_stop_minutes = _minutes(
+        env.get("HYPERSPACE_IDLE_STOP_MINUTES") or data.get("idle_stop_minutes", 65),
+        "idle_stop_minutes",
     )
-    if isinstance(stop, str) and stop.isdigit():
-        stop = int(stop)
-    if not isinstance(stop, int) or isinstance(stop, bool) or stop < 0:
-        raise ConfigError("idle_stop_minutes must be a whole number >= 0")
-    cfg.idle_stop_minutes = stop
+    cfg.agy_idle_stop_minutes = _minutes(
+        env.get("HYPERSPACE_AGY_IDLE_STOP_MINUTES")
+        or data.get("agy_idle_stop_minutes", 10),
+        "agy_idle_stop_minutes",
+    )
+    plugin: object = data.get("agy_plugin", True)
+    flag = env.get("HYPERSPACE_AGY_PLUGIN")
+    if flag:
+        if flag.lower() not in _BOOLS:
+            raise ConfigError("HYPERSPACE_AGY_PLUGIN must be true or false")
+        plugin = _BOOLS[flag.lower()]
+    if not isinstance(plugin, bool):
+        raise ConfigError("agy_plugin must be true or false")
+    cfg.agy_plugin = plugin
     cfg.removed_options = [n for n in REMOVED_OPTIONS if n in data]
     if "reach" in data:
         cfg.reach = _ways(data["reach"], "reach", trusted=False)

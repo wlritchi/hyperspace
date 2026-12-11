@@ -16,17 +16,87 @@ the first message from standard input (H-2 in the attach new harness spec).
 Then it reads each further line of standard input as a message. The message
 `/clear` releases the presence lock, and takes the lock of a new conversation
 with no log (H-4, K-4 in the agy clear spec).
+
+`agy plugin list --json` and `agy plugin install <dir>` use `plugins.json`
+there. With `FAKE_AGY_PLUGIN` (a plugin directory), the fake also runs the
+plugin's hook script for the first turn.
 """
 
 import fcntl
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
 from typing import IO
+
+
+def plugin(data: Path, args: list[str]) -> int:
+    """`agy plugin list --json` and `agy plugin install <dir>`, with the
+    list in `plugins.json` of the data directory."""
+    path = data / "plugins.json"
+    try:
+        plugins = json.loads(path.read_text())
+    except (OSError, ValueError):
+        plugins = []
+    if args == ["list", "--json"]:
+        print(json.dumps(plugins))
+        return 0
+    if len(args) == 2 and args[0] == "install":
+        source = Path(args[1])
+        manifest = json.loads(
+            (source / ".antigravity-plugin" / "plugin.json").read_text()
+        )
+        name = manifest["name"]
+        plugins = [p for p in plugins if p.get("name") != name]
+        plugins.append(
+            {"name": name, "enabled": True, "version": manifest.get("version")}
+        )
+        data.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(plugins))
+        return 0
+    print(f"fake agy: plugin {args}: not known", file=sys.stderr)
+    return 2
+
+
+def run_hooks(data: Path, plugin: Path, sid: str, prompt: str, new: bool) -> None:
+    """Run the plugin's hook script for the first turn, as agy does: with
+    this process as an ancestor, in the plugin root (P-1 to P-5 in the agy
+    plugin spec). Record each output in `hooks.jsonl`."""
+    transcript = (
+        data / "brain" / sid / ".system_generated" / "logs" / "transcript_full.jsonl"
+    )
+    base = {
+        "conversationId": sid,
+        "rootConversationId": sid,
+        "transcriptPath": str(transcript),
+        "workspacePaths": [os.getcwd()],
+        "cwd": os.getcwd(),
+        "modelName": "fake",
+        "lastUserInput": prompt,
+    }
+    events: list[tuple[str, dict[str, object]]] = [("SessionStart", {})] if new else []
+    events += [
+        ("PreInvocation", {"invocationNum": 0, "initialNumSteps": 1}),
+        ("Stop", {"fullyIdle": True, "terminationReason": "NO_TOOL_CALL"}),
+    ]
+    env = {**os.environ, "PLUGIN_ROOT": str(plugin), "ANTIGRAVITY_CONVERSATION_ID": sid}
+    for event, extra in events:
+        done = subprocess.run(
+            ["sh", str(plugin / "hooks" / "agy-hook.sh"), event],
+            input=json.dumps({**base, **extra, "hookEventName": event}),
+            cwd=plugin,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        with open(data / "hooks.jsonl", "a") as f:
+            f.write(json.dumps({"event": event, "stdout": done.stdout}) + "\n")
 
 
 def main() -> int:
@@ -35,6 +105,8 @@ def main() -> int:
         print("1.5.22-fake")
         return 0
     data = Path(os.environ["ANTIGRAVITY_APP_DATA_DIR"])
+    if args[:1] == ["plugin"]:
+        return plugin(data, args[1:])
     try:
         mode = json.loads((data / "fake-agy.json").read_text()).get("mode", "normal")
     except (OSError, ValueError):
@@ -79,6 +151,9 @@ def main() -> int:
         print(f"fake agy {sid}", flush=True)
     if prompt is not None:
         write_turn(data, sid, prompt)
+        hooks = os.environ.get("FAKE_AGY_PLUGIN")
+        if hooks:
+            run_hooks(data, Path(hooks), sid, prompt, new="--conversation" not in args)
     for line in sys.stdin:
         message = line.strip()
         if message == "/clear":

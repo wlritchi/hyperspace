@@ -1,0 +1,9 @@
+{
+  "name": "hyperspace",
+  "displayName": "Hyperspace",
+  "version": "0.0.0",
+  "description": "Back up agy conversations to a Hyperspace server, keep their session status, and give the agent the Hyperspace brief, notices and skills",
+  "author": {
+    "name": "wlritchi"
+  }
+}

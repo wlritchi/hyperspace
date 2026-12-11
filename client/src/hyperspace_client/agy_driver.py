@@ -23,20 +23,25 @@ from typing import Literal
 
 import httpx
 
+from hyperspace_client import agy_install, agy_turns
 from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.agy import HARNESS, Agy
+from hyperspace_client.adapters.agy import HARNESS, Agy, process_start
 from hyperspace_client.adapters.claude_code import without_option
 from hyperspace_client.api import ApiError
 from hyperspace_client.backfill import child_env
 from hyperspace_client.launcher import (
     EMPTY_JOB_AGE,
     FOREIGN_LAUNCH,
+    IDLE_STOP,
     MAX_RESUMES,
     MAX_SESSIONS,
+    RECHECK,
     RESTORE_RETRY_MAX,
     RESUME_WINDOW,
     DirectLaunch,
+    installed_version,
     needs_process,
+    queued_reopen,
     save_launch_links,
     source_id,
 )
@@ -86,6 +91,12 @@ NEW_PREFIX = "new-"
 _NOT_INHERITED = ("TMUX", "TMUX_PANE", "CLAUDE_CODE_MESSAGING_SOCKET")
 # The lines of the pane that a failure logs.
 _LOG_LINES = 5
+# The default idle time before the TUI of a `ready` session stops. The cache
+# of agy does not depend on the process, so the time only limits the cost of
+# a restart (see the agy plugin spec).
+IDLE_STOP_OPEN = 10 * 60.0
+# The time between two checks of the installed agy plugin.
+PLUGIN_CHECK = 600.0
 
 
 def unavailable(
@@ -220,6 +231,14 @@ class Tmux:
     def kill(self, name: str) -> None:
         self._run(["kill-session", "-t", f"={name}"])
 
+    def clients(self) -> set[str]:
+        """The sessions that a tmux client is attached to."""
+        done = self._run(["list-clients", "-F", "#{session_name}"])
+        if done.returncode != 0:
+            # A server that does not run has no clients.
+            return set()
+        return {line for line in done.stdout.splitlines() if line}
+
     def capture(self, name: str) -> str:
         done = self._run(["capture-pane", "-p", "-t", f"={name}:"])
         return done.stdout if done.returncode == 0 else ""
@@ -232,6 +251,19 @@ class Tmux:
 
 def session_name(sid: str) -> str:
     return AGY_PREFIX + sid
+
+
+def started_at(pid: int) -> float | None:
+    """The start time of a process, in seconds since the epoch: field 22 of
+    /proc/<pid>/stat is in clock ticks after the boot time of /proc/stat."""
+    ticks = process_start(pid)
+    try:
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return int(line.split()[1]) + int(ticks) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 def _last_lines(text: str) -> str:
@@ -284,6 +316,11 @@ class AgyDriver:
     workspace: str = ""
     # True if the client configuration excludes a workspace from backups.
     excluded: Callable[[str], bool] = lambda _: False
+    # The idle time before the TUI of a `ready` session, or of a session
+    # that waits for a message, stops. 0: no such stops.
+    idle_stop: float = IDLE_STOP_OPEN
+    # Install and update the agy plugin in this state directory, or None.
+    plugin_dir: Path | None = None
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     wall: Callable[[], float] = time.time
@@ -299,6 +336,15 @@ class AgyDriver:
     # The new tmux sessions that keep their name, logged once.
     _kept_logged: set[str] = field(default_factory=set[str])
     _capped: bool = False
+    # Session id to (start of its idle time, time of the last read of the
+    # status, idle time before a stop or None), as in `Launcher.stop_idle`.
+    _idle_checked: dict[str, tuple[float, float, float | None]] = field(
+        default_factory=dict[str, tuple[float, float, float | None]]
+    )
+    _plugin_checked: float | None = None
+    # True if the Hyperspace plugin is installed and enabled: its hooks keep
+    # the turn records.
+    plugin_active: bool = False
     # With `resume_held`: the time of the next restore of the held
     # sessions, or None after a restore with no failure.
     _restore_at: float | None = float("-inf")
@@ -447,9 +493,140 @@ class AgyDriver:
                 self.launch_pending()
             elif acts and self.launches == "own":
                 self.reject_foreign_launches()
+            self.check_plugin()
+            self.stop_idle(found)
         except (ApiError, httpx.HTTPError, OSError) as exc:
             log.warning("agy: %s: %s", type(exc).__name__, exc)
         return live
+
+    # --- The plugin ----------------------------------------------------------------
+
+    def check_plugin(self) -> None:
+        """At the start and every `PLUGIN_CHECK`: install or update the
+        plugin, if the driver has a `plugin_dir`, and see if it is active."""
+        now = self.clock()
+        if (
+            self._plugin_checked is not None
+            and now - self._plugin_checked < PLUGIN_CHECK
+        ):
+            return
+        self._plugin_checked = now
+        try:
+            client = installed_version()
+            if self.plugin_dir is not None and client is not None:
+                done = agy_install.ensure(self.agy, self.plugin_dir, client)
+                if done.startswith("installed "):
+                    log.info("agy: plugin: %s", done)
+            found = agy_install.installed(self.agy)
+        except (OSError, ValueError) as exc:
+            log.warning("agy: plugin: %s", exc)
+            return
+        self.plugin_active = found is not None and found.enabled
+
+    # --- Idle stop ---------------------------------------------------------------
+
+    def idle_since(self, sid: str, pid: int) -> float | None:
+        """When the process `pid` of the session became idle, from the
+        turn record of the hooks, or None if it is not idle. An open question
+        is idle. A process with no turn record is idle since its start, but
+        only if the plugin's hooks run."""
+        turn = agy_turns.load(self.ctx.state, sid)
+        if turn is None or not turn.of(pid, process_start(pid)):
+            return started_at(pid) if self.plugin_active else None
+        if turn.running:
+            return turn.asked
+        if not turn.fully_idle:
+            return None
+        return turn.ended
+
+    def stop_after(self, sid: str) -> float | None:
+        """The idle time after which the TUI of the session stops, from its
+        status on the server, or None if it does not stop. As
+        `Launcher.stop_after`, with the agy idle time."""
+        if queued_reopen(self.ctx.state, HARNESS, sid):
+            return None
+        event = self.ctx.api.state(HARNESS, sid).get("status")
+        if event is None:
+            return None
+        status = event["status"]
+        if status == "done":
+            return IDLE_STOP
+        if self.idle_stop <= 0:
+            return None
+        if status == "ready":
+            return self.idle_stop
+        if (
+            status == "waiting"
+            and event.get("wake") == "message"
+            and self.stay
+            and self.acts_on_wakes()
+        ):
+            return self.idle_stop
+        return None
+
+    def stop_idle(self, found: Mapping[str, Live]) -> None:
+        """Stop the managed TUIs that are idle for the time that their
+        status gives. A TUI with an attached tmux client does not stop: a
+        person can type a prompt that no hook sees yet. See "Idle stop and
+        close" in the agy plugin spec."""
+        managed = {
+            sid: run
+            for sid, run in found.items()
+            if run.managed and run.tmux_session is not None
+        }
+        self._idle_checked = {
+            k: v for k, v in self._idle_checked.items() if k in managed
+        }
+        if not managed:
+            return
+        try:
+            attached = self.tmux.clients()
+        except TmuxError as exc:
+            log.warning("agy: no idle stop: %s", exc)
+            return
+        now = self.wall()
+        for sid, run in managed.items():
+            if run.tmux_session in attached:
+                continue
+            since = self.idle_since(sid, run.pid)
+            if since is None or now - since < IDLE_STOP:
+                continue
+            seen = self._idle_checked.get(sid)
+            if seen is not None and seen[0] == since and now - seen[1] < RECHECK:
+                after = seen[2]
+            else:
+                after = self.stop_after(sid)
+                self._idle_checked[sid] = (since, now, after)
+            if after is None or now - since < after:
+                continue
+            self._stop(sid, run, since)
+
+    def _stop(self, sid: str, run: Live, since: float) -> None:
+        """Stop the TUI if it is still idle since `since`, with the
+        session's sync lock held, so that no other process writes its
+        status meanwhile."""
+        name = run.tmux_session
+        if name is None:
+            return
+        with self.ctx.state.try_lock(HARNESS, sid) as locked:
+            if not locked:
+                return
+            after = self.stop_after(sid)
+            try:
+                if (
+                    after is None
+                    or self.idle_since(sid, run.pid) != since
+                    or self.wall() - since < after
+                    or name in self.tmux.clients()
+                ):
+                    self._idle_checked.pop(sid, None)
+                    return
+                self.tmux.kill(name)
+            except TmuxError as exc:
+                log.warning("%s: no idle stop: %s", sid, exc)
+                return
+        self._idle_checked.pop(sid, None)
+        log.info("%s: stopped the idle agy TUI %s", sid, name)
 
     def restore(self) -> None:
         """With `--resume-held`: restore the held agy sessions that have no

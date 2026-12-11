@@ -23,6 +23,8 @@ import httpx
 
 from hyperspace_client import (
     agy_driver,
+    agy_hooks,
+    agy_install,
     attach,
     backfill,
     credentials,
@@ -435,6 +437,20 @@ def cmd_logout(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def cmd_agy_plugin(args: argparse.Namespace, cfg: Config) -> int:
+    """Install or update the Hyperspace plugin of agy now, also if the
+    setting `agy_plugin` is off or the user disabled the plugin."""
+    client = launcher.installed_version()
+    if client is None:
+        raise Exit(1, "the version of this client is not known")
+    try:
+        done = agy_install.ensure(cfg.agy_bin, cfg.state_dir, client, force=True)
+    except OSError as exc:
+        raise Exit(1, str(exc)) from None
+    print(f"agy plugin: {done}")
+    return 0
+
+
 def cmd_hook(args: argparse.Namespace, cfg: Config) -> int:
     """The entry point for harness hooks: the hook's JSON is on stdin. A hook
     must never fail the session, so this always exits 0."""
@@ -442,7 +458,12 @@ def cmd_hook(args: argparse.Namespace, cfg: Config) -> int:
         payload = json.load(sys.stdin)
         if isinstance(payload, dict):
             body = cast(dict[str, Any], payload)
-            text = notices(body, cfg) if args.notices else handle(body, cfg)
+            if args.harness == AGY:
+                text = agy_hooks.handle(body, cfg)
+            elif args.notices:
+                text = notices(body, cfg)
+            else:
+                text = handle(body, cfg)
             if text:
                 print(text)
     except Exception as exc:  # noqa: BLE001
@@ -1265,7 +1286,10 @@ def _print_launch(item: Launch, as_json: bool) -> None:
 def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
     state = State(cfg.state_dir)
     ctx = _context(cfg, state)
-    harness: str = args.harness
+    # A follow-up runs in the harness of its caller (see "Follow-ups from an
+    # agy session" in the agy plugin spec).
+    harness: str = args.harness or current_harness()
+    args.harness = harness
     try:
         if (
             not args.show
@@ -1639,6 +1663,8 @@ def _run_drivers(
                 launches=cfg.launches,
                 max_sessions=cfg.launcher_max_sessions,
                 workspace=cwd,
+                idle_stop=cfg.agy_idle_stop_minutes * 60.0,
+                plugin_dir=cfg.state_dir if cfg.agy_plugin else None,
             )
 
         slots.append(
@@ -1861,8 +1887,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--harness",
         choices=HARNESSES,
-        default=ClaudeCode.harness,
-        help="the program that runs the session (default: claude-code)",
+        help="the program that runs the session (default: the harness of the "
+        "current session, else claude-code)",
     )
     p.add_argument("--model", help="the model of the session")
     p.add_argument("--effort", help="the effort of the session")
@@ -2162,6 +2188,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_launcher)
 
+    p = sub.add_parser("agy-plugin", help="the Hyperspace plugin of agy")
+    agy_sub = p.add_subparsers(dest="agy_command", required=True)
+    q = agy_sub.add_parser(
+        "install", help="install or update the plugin for this client version"
+    )
+    q.set_defaults(func=cmd_agy_plugin)
+
     p = sub.add_parser(
         "hook", help="harness hooks: read the hook's JSON on stdin and act on it"
     )
@@ -2169,6 +2202,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--notices",
         action="store_true",
         help="only print the session's pending notices for the agent",
+    )
+    p.add_argument(
+        "--harness",
+        choices=HARNESSES,
+        default=ClaudeCode.harness,
+        help="the harness that runs the hook (default: claude-code)",
     )
     p.set_defaults(func=cmd_hook)
     return parser

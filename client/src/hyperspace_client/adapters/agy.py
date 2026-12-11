@@ -31,6 +31,7 @@ from hyperspace_client.adapters import (
     encode_segment,
 )
 from hyperspace_client.adapters.agy_db import RowLog
+from hyperspace_protocol import MAX_STATUS_EXCERPT
 
 if TYPE_CHECKING:
     from hyperspace_client.state import State
@@ -85,6 +86,12 @@ _RESPONSE = "PLANNER_RESPONSE"
 # agy puts the text of the user in this element of a USER_INPUT step, with
 # other elements (for example the local time) after it.
 _REQUEST = re.compile(r"<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>", re.DOTALL)
+# The `source` of a step that the user typed (P-8 in the agy plugin spec).
+_USER_SOURCE = "USER_EXPLICIT"
+# The tool that shows a question to the user (P-9).
+ASK_TOOL = "ask_question"
+# The excerpt and the check of a turn start read only the end of the log.
+_TAIL_WINDOW = 256 * 1024
 
 # A line of /proc/locks for a held lock:
 # "34: FLOCK  ADVISORY  WRITE 280489 00:26:35226332 0 EOF". A blocked request
@@ -137,6 +144,31 @@ def _steps(data: bytes) -> list[dict[str, Any]]:
         if isinstance(record, dict):
             out.append(record)  # pyright: ignore[reportUnknownArgumentType]
     return out
+
+
+def _tail_steps(path: Path) -> list[dict[str, Any]]:
+    """The complete steps in the end of the log at `path`."""
+    try:
+        with open(path, "rb") as f:
+            start = max(0, f.seek(0, os.SEEK_END) - _TAIL_WINDOW)
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return []
+    if start:
+        data = data[data.find(b"\n") + 1 :]
+    return _steps(data)
+
+
+def process_start(pid: int) -> str:
+    """The start time of a process (field 22 of /proc/<pid>/stat), so that
+    a reused pid is not the same process. "" if it cannot be read, for
+    example off Linux."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rfind(")") + 2 :].split()[19]
+    except (OSError, IndexError):
+        return ""
 
 
 def _uri_path(uri: object) -> str | None:
@@ -797,6 +829,64 @@ class Agy:
                 if isinstance(content, str) and content:
                     lines += ["", content]
         return "\n".join(lines).strip("\n")
+
+    @staticmethod
+    def excerpt(transcript: Path) -> str | None:
+        """The text of the agent's last response after the last prompt."""
+        for step in reversed(_tail_steps(transcript)):
+            kind = step.get("type")
+            if kind == _PROMPT:
+                return None
+            content = step.get("content")
+            if kind == _RESPONSE and isinstance(content, str) and content.strip():
+                if len(content) > MAX_STATUS_EXCERPT:
+                    content = content[: MAX_STATUS_EXCERPT - 1] + "…"
+                return content
+        return None
+
+    @staticmethod
+    def user_prompt_at(transcript: Path, index: int) -> bool:
+        """True if step `index` of the log is a prompt that the user typed.
+        At the first model call of a user turn, the prompt is at
+        `initialNumSteps - 1`. A turn that a task, a subagent or a message
+        started has no prompt there (P-8 in the agy plugin spec)."""
+        if index < 0:
+            return False
+        for step in reversed(_tail_steps(transcript)):
+            found = step.get("step_index")
+            if found == index:
+                return (
+                    step.get("type") == _PROMPT and step.get("source") == _USER_SOURCE
+                )
+            if isinstance(found, int) and found < index:
+                break
+        return False
+
+    @staticmethod
+    def session_brief(session_id: str) -> str:
+        """The brief at the start of a conversation and at the first turn
+        of each agy process. See "The session brief" in the follow-ups spec;
+        the tools are agy's."""
+        return (
+            f"[hyperspace] Hyperspace tracks this session ({session_id}). The "
+            "user reads the list of open sessions as a backlog of tasks:\n"
+            "\n"
+            "- One session is one unit of work. Start follow-up work as a new "
+            "session. Before you start one, or when you find work that is not "
+            "the task of this session, read the skill hyperspace:followups.\n"
+            "- When the work of this session is complete (pushed, merged, or "
+            "in a PR that does not need this session), and each follow-up has "
+            "started, run `hyperspace done --note '<one-line outcome>'`. If a "
+            "follow-up failed to start, do not mark the session done.\n"
+            "- Before you end a turn to wait for an event, run "
+            "`hyperspace status waiting --wake <kind> --note '<what you wait "
+            "for>'`. The kind is `local` if the event comes from inside this "
+            "agy process (a background task or a subagent), else `message` "
+            "(a message, a PR notification). While you wait, do not use "
+            "ask_question: it holds the turn open, so wakes and messages "
+            "cannot arrive. The skill hyperspace:session-status has the "
+            "details."
+        )
 
     @staticmethod
     def prompts(data: bytes) -> int:

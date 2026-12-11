@@ -28,6 +28,11 @@ def _resumed_key(session: LocalSession) -> str:
     return f"resumed:{session.harness}:{session.session_id}"
 
 
+def mark_resumed(state: State, session: LocalSession) -> None:
+    """Record a resume, so that `check_resume` checks the next prompt."""
+    state.put(_resumed_key(session), str(time.time()))
+
+
 def session_start_notice(
     state: State,
     adapter: ClaudeCode,
