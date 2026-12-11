@@ -638,6 +638,11 @@ class Agy:
         tmp = db.with_name(f".{session_id}.hyperspace-{time.time_ns()}")
         try:
             agy_db.write(snap, tmp)
+        except (ValueError, sqlite3.DatabaseError) as exc:
+            tmp.unlink(missing_ok=True)
+            raise RestoreRefused(
+                f"cannot build the conversation database from the backup: {exc}"
+            ) from None
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise

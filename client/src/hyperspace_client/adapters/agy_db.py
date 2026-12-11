@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from collections.abc import Iterator
@@ -165,21 +166,67 @@ def replay(data: bytes) -> Snapshot:
     return snap
 
 
+# The schema SQL comes from the server. A replay runs only statements that
+# make a table or an index, and the authorizer refuses each other action (for
+# example ATTACH, which can write a file anywhere, or a trigger).
+_SCHEMA_SQL = re.compile(r"\s*CREATE\s+(TABLE|(UNIQUE\s+)?INDEX)\s", re.IGNORECASE)
+_PRAGMAS = {
+    "page_size",
+    "auto_vacuum",
+    "journal_mode",
+    "user_version",
+    "table_info",
+    "wal_checkpoint",
+}
+_ALLOWED = {
+    sqlite3.SQLITE_CREATE_TABLE,
+    sqlite3.SQLITE_CREATE_INDEX,
+    sqlite3.SQLITE_REINDEX,
+    sqlite3.SQLITE_INSERT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_TRANSACTION,
+    # SQLite changes `sqlite_master` when it makes a table or an index.
+    sqlite3.SQLITE_UPDATE,
+}
+
+
+def _authorize(
+    action: int, arg1: str | None, arg2: str | None, db: str | None, _: str | None
+) -> int:
+    if db not in (None, "main"):
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_PRAGMA:
+        return sqlite3.SQLITE_OK if arg1 in _PRAGMAS else sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_UPDATE and arg1 != "sqlite_master":
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK if action in _ALLOWED else sqlite3.SQLITE_DENY
+
+
 def write(snap: Snapshot, path: Path) -> None:
     """Write a new database at `path` (which must not exist) with the
-    pragmas, the schema and the rows of `snap`. Values go in as parameters;
-    the only SQL text is the schema of the log."""
+    pragmas, the schema and the rows of `snap`. Values go in as parameters.
+    Raise `ValueError` for a schema statement that does not make a table or
+    an index, and `sqlite3.DatabaseError` for an action that the authorizer
+    refuses."""
     schema = snap.schema
-    if not schema.get("sql"):
+    statements = schema.get("sql")
+    if not statements or not isinstance(statements, list):
         raise ValueError("the row log has no schema")
+    for sql in statements:  # pyright: ignore[reportUnknownVariableType]
+        if not isinstance(sql, str) or not _SCHEMA_SQL.match(sql):
+            raise ValueError(
+                f"the row log has a schema statement that is not allowed: {sql!r:.80}"
+            )
     db = sqlite3.connect(path, isolation_level=None)
+    db.set_authorizer(_authorize)
     try:
         db.execute(f"PRAGMA page_size = {int(schema.get('page_size', 4096))}")
         db.execute(f"PRAGMA auto_vacuum = {int(schema.get('auto_vacuum', 0))}")
         db.execute("PRAGMA journal_mode = wal")
         db.execute("BEGIN")
-        for sql in schema["sql"]:
-            db.execute(str(sql))
+        for sql in statements:  # pyright: ignore[reportUnknownVariableType]
+            db.execute(str(sql))  # pyright: ignore[reportUnknownArgumentType]
         for (table, key), row in sorted(snap.rows.items()):
             pk = _primary_key(db, table)
             cols = dict(row)

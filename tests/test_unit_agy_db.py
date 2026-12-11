@@ -175,3 +175,32 @@ def test_set_workspace() -> None:
     assert not agy_db.set_workspace(snap, "f1ab4b11-2868-4837-96a7-0aad23e09f95", "x")
     bad = agy_db.Snapshot(rows={key: {"id": "main", "data": b"\x0a\xff"}})
     assert not agy_db.set_workspace(bad, SID, "file:///x")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "ATTACH DATABASE '{victim}' AS x",
+        "CREATE TABLE t (a)",  # allowed alone; with the next ones below
+        "CREATE TRIGGER g AFTER INSERT ON steps BEGIN DELETE FROM steps; END",
+        "CREATE TABLE x.t (a)",
+        "CREATE TABLE t (a); ATTACH DATABASE '{victim}' AS x",
+        "CREATE VIEW v AS SELECT 1",
+        "CREATE TABLE t AS SELECT load_extension('x')",
+    ],
+)
+def test_replay_runs_only_table_and_index_statements(tmp_path: Path, sql: str) -> None:
+    """The schema SQL of a log comes from the server: a replay refuses each
+    statement that could write outside the new database or change it."""
+    victim = tmp_path / "victim"
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, None)
+    snap = agy_db.read(db)
+    snap.schema["sql"] = [*snap.schema["sql"], sql.format(victim=victim)]
+    out = tmp_path / "out.db"
+    if sql == "CREATE TABLE t (a)":
+        agy_db.write(snap, out)
+        return
+    with pytest.raises((ValueError, sqlite3.DatabaseError)):
+        agy_db.write(snap, out)
+    assert not victim.exists()

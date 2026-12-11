@@ -332,9 +332,11 @@ adapter from the harness of the session.
 - The restore writes only in `<data>/conversations/`, `<data>/brain/<id>/`,
   the client state directory and the default project file. It does not write
   `settings.json`.
-- The replay builds SQL only from the schema records of the session's own log,
-  and inserts values as parameters. A log of a different account cannot get to
-  the client.
+- The schema records come from the server, so the client does not trust them.
+  The replay runs only `CREATE TABLE` and `CREATE INDEX` statements, and a
+  SQLite authorizer refuses each other action: `ATTACH` (which can write a
+  file anywhere), triggers, views, functions, other pragmas, and each database
+  other than `main`. Values go in as parameters.
 
 ## Tests
 
