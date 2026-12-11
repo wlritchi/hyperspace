@@ -128,9 +128,9 @@ agy_plugin/
 ├── hooks.json
 ├── hooks/agy-hook.sh                 # the entry point of each hook
 └── skills/
-    ├── followups/SKILL.md            # the shared skills (see "Skills")
-    ├── session-overview/SKILL.md
-    ├── session-status/SKILL.md
+    ├── followups -> ../../../../../plugin/hyperspace/skills/followups
+    ├── session-overview -> …/skills/session-overview
+    ├── session-status -> …/skills/session-status
     └── done/SKILL.md                 # agy only: in place of the /done command
 ```
 
@@ -290,9 +290,10 @@ reopen it.
 
 **The default idle time.** `agy_idle_stop_minutes` is 10 by default, and 0
 turns off the stops of `ready` and `waiting` sessions. The Claude Code value
-(65 minutes) comes from the one-hour prompt cache of Claude, which a new
-process loses. The cache of agy does not depend on the process (spike session
-df1fb029, 2026-12-11, agy 1.5.22 with Gemini 4 Neon):
+(65 minutes) gives Claude Code the time to do its own compaction before the
+one-hour prompt cache expires. agy has no such compaction, and its cache does
+not depend on the process (spike session df1fb029, 2026-12-11, agy 1.5.22 with
+Gemini 4 Neon):
 
 - Gemini 4 has only implicit caching. It is keyed by the content of the
   prompt, and has no guaranteed lifetime (Google's documentation).
@@ -312,11 +313,25 @@ answer of the user or a wake.
 ## Skills
 
 The agy plugin has the three skills of the Claude Code plugin, with the same
-text. Their source stays in `plugin/hyperspace/skills/`. The client package
-build adds them to `agy_plugin/skills/`, and the client release workflow also
-runs for changes in that directory. If the build cannot include files from
-outside `client/` in a wheel from a git URL with a subdirectory, the package
-keeps a copy, and a unit test checks that the copies are equal.
+text. Their files stay in `plugin/hyperspace/skills/`. In
+`client/src/hyperspace_client/agy_plugin/skills/`, each shared skill is a
+relative symlink to its directory there. There is no build step and no
+generated copy in the repository:
+
+- The client is installed with `uv tool install` from a git URL with
+  `#subdirectory=client`. uv checks out the whole repository and builds the
+  wheel on the host, so the symlink targets are present.
+- hatchling follows the symlinks: the wheel and the sdist hold the skill files
+  as regular files. Measured on 2026-12-11 with a scratch copy of the
+  repository: `uv build --wheel`, `uv build` (an sdist, then a wheel from it),
+  and `uv pip install 'hyperspace-client @ git+file://…#subdirectory=client'`.
+- Git keeps the symlinks on Linux and macOS. An editable install uses them as
+  they are.
+- The Claude Code plugin does not change: its skills are real files, and the
+  symlinks are outside it.
+
+A change in `plugin/hyperspace/skills/` changes the agy plugin, so the client
+release workflow also runs for that directory.
 
 The shared text names both harnesses where the tools differ, for example "a
 question tool (AskUserQuestion in Claude Code, ask_question in agy)". This
@@ -442,8 +457,6 @@ These were not measured. The implementation checks them first.
    skill list.
 4. Subagent hook inputs on the installed agy: `conversationId` is the
    subagent's, `rootConversationId` the parent's.
-5. The client wheel from a git URL with `#subdirectory=client` includes the
-   shared skills.
 
 ## Open questions
 
