@@ -18,7 +18,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
 from hyperspace_client.adapters import (
@@ -26,10 +26,14 @@ from hyperspace_client.adapters import (
     LocalSession,
     RestoreRefused,
     agy_db,
+    aside_path,
     decode_segment,
     encode_segment,
 )
 from hyperspace_client.adapters.agy_db import RowLog
+
+if TYPE_CHECKING:
+    from hyperspace_client.state import State
 
 log = logging.getLogger("hyperspace")
 
@@ -61,7 +65,6 @@ _DEFAULT_PROJECT_JSON = (
     b'{\n  "id":  "default-cli-project",\n  "name":  "CLI Project",\n'
     b'  "projectResources":  {}\n}'
 )
-SURRENDERED = ".hyperspace-surrendered-"
 # agy sets this in the environment of the agent's shells (G-6). It is also
 # the agy option of the data directory.
 DATA_ENV = "ANTIGRAVITY_APP_DATA_DIR"
@@ -310,6 +313,25 @@ class Agy:
         path = self.log_path(session_id)
         return [path] if path.is_file() and self.has_conversation(session_id) else []
 
+    def transcript_index(self) -> dict[str, list[Path]]:
+        out: dict[str, list[Path]] = {}
+        for sid in sorted(self.conversation_ids()):
+            path = self.log_path(sid)
+            if path.is_file():
+                out[sid] = [path]
+        return out
+
+    def local_children(self, session_id: str) -> list[str]:
+        """The conversations of the subagents that this conversation
+        started, from agy's index (R-12)."""
+        return sorted(
+            sid
+            for sid, found in self._summaries().items()
+            if found.parent == session_id
+            and _ID.fullmatch(sid)
+            and self.find_transcripts(sid)
+        )
+
     # --- Conversation metadata (G-8) -------------------------------------------
 
     def _conversations(self) -> dict[str, Any]:
@@ -555,6 +577,9 @@ class Agy:
     def first_cwd(self, session: LocalSession) -> str | None:
         return self.workspace(session.session_id)
 
+    def backup_workspace(self, session: LocalSession, recorded: str | None) -> str:
+        return self.sync_workspace(session.session_id, recorded)
+
     def is_stub(self, session: LocalSession) -> bool:
         return False
 
@@ -663,6 +688,45 @@ class Agy:
     def resume_argv(self, session_id: str) -> list[str]:
         return [self.agy, "--conversation", session_id]
 
+    # --- Send ----------------------------------------------------------------------
+
+    def prepare_send(self, session_id: str) -> None:
+        """Read the database again, even if its size and mtime did not
+        change. The row log then has each row."""
+        if self.has_conversation(session_id):
+            self.row_log(session_id).update(force=True)
+
+    def move_aside(self, transcript: Path, state: State) -> list[tuple[Path, Path]]:
+        """Rename the database (with its WAL), `brain/<id>/` and the
+        directory of the local row log (see "Move aside" in the agy restore
+        spec). The database goes first: without it, agy cannot resume the
+        conversation. If a rename fails, undo the earlier renames."""
+        sid = transcript.parts[-4]
+        if not _ID.fullmatch(sid) or transcript != self.log_path(sid):
+            raise ValueError(f"not the log of an agy conversation: {transcript}")
+        cursors = [transcript, self.rows_path(sid)]
+        cursors += [f.path for f in self._side_files(sid)]
+        db = self.db_path(sid)
+        paths = [Path(f"{db}{suffix}") for suffix in ("", "-wal", "-shm")]
+        paths += [self.brain_dir(sid), self.rows_path(sid).parent]
+        stamp = time.time_ns()
+        moved: list[tuple[Path, Path]] = []
+        try:
+            for path in paths:
+                if os.path.lexists(path):
+                    aside = aside_path(path, stamp)
+                    os.rename(path, aside)
+                    moved.append((path, aside))
+        except BaseException:
+            for old, new in reversed(moved):
+                os.replace(new, old)
+            raise
+        for path in cursors:
+            state.forget_cursor(path)
+        # The caller shows the first pair to the user. The brain directory
+        # holds the log, thus it is the copy to show.
+        return sorted(moved, key=lambda pair: pair[0] != self.brain_dir(sid))
+
     # --- Tail ----------------------------------------------------------------------
 
     @staticmethod
@@ -714,7 +778,7 @@ class AgyRestore:
                 for suffix in ("", "-wal", "-shm"):
                     old = Path(f"{db}{suffix}")
                     if old.exists():
-                        aside = old.with_name(f"{old.name}{SURRENDERED}{stamp}")
+                        aside = aside_path(old, stamp)
                         os.rename(old, aside)
                         self._moved.append((old, aside))
             os.replace(self.tmp, db)

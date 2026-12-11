@@ -221,15 +221,17 @@ def _sync_one(
         log.info("%s: no conversation; not backed up", session.session_id)
         return
     result = Syncer(ctx, session, workspace).run()
+    # Each adapter of the client is a Restorer, so `after_sync` can move a
+    # copy aside.
+    after_sync(
+        ctx,
+        cast(Restorer, ctx.adapter),
+        session,
+        [b["host"] for b in result.session.get("branches", [])]
+        if result.session is not None
+        else None,
+    )
     if isinstance(ctx.adapter, ClaudeCode):
-        after_sync(
-            ctx,
-            ctx.adapter,
-            session,
-            [b["host"] for b in result.session.get("branches", [])]
-            if result.session is not None
-            else None,
-        )
         # The copy of a session in a background job can come after the sync
         # of the session's link to the job, or before it. Thus the syncs of
         # both check.
@@ -342,9 +344,11 @@ def _sweep(cfg: Config, ctx: Context, if_stale: float | None) -> int:
             log.warning("sweep: children: %s: %s", type(exc).__name__, exc)
     count = _sweep_sessions(cfg, ctx)
     # agy has no hooks that sync a session, so a sweep also syncs agy sessions.
-    count += _sweep_sessions(cfg, _agy_context(cfg, ctx))
+    agy = _agy_context(cfg, ctx)
+    count += _sweep_sessions(cfg, agy)
     if isinstance(ctx.adapter, ClaudeCode):
         refresh_states(ctx, ctx.adapter)
+    refresh_states(agy, cast(Agy, agy.adapter))
     log.info("sweep: %d sessions", count)
     return 0
 
@@ -1725,7 +1729,16 @@ def _with_context(cfg: Config, fn: Callable[[Context, ClaudeCode], int]) -> int:
 
 def cmd_teleport(args: argparse.Namespace, cfg: Config) -> int:
     def run(ctx: Context, adapter: ClaudeCode) -> int:
-        print(send(ctx, adapter, args.session, args.to))
+        agy = _agy_context(cfg, ctx)
+        harness = harness_of(ctx.api, args.session)
+        # If the server does not have the session, use the harness that has a
+        # local copy of it.
+        if harness == AGY or (
+            not adapter.find_transcripts(args.session)
+            and cast(Agy, agy.adapter).find_transcripts(args.session)
+        ):
+            ctx = agy
+        print(send(ctx, cast(Restorer, ctx.adapter), args.session, args.to))
         return 0
 
     return _with_context(cfg, run)

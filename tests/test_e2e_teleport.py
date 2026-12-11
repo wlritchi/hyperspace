@@ -24,6 +24,7 @@ from _hs import (
     text_reply,
     tool_call,
 )
+from hyperspace_client.adapters import SURRENDERED
 from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.api import Api
 from hyperspace_client.notices import (
@@ -36,7 +37,6 @@ from hyperspace_client.notices import (
 from hyperspace_client.state import SessionRecord
 from hyperspace_client.sync import Context, Syncer, register_host
 from hyperspace_client.teleport import (
-    SURRENDERED,
     TeleportError,
     fork,
     restore,

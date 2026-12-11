@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import quote, unquote
 
+if TYPE_CHECKING:
+    from hyperspace_client.state import State
+
 FileKind = Literal["log", "blob"]
+# The suffix that the client adds to the name of a local copy that it moves
+# aside. The time in nanoseconds follows the suffix. Discovery skips such
+# files.
+SURRENDERED = ".hyperspace-surrendered-"
 
 # Characters that a session file path segment can hold without encoding. See
 # validate_file_path in hyperspace-protocol.
@@ -21,6 +28,11 @@ def encode_segment(segment: str) -> str:
 
 def decode_segment(segment: str) -> str:
     return unquote(segment)
+
+
+def aside_path(path: Path, stamp: int) -> Path:
+    """The name of `path` after a move aside at `stamp`."""
+    return path.with_name(f"{path.name}{SURRENDERED}{stamp}")
 
 
 @dataclass(frozen=True)
@@ -144,4 +156,29 @@ class Restorer(Adapter, Protocol):
 
     def resume_argv(self, session_id: str) -> list[str]:
         """The command that resumes the session in its workspace."""
+        ...
+
+    def transcript_index(self) -> dict[str, list[Path]]:
+        """The resumable local copies of the main logs, by session id."""
+        ...
+
+    def local_children(self, session_id: str) -> list[str]:
+        """The child sessions of a session that have a resumable local copy.
+        Empty if `restores_children` is False."""
+        ...
+
+    def backup_workspace(self, session: LocalSession, recorded: str | None) -> str:
+        """Return the workspace for the sync before a surrender. `recorded`
+        is the workspace in the client state."""
+        ...
+
+    def prepare_send(self, session_id: str) -> None:
+        """Read the harness state again before the backup for a surrender.
+        This makes the files that the adapter derives from it complete."""
+        ...
+
+    def move_aside(self, transcript: Path, state: State) -> list[tuple[Path, Path]]:
+        """Rename the local copy whose main log is `transcript`, so that the
+        harness cannot resume it, and forget its cursors. Return each old and
+        new path; the first pair is the copy to show to the user."""
         ...

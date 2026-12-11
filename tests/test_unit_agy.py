@@ -3,18 +3,22 @@
 check of the agy driver, its tmux configuration, the settle of its tmux
 sessions, the agy settings, and the current session in an agy shell."""
 
+import argparse
 import json
 import os
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from agy_db_fixture import add_step, make_db
 from hyperspace_client import cli
-from hyperspace_client.adapters.agy import LOG, Agy, parse_locks
+from hyperspace_client.adapters import SURRENDERED
+from hyperspace_client.adapters.agy import DATA_ENV, LOG, Agy, parse_locks
+from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.agy_driver import (
     NEW_PREFIX,
     TMUX_CONF,
@@ -25,8 +29,9 @@ from hyperspace_client.agy_driver import (
     tmux_config,
     unavailable,
 )
-from hyperspace_client.config import ConfigError, check_agy_args, load
-from hyperspace_client.state import State
+from hyperspace_client.api import Api
+from hyperspace_client.config import Config, ConfigError, check_agy_args, load
+from hyperspace_client.state import Cursor, State
 from hyperspace_client.sync import Context
 
 SID = "4444bddc-7a7d-4e46-babf-0af101212e59"
@@ -503,3 +508,128 @@ def test_settle_leaves_the_sessions_of_launches(
     tmux.by_name = {"launch-abc": pane(10, tmp_path), "other": pane(11, tmp_path)}
     driver.settle(0.0)
     assert set(tmux.by_name) == {"launch-abc", "other"}
+
+
+def summaries(data: Path, rows: list[tuple[str, str]]) -> None:
+    """agy's index, with the parent of each conversation."""
+    index = sqlite3.connect(data / "conversation_summaries.db")
+    index.execute(
+        "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY,"
+        " title text, workspace_uris text, parent_conversation_id text)"
+    )
+    index.executemany(
+        "INSERT INTO conversation_summaries VALUES (?, '', '[]', ?)", rows
+    )
+    index.commit()
+    index.close()
+
+
+def test_index_and_local_children(tmp_path: Path) -> None:
+    log = conversation(tmp_path, SID, STEPS)
+    sub = conversation(tmp_path, SUB, STEPS)
+    gone = "f1ab4b11-2868-4837-96a7-0aad23e09f95"
+    conversation(tmp_path, gone, STEPS, db=False)
+    summaries(tmp_path, [(SID, ""), (SUB, SID), (gone, SID)])
+    agy = Agy(tmp_path)
+    assert agy.transcript_index() == {SID: [log], SUB: [sub]}
+    # A child with no database is not a resumable copy.
+    assert agy.local_children(SID) == [SUB]
+    assert agy.local_children(SUB) == []
+
+
+def test_move_aside(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    log = conversation(data, SID, STEPS)
+    db = data / "conversations" / f"{SID}.db"
+    make_db(db, SID, "/w")
+    out = data / "brain" / SID / ".system_generated" / "steps" / "1" / "output.txt"
+    out.parent.mkdir(parents=True)
+    out.write_text("tool output")
+    agy = Agy(data, state_dir=tmp_path / "state")
+    session = agy.discover()[0]
+    agy.files(session, {})
+    # A read leaves a WAL and its index (R-10).
+    assert Path(f"{db}-wal").exists()
+    state = State(tmp_path / "state")
+    for path in (log, agy.rows_path(SID), out):
+        state.save_cursor(Cursor(str(path), "agy", SID, "x", "g", 0, 0, 0, server="s"))
+    moved = agy.move_aside(log, state)
+    olds = [old for old, _ in moved]
+    assert olds[0] == agy.brain_dir(SID)
+    assert sorted(map(str, olds)) == sorted(
+        map(
+            str,
+            [
+                db,
+                Path(f"{db}-wal"),
+                Path(f"{db}-shm"),
+                agy.brain_dir(SID),
+                agy.rows_path(SID).parent,
+            ],
+        )
+    )
+    stamps = {new.name.rsplit(SURRENDERED, 1)[1] for _, new in moved}
+    assert len(stamps) == 1
+    assert all(not old.exists() and new.exists() for old, new in moved)
+    for path in (log, agy.rows_path(SID), out):
+        assert state.cursor(path, "s") is None
+    assert agy.discover() == []
+    assert agy.transcript_index() == {}
+    assert not agy.has_conversation(SID)
+    state.close()
+
+
+def test_move_aside_undoes_a_partial_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = conversation(tmp_path, SID, STEPS)
+    agy = Agy(tmp_path, state_dir=tmp_path / "state")
+    rename = os.rename
+
+    def fail_on_brain(src: Path, dst: Path) -> None:
+        if Path(src) == agy.brain_dir(SID):
+            raise OSError("no")
+        rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", fail_on_brain)
+    state = State(tmp_path / "state")
+    with pytest.raises(OSError, match="no"):
+        agy.move_aside(log, state)
+    assert agy.has_conversation(SID)
+    assert log.exists()
+    assert not list(tmp_path.glob(f"**/*{SURRENDERED}*"))
+    state.close()
+
+
+@pytest.mark.parametrize(
+    ("server", "local", "want"),
+    [
+        ("agy", False, "agy"),
+        ("claude-code", False, "claude-code"),
+        # The server does not have the session: the harness with a local copy.
+        ("claude-code", True, "agy"),
+    ],
+)
+def test_teleport_picks_the_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, local: bool, want: str
+) -> None:
+    data = tmp_path / "data"
+    if local:
+        conversation(data, SID, STEPS)
+    monkeypatch.setenv(DATA_ENV, str(data))
+    monkeypatch.setattr(cli, "harness_of", lambda api, sid: server)
+    sent: list[tuple[str, str]] = []
+
+    def send(ctx: Context, adapter: Any, sid: str, to: str | None) -> str:
+        assert ctx.adapter is adapter
+        sent.append((adapter.harness, sid))
+        return "ok"
+
+    monkeypatch.setattr(cli, "send", send)
+    ctx = Context(
+        cast(Api, None), cast(State, None), ClaudeCode(tmp_path / "claude"), "h"
+    )
+    monkeypatch.setattr(cli, "_with_context", lambda cfg, fn: fn(ctx, ctx.adapter))
+    cfg = cast(Config, SimpleNamespace(agy_bin="agy", state_dir=tmp_path / "state"))
+    assert cli.cmd_teleport(argparse.Namespace(session=SID, to=None), cfg) == 0
+    assert sent == [(want, SID)]

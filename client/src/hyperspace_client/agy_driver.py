@@ -40,6 +40,7 @@ from hyperspace_client.launcher import (
     save_launch_links,
     source_id,
 )
+from hyperspace_client.notices import after_sync
 from hyperspace_client.status import printable
 from hyperspace_client.sync import Context, Syncer
 from hyperspace_client.teleport import restore_held
@@ -383,6 +384,8 @@ class AgyDriver:
             except ApiError as exc:
                 log.warning("%s: %s", sid, exc)
                 return False
+            branches = (result.session or {}).get("branches", [])
+            after_sync(ctx, self.adapter, session, [b["host"] for b in branches])
         if result.uploaded:
             log.info("%s: uploaded %d bytes", sid, result.uploaded)
         return True

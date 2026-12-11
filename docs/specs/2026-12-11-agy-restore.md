@@ -266,16 +266,24 @@ settings. The conversations come back from the server.
 `hyperspace teleport <sid> [--to HOST]` for an agy session:
 
 1. The session, and each child, must not run on this host: no process holds
-   its presence lock (G-4).
+   its presence lock (G-4). The children are the child sessions that the
+   server has (the `parent=` filter) and those that agy's index names, and
+   their children.
 2. Sync the session and its children, with a new read of each db. Stop if the
-   server does not have each byte, also of `db.jsonl`.
-3. Move aside the local copy of the session and of each child.
-4. Surrender the leases.
+   server does not have each byte, also of `db.jsonl`. A child whose lease a
+   different host holds, or that is not held, is skipped: the teleport does
+   not sync it, move it or surrender it, and names it.
+3. Move aside the local copy of the session and surrender its lease. Then do
+   the same for each child. A child whose surrender fails keeps its local
+   copy, and the teleport names it. It does not undo the teleport of the
+   parent; the user can teleport the child alone.
 
 **Move aside.** The adapter renames `conversations/<id>.db` (and a `-wal` or
 `-shm` file, if one exists) to `<id>.db.hyperspace-surrendered-<time>`, and
-`brain/<id>/` to `brain/<id>.hyperspace-surrendered-<time>/`. agy then cannot
-load the conversation, and discovery skips the directory. A later
+`brain/<id>/` to `brain/<id>.hyperspace-surrendered-<time>/`. It also renames
+the directory of the local `db.jsonl` (with its row hashes), with the same
+suffix. Then agy cannot load the conversation. Discovery skips the directory.
+A later restore on this host starts with no old row log. A later
 `agy --conversation <id>` on this host starts a new conversation (R-6); the
 driver of part 1 sees the different id and reports a failure. The loss of a
 lease uses the same move.
@@ -365,3 +373,9 @@ The user made these decisions on 2026-12-11:
   so the two models differ.
 - **The project file.** The restore writes the default project file when it is
   missing (step 6 of "Restore").
+- **Children in a teleport.** The teleport surrenders the root first, then
+  each child. If a child fails, the teleport keeps the surrender of the root,
+  as a restore does (step 3 of "Teleport (send)").
+- **The row log in a move aside.** The move aside also renames the directory
+  of the local `db.jsonl`. The server has each byte of it, so no data is lost.
+  A restore on this host then does not use an old row log.
