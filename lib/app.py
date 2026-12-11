@@ -47,6 +47,7 @@ from hyperspace_protocol import (
     HEADER_WORKSPACE_UTF8,
     LIVENESS_STATES,
     MAX_BODY,
+    MAX_HEARTBEAT_HARNESSES,
     MAX_REACH_ENTRIES,
     STATUSES,
     Launch,
@@ -325,6 +326,21 @@ class _Limiter:
 
 
 _warned_peers: set[str] = set()
+
+
+def _harnesses_ok(names: list[object]) -> bool:
+    """True if the harnesses of a host are a short list of valid harness
+    names with no duplicates. The server does not check that it knows them."""
+    if len(names) > MAX_HEARTBEAT_HARNESSES:
+        return False
+    if not all(isinstance(n, str) for n in names) or len(set(names)) < len(names):
+        return False
+    try:
+        for name in names:
+            validate_harness(cast(str, name))
+    except ValidationError:
+        return False
+    return True
 
 
 def _reach_ok(reach: list[object]) -> bool:
@@ -724,6 +740,9 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
         reach = body.get("reach")
         if isinstance(reach, list) and _reach_ok(cast(list[object], reach)):
             info["reach"] = reach
+        harnesses = body.get("harnesses")
+        if isinstance(harnesses, list) and _harnesses_ok(cast(list[object], harnesses)):
+            info["harnesses"] = harnesses
         record = await run_in_threadpool(
             store.register_host,
             principal.account,
