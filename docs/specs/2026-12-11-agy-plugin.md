@@ -1,8 +1,8 @@
 # Hyperspace: the agy plugin
 
-Status: accepted. Date: 2026-12-11. This spec is part 1 of "Later parts" in the
-[agy sessions spec](2026-12-11-agy-sessions.md), and uses its terms. It also
-uses the terms of the [status spec](2026-10-15-session-status.md) and the
+Status: accepted. Date: 2026-12-11. This spec is part 1 of "Later parts" in
+the [agy sessions spec](2026-12-11-agy-sessions.md), and uses its terms. It
+also uses the terms of the [status spec](2026-10-15-session-status.md) and the
 [follow-ups spec](2026-11-30-followups.md).
 
 ## Problem
@@ -115,8 +115,8 @@ spike (agy 1.5.28, 2026-12-10) found P-2 and P-11 first.
 - **P-14. A stop.** `tmux kill-session` ends agy at once. The presence lock
   goes, and the transcript keeps all its steps.
 - **P-15. Skill options.** A skill's front matter can have
-  `disable-model-invocation: true` (from the changelog and the data types of
-  agy; not tested).
+  `disable-model-invocation: true`, which keeps the skill out of the model's
+  list but in the user's `/` menu (see "Checks", 3).
 
 ## The plugin
 
@@ -444,19 +444,23 @@ this spec do not use the environment for the session.
   with recorded inputs, and the launcher stops an idle managed TUI and keeps
   an attached one.
 
-## Checks before implementation
+## Checks
 
-These were not measured. The implementation checks them first.
+Measured with agy 1.5.22 on 2026-12-11, before the implementation:
 
-1. A turn that `agentapi send-message` starts (subspace delivery): the step at
-   `initialNumSteps - 1` is not a `USER_INPUT` step.
-2. A stop while `ask_question` shows, then a resume: what the model gets. If
-   the model cannot continue, the driver does not stop a session with an open
-   question.
-3. `disable-model-invocation: true` keeps the `done` skill out of the model's
-   skill list.
-4. Subagent hook inputs on the installed agy: `conversationId` is the
-   subagent's, `rootConversationId` the parent's.
+1. A turn that `agentapi send-message` starts (a subspace DM): at
+   `invocationNum` 0, the step at `initialNumSteps - 1` is the model's last
+   `PLANNER_RESPONSE`, and the message step is not in the file yet. Thus the
+   turn start is not a prompt of the user.
+2. A stop while `ask_question` shows: the transcript marks the tool step
+   `CANCELED`. After a resume with a prompt, the model asks the question
+   again. Thus the driver can stop a session with an open question.
+3. `disable-model-invocation: true` keeps a skill out of the model's list of
+   skills. The user can still call it from the `/` menu.
+4. A subagent's hooks have its own `conversationId` and the parent's
+   `rootConversationId`; `ANTIGRAVITY_CONVERSATION_ID` is the subagent's. The
+   parent's `Stop` has `fullyIdle` false while the subagent runs, and the
+   subagent's reply starts a parent turn that is not a prompt of the user.
 
 ## Open questions
 
