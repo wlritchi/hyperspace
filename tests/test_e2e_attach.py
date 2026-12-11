@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,7 @@ from hyperspace_client.launcher import Launcher
 from hyperspace_client.reach import SSH, Remote, Way
 from hyperspace_client.sync import Context, Syncer, register_host
 from hyperspace_client.teleport import send
+from hyperspace_client.typeahead import Question, Typeahead
 from hyperspace_protocol import SessionSummary
 
 H = "claude-code"
@@ -283,14 +284,27 @@ class Bg:
 class Terminal:
     """The answers of the user, the output, and the `claude attach` runs."""
 
-    def __init__(self, *answers: str) -> None:
+    def __init__(self, *answers: str, picks: Sequence[str] = ()) -> None:
         self.answers = list(answers)
+        # The keys for each typeahead question.
+        self.picks = list(picks)
         self.said: list[str] = []
         self.attached: list[tuple[list[str], str]] = []
 
     def ask(self, question: str) -> str:
         self.said.append(question)
         return self.answers.pop(0)
+
+    def choose(self, question: Question) -> str | None:
+        self.said.append(question.title)
+        state = Typeahead(question)
+        for key in self.picks.pop(0):
+            done = state.press(key)
+            if state.error:
+                self.said.append(state.error)
+            if done:
+                return state.result
+        raise AssertionError(f"no result for {question.title}")
 
     def say(self, text: str) -> None:
         self.said.append(text)
@@ -319,6 +333,7 @@ def actions(ctx: Context, fake: FakeClaude, term: Terminal, cwd: Path) -> Action
         str(cwd),
         ask=term.ask,
         say=term.say,
+        choose=term.choose,
         run=term.run,
         sleep=clock.sleep,
         clock=clock,
@@ -1119,8 +1134,9 @@ def test_a_new_session_on_another_host_runs_the_remote_command(
 ) -> None:
     s = summary({"state": "held", "host": "agent-1", "workspace": "/srv/far"})
     found = rows([s], {}, set(), "laptop", {"agent-1": LAPTOP2})
-    # Host 2, the first workspace, then the confirmation of the way.
-    term = Terminal("2", "", "y")
+    # The host that matches "agent", the first workspace, then the
+    # confirmation of the way.
+    term = Terminal("y", picks=["agent\n", "\n"])
     a, bg, _ = new_actions(ctx, fake, term, tmp_path, {"agent-1": LAPTOP2})
     assert a.new(lambda: found) == (None, None)
     command = [
@@ -1143,10 +1159,11 @@ def test_a_new_session_on_another_host_runs_the_remote_command(
 def test_a_new_session_types_a_path_on_another_host(
     ctx: Context, fake: FakeClaude, tmp_path: Path
 ) -> None:
-    term = Terminal("2", "1", "relative", "/srv/other dir", "y")
+    # A path that starts with ~ is not absolute on the other host.
+    term = Terminal("y", picks=["ag\n", "~far\n\x15/srv/other dir/\n"])
     a, _, _ = new_actions(ctx, fake, term, tmp_path, {"agent-1": LAPTOP2})
     assert a.new(list) == (None, None)
-    assert any("not an absolute path" in line for line in term.said)
+    assert "not an absolute path of a directory on agent-1" in term.said
     assert term.attached[0][0][-1].endswith("'--workspace=/srv/other dir'\"'\"''")
 
 
@@ -1164,7 +1181,7 @@ def test_with_no_other_host_a_new_session_does_not_ask_for_the_host(
     ctx: Context, fake: FakeClaude, tmp_path: Path
 ) -> None:
     # Only the workspace question: the user goes back.
-    term = Terminal("9")
+    term = Terminal(picks=["\x1b"])
     a, bg, _ = new_actions(ctx, fake, term, tmp_path)
     assert a.new(list) == ("cancelled", None)
     assert not any("host of the new session" in line for line in term.said)

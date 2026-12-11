@@ -92,9 +92,9 @@ Measured with Claude Code 2.1.301 on 2026-12-03, with a temporary
 ## In the list
 
 The key `n` starts a new session. The footer shows `n new`. The command ends
-the list screen, as for an attach, and asks its questions in the terminal with
-numbered rows, as `v` does. Enter selects row 1. A number that is not a row
-goes back to the list.
+the list screen, as for an attach. It asks for the host and the workspace with
+a typeahead selector (see "The selector"), and asks its other questions in the
+terminal.
 
 1. **Host.** If remote attach can reach no other host, the command uses this
    host and does not ask. Else it shows this host first, then each host that
@@ -106,8 +106,8 @@ goes back to the list.
      sessions of the list, the session with the latest append first, with no
      duplicate paths. For this host, only paths that are directories here.
 
-   The last row is "other path". It asks for an absolute path, with the path
-   of the row before it as the default. `q` goes back to the list.
+   The user can also type a path (see "The selector"). It must be an absolute
+   path. On this host, it must be a directory, and `~` is the home directory.
 
 3. **Start.** The start takes about 20 seconds (N-1), so the command first
    prints `Starting a session in <W> on <H>…`.
@@ -117,6 +117,29 @@ goes back to the list.
    and puts the cursor on the session if it is there.
 
 An error in a step shows in the list, as an error of an action does.
+
+### The selector
+
+The selector uses the whole screen. It shows the question, the typed text, and
+the rows that match the text. The first row is selected at the start, so Enter
+with no text selects this host or the current directory.
+
+- A row matches when the characters of the text are in the row, in sequence,
+  as in fzf. Lower case text matches either case. The rows with adjacent
+  characters and with characters at the start of a word or a path part show
+  first. Rows with the same score keep the sequence of step 1 or step 2.
+- For the workspace, text that starts with `/` or `~` is a path. The typed
+  path is then the first row, so that Enter selects what the user typed. The
+  matches follow it. On this host, the directories that start with the path
+  are rows too. A hidden directory shows only if the typed name starts with a
+  dot.
+- Up and Down (or Ctrl+P and Ctrl+N) move the selection. Tab puts the selected
+  row in the text, with a slash at the end for a path. If the typed path is
+  selected, Tab uses the first row after it.
+- Enter selects the row. If the client rejects a typed path or a directory,
+  the reason shows on the screen, and the user can change the text.
+- Backspace removes a character, Ctrl+W removes the last word or path part,
+  and Ctrl+U removes all the text. Esc goes back to the list.
 
 ## The start on this host
 
@@ -294,6 +317,8 @@ Recorded on 2026-12-03:
   attach.
 - The user selects the workspace from the lease workspaces of the host, or
   types a path.
+- The host and the workspace questions use a typeahead selector, not numbered
+  rows (2026-12-11).
 - When the attach ends, the command removes the job of a new session that got
   no message.
 - The attach command shows the trust dialog of Claude Code, for a new session

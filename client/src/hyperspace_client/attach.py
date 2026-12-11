@@ -26,6 +26,7 @@ from typing import Any
 
 import httpx
 
+from hyperspace_client import typeahead
 from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
 from hyperspace_client.api import ApiError
 from hyperspace_client.backfill import RunResult, child_env
@@ -35,6 +36,7 @@ from hyperspace_client.state import State
 from hyperspace_client.status import printable
 from hyperspace_client.sync import Context
 from hyperspace_client.teleport import TeleportError, restore
+from hyperspace_client.typeahead import Choice, Question, directories
 from hyperspace_protocol import SessionSummary
 
 log = logging.getLogger("hyperspace")
@@ -354,6 +356,7 @@ class Actions:
     cwd: str
     ask: Callable[[str], str] = input
     say: Callable[[str], None] = print
+    choose: Callable[[Question], str | None] = typeahead.choose
     run: Callable[[list[str], str], int] = run_attach
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
@@ -544,15 +547,10 @@ class Actions:
         None if the user goes back."""
         if not remotes:
             return self.ctx.host
-        hosts = [self.ctx.host, *sorted(remotes)]
-        self.tell(f"  1. {self.ctx.host} (this host)")
-        for i, h in enumerate(hosts[1:], start=2):
-            self.tell(f"  {i}. {h} (via {self._host_way(h, remotes[h]).label()})")
-        answer = self.query(f"host of the new session [1-{len(hosts)}, Enter: 1]: ")
-        answer = answer.strip() or "1"
-        if not answer.isdigit() or not 0 < int(answer) <= len(hosts):
-            return None
-        return hosts[int(answer) - 1]
+        choices = [Choice(self.ctx.host, "this host")]
+        for h in sorted(remotes):
+            choices.append(Choice(h, f"via {self._host_way(h, remotes[h]).label()}"))
+        return self.choose(Question("host of the new session", choices))
 
     def workspaces(self, found: Sequence[Row], host: str) -> list[str]:
         """The workspaces to offer on `host`: on this host, the current
@@ -579,30 +577,24 @@ class Actions:
     def _choose_workspace(self, found: Sequence[Row], host: str) -> str | None:
         """The user's choice of a workspace on `host`. None if the user goes
         back."""
-        options = self.workspaces(found, host)
-        for i, path in enumerate(options, start=1):
-            self.tell(f"  {i}. {path}")
-        other = len(options) + 1
-        self.tell(f"  {other}. other path")
-        answer = self.query(f"workspace on {host} [1-{other}, Enter: 1]: ").strip()
-        answer = answer or "1"
-        if not answer.isdigit() or not 0 < int(answer) <= other:
-            return None
-        if int(answer) < other:
-            return options[int(answer) - 1]
-        default = options[-1] if options else ""
-        shown = f" [{default}]" if default else ""
-        while True:
-            typed = self.query(f"absolute path on {host}{shown} (q: back): ").strip()
-            if typed == "q":
-                return None
-            path = os.path.expanduser(typed) if host == self.ctx.host else typed
-            path = path or default
-            if host == self.ctx.host and os.path.isabs(path) and os.path.isdir(path):
-                return str(Path(path).resolve())
-            if host != self.ctx.host and workspace_ok(path):
-                return path
-            self.tell(f"{path}: not an absolute path of a directory on {host}")
+        here = host == self.ctx.host
+        choices = [Choice(p) for p in self.workspaces(found, host)]
+        if here:
+            choices[0] = Choice(self.cwd, "current directory")
+
+        def typed(text: str) -> str:
+            if here:
+                path = os.path.expanduser(text)
+                if os.path.isabs(path) and os.path.isdir(path):
+                    return str(Path(path).resolve())
+            else:
+                path = text.rstrip("/") or "/"
+                if workspace_ok(path):
+                    return path
+            raise ValueError(f"not an absolute path of a directory on {host}")
+
+        complete = directories if here else None
+        return self.choose(Question(f"workspace on {host}", choices, typed, complete))
 
     def _new_here(self, workspace: str) -> tuple[str | None, str | None]:
         self.tell(f"Starting a session in {workspace} on {self.ctx.host}…")
