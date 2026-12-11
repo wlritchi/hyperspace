@@ -39,6 +39,7 @@ _SUBDOMAIN = re.compile(r"[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?")
 _WORKLOAD = re.compile(r"[a-z][a-z0-9.]{0,62}/[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?")
 _CLIENT = re.compile(r"/[A-Za-z0-9._+/-]{0,4095}")
 _SESSION = re.compile(r"[A-Za-z0-9-]{1,128}")
+_HARNESS = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 # A workspace for `attach --new` on a different host: an absolute path with
 # no control characters.
 _WORKSPACE = re.compile(r"/[^\x00-\x1f\x7f-\x9f]{0,4095}")
@@ -213,6 +214,9 @@ class Remote:
     local: bool = False
     # The command that runs ssh, from the local configuration.
     ssh: tuple[str, ...] = DEFAULT_SSH
+    # The harnesses that `attach --new` can start on the host, from its
+    # record. None: the record has no value (an older client or server).
+    harnesses: tuple[str, ...] | None = None
 
 
 def pin(way: Way, client: str) -> str:
@@ -255,7 +259,19 @@ def remote(
     # A local way gets no confirmation, so the host must not choose its client.
     if client is None and record is not None and not local:
         client = parse_client(record.get("client"))
-    return Remote(tuple(usable), client or DEFAULT_CLIENT, local, ssh)
+    harnesses = parse_harnesses(record.get("harnesses")) if record else None
+    return Remote(tuple(usable), client or DEFAULT_CLIENT, local, ssh, harnesses)
+
+
+def parse_harnesses(value: object) -> tuple[str, ...] | None:
+    """The harnesses of a host record, or None if the record has no valid
+    value."""
+    if not isinstance(value, list):
+        return None
+    names = cast(list[object], value)
+    if not all(isinstance(n, str) and _HARNESS.fullmatch(n) for n in names):
+        return None
+    return tuple(cast(list[str], names))
 
 
 def remotes(
@@ -304,12 +320,19 @@ def new_argv(
     workspace: str,
     kube_context: str | None,
     ssh: Sequence[str] = DEFAULT_SSH,
+    harness: str | None = None,
 ) -> list[str]:
     """The command that starts a new session in `workspace` on the remote
-    host, and attaches to it (see the attach new session spec)."""
+    host, and attaches to it (see the attach new session spec). With no
+    `harness`, the command has no `--harness`, for an older client."""
     if not workspace_ok(workspace):
         raise ValueError(f"not an absolute path: {workspace!r}")
-    command = [client, "attach", "--no-remote", "--new", f"--workspace={workspace}"]
+    command = [client, "attach", "--no-remote", "--new"]
+    if harness is not None:
+        if not _HARNESS.fullmatch(harness):
+            raise ValueError(f"not a harness: {harness!r}")
+        command.append(f"--harness={harness}")
+    command.append(f"--workspace={workspace}")
     return _remote(way, command, kube_context, ssh)
 
 

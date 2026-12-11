@@ -10,6 +10,10 @@ the data directory. `fake-agy.json` there sets a mode:
 - `trust`: also show agy's trust prompt (G-7).
 - `exit`: print an error and exit at once.
 - `other`: open a new conversation, also for `--conversation`.
+
+With no `-i` and no `--conversation`, it makes no conversation until it reads
+the first message from standard input (H-2 in the attach new harness spec).
+The message `/clear` makes a conversation with no log (H-4).
 """
 
 import fcntl
@@ -52,6 +56,16 @@ def main() -> int:
             prompt, i = args[i + 1], i + 2
         else:
             i += 1
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if sid is None and prompt is None:
+        print("fake agy: no conversation", flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            return 0
+        prompt = line.strip()
+        if prompt == "/clear":
+            prompt = None
     if sid is None or mode == "other":
         sid = str(uuid.uuid4())
     for sub in ("presence", "conversations"):
@@ -87,8 +101,6 @@ def main() -> int:
         ]
         with open(log / "transcript_full.jsonl", "a") as f:
             f.writelines(json.dumps(s) + "\n" for s in steps)
-    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     while True:
         time.sleep(60)
 

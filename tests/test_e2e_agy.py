@@ -14,6 +14,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,17 +24,20 @@ from _hs import Server, make_server
 from hyperspace_client import attach, cli
 from hyperspace_client.adapters.agy import Agy
 from hyperspace_client.agy_driver import (
+    NEW_PREFIX,
     NUDGE_ENV,
     AgyDriver,
+    Settled,
     Tmux,
     session_name,
     tmux_config,
     trust_reason,
 )
 from hyperspace_client.drivers import Group, Slot
-from hyperspace_client.launcher import RESUME_WAKE, host_lock
+from hyperspace_client.launcher import EMPTY_JOB_AGE, RESUME_WAKE, host_lock
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, register_host
+from hyperspace_client.typeahead import Question, Typeahead
 from hyperspace_protocol import SessionSummary
 
 FAKE = str(Path(__file__).resolve().parent / "fake_agy.py")
@@ -468,3 +472,184 @@ def test_held_lock(tmp_path: Path) -> None:
             assert [s.harness for s in group.slots if s.driver] == ["b"]
         finally:
             group.close()
+
+
+# --- New sessions from attach ----------------------------------------------------
+
+
+def type_line(tmux: Tmux, name: str, text: str) -> None:
+    """Type a message into the pane of the tmux session `name`, as a user."""
+    base = ["tmux", "-L", tmux.socket, "send-keys", "-t", f"={name}:"]
+    subprocess.run([*base, "-l", text], check=True)
+    subprocess.run([*base, "Enter"], check=True)
+
+
+def test_a_new_session_that_gets_a_message_gets_its_name(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str, tmux: Tmux
+) -> None:
+    new = driver.start_new(workspace)
+    assert new.name is not None and new.name.startswith(NEW_PREFIX)
+    assert new.pid is not None
+    wait_for(lambda: len(runs(data)) == 1)
+    [run] = runs(data)
+    assert run["argv"] == [] and run["cwd"] == workspace
+    assert run["env"][NUDGE_ENV] == "1"
+    # agy has no conversation before the first message (H-2).
+    assert driver.live() == {}
+    type_line(tmux, new.name, "hello")
+    wait_for(lambda: len(driver.live()) == 1)
+    [sid] = driver.live()
+    wait_for(lambda: driver.adapter.log_path(sid).is_file())
+    assert driver.finish_new(new.pid) == Settled(session=sid)
+    assert tmux.sessions() == {session_name(sid): new.pid}
+    manifest = ctx.api.manifest("agy", sid)
+    assert manifest["metadata"]["workspace"] == workspace
+    assert driver.live()[sid].managed
+
+
+def test_a_new_session_with_no_message_stops(
+    driver: AgyDriver, data: Path, workspace: str, tmux: Tmux
+) -> None:
+    new = driver.start_new(workspace)
+    assert new.name is not None and new.pid is not None
+    wait_for(lambda: len(runs(data)) == 1)
+    assert driver.finish_new(new.pid) == Settled(stopped=True)
+    assert tmux.sessions() == {}
+    assert not (data / "presence").exists()
+
+
+def test_a_new_session_with_only_clear_stops(
+    driver: AgyDriver, workspace: str, tmux: Tmux
+) -> None:
+    new = driver.start_new(workspace)
+    assert new.name is not None and new.pid is not None
+    # After `/clear`, agy holds a conversation with no log (H-4).
+    type_line(tmux, new.name, "/clear")
+    wait_for(lambda: len(driver.live()) == 1)
+    assert driver.finish_new(new.pid) == Settled(stopped=True)
+    assert tmux.sessions() == {}
+
+
+def test_a_new_session_whose_agy_exited_syncs(
+    ctx: Context, driver: AgyDriver, workspace: str, tmux: Tmux
+) -> None:
+    new = driver.start_new(workspace)
+    assert new.name is not None and new.pid is not None
+    type_line(tmux, new.name, "hello")
+    wait_for(lambda: len(driver.live()) == 1)
+    [sid] = driver.live()
+    wait_for(lambda: driver.adapter.log_path(sid).is_file())
+    tmux.kill(new.name)
+    wait_for(lambda: driver.live() == {})
+    assert driver.finish_new(new.pid) == Settled()
+    assert ctx.api.manifest("agy", sid)["files"]
+
+
+def test_the_tick_stops_only_an_old_empty_new_session(
+    driver: AgyDriver, workspace: str, tmux: Tmux
+) -> None:
+    now = [time.time()]
+    driver.wall = lambda: now[0]
+    new = driver.start_new(workspace)
+    assert new.name is not None
+    driver.tick()
+    assert new.name in tmux.sessions()
+    now[0] += EMPTY_JOB_AGE
+    # A client that is attached keeps it.
+    panes = tmux.panes()
+    attached = replace(panes[new.name], attached=True)
+    assert driver._settle(new.name, attached, EMPTY_JOB_AGE, set(panes)) == Settled()  # pyright: ignore[reportPrivateUsage]
+    assert new.name in tmux.sessions()
+    driver.tick()
+    assert new.name not in tmux.sessions()
+
+
+def test_the_tick_names_a_new_session_that_got_a_message(
+    driver: AgyDriver, workspace: str, tmux: Tmux
+) -> None:
+    new = driver.start_new(workspace)
+    assert new.name is not None and new.pid is not None
+    type_line(tmux, new.name, "hello")
+    wait_for(lambda: len(driver.live()) == 1)
+    [sid] = driver.live()
+    wait_for(lambda: driver.adapter.log_path(sid).is_file())
+    assert sid in driver.tick()
+    assert tmux.sessions() == {session_name(sid): new.pid}
+    # The attach command finds the session by its pid after the rename.
+    assert driver.finish_new(new.pid) == Settled(session=sid)
+
+
+def test_the_process_cap_counts_a_new_session(
+    driver: AgyDriver, workspace: str
+) -> None:
+    driver.max_sessions = 1
+    assert driver.start_new(workspace).pid is not None
+    again = driver.start_new(workspace)
+    assert again.pid is None and "limit of 1 agy processes" in str(again.reason)
+
+
+def test_a_new_session_needs_launches(driver: AgyDriver, workspace: str) -> None:
+    driver.launches = False
+    assert driver.start_new(workspace).reason == "launches are off on this host"
+
+
+def choose_with(*picks: str) -> Any:
+    """A typeahead that presses the keys of `picks`, one string for each
+    question. It records the questions and their rows."""
+    asked: list[tuple[str, list[str]]] = []
+    keys = list(picks)
+
+    def choose(question: Question) -> str | None:
+        asked.append((question.title, [c.value for c in question.choices]))
+        state = Typeahead(question)
+        for key in keys.pop(0):
+            if state.press(key):
+                return state.result
+        raise AssertionError(f"no result for {question.title}")
+
+    choose.asked = asked  # type: ignore[attr-defined]
+    return choose
+
+
+def test_attach_new_asks_for_the_harness_and_starts_agy(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str, tmux: Tmux
+) -> None:
+    def attach_and_type(argv: list[str], cwd: str) -> int:
+        # The real command needs a terminal. The user types a message.
+        assert argv[:3] == ["env", "-u", "TMUX"]
+        name = argv[-1].removeprefix("=")
+        type_line(tmux, name, "hello")
+        wait_for(lambda: len(driver.live()) == 1)
+        [sid] = driver.live()
+        wait_for(lambda: driver.adapter.log_path(sid).is_file())
+        return 0
+
+    said: list[str] = []
+    claude = cli.ClaudeCode(Path(workspace) / "no-claude")
+    # The harness question (Down to agy), then the workspace (the current
+    # directory).
+    choose = choose_with("\x0e\n", "\n")
+    actions = attach.Actions(
+        ctx,
+        claude,
+        None,  # type: ignore[arg-type]
+        "claude",
+        workspace,
+        say=said.append,
+        choose=choose,
+        run=attach_and_type,
+        agy=driver,
+        harnesses=("claude-code", "agy"),
+    )
+    message, sid = actions.new(list)
+    assert message is None and sid is not None
+    assert choose.asked[0] == ("harness of the new session", ["claude-code", "agy"])
+    assert tmux.sessions() == {session_name(sid): driver.live()[sid].pid}
+    assert ctx.state.get(attach.LAST_HARNESS) == "agy"
+    # The last choice is the first row. With no message, agy stops.
+    actions.choose = choose = choose_with("\n", "\n")
+    actions.run = lambda argv, cwd: 0
+    assert actions.new(list) == (None, None)
+    assert choose.asked[0] == ("harness of the new session", ["agy", "claude-code"])
+    assert "The new session got no message, so agy is stopped." in said
+    assert list(tmux.sessions()) == [session_name(sid)]

@@ -77,6 +77,12 @@ Cells = tuple[int, float, list[str]]
 UNTRUSTED = "Workspace not trusted"
 # The most output that `run_on_terminal` keeps.
 _MAX_OUTPUT = 64 * 1024
+# The harnesses that `attach --new` can start, in the sequence of the
+# harness question, with their names for the user.
+HARNESS_NAMES = {CLAUDE_CODE: "Claude Code", AGY: "Antigravity CLI"}
+# The state key of the harness that the user selected last for a new
+# session.
+LAST_HARNESS = "attach_new_harness"
 # The local runs and the sessions with a local copy, of a harness that is
 # not Claude Code.
 Local = tuple[Mapping[str, LocalRun], Collection[str]]
@@ -396,6 +402,8 @@ class Actions:
     remotes: Callable[[], Mapping[str, Remote]] = dict
     # The agy driver, if this host can run agy.
     agy: AgyDriver | None = None
+    # The harnesses that `attach --new` can start on this host.
+    harnesses: Sequence[str] = (CLAUDE_CODE,)
 
     def tell(self, text: str) -> None:
         """Write a line. Text from the server can hold escape sequences."""
@@ -583,13 +591,15 @@ class Actions:
         found: Callable[[], Sequence[Row]],
         host: str | None = None,
         workspace: str | None = None,
+        harness: str | None = None,
     ) -> tuple[str | None, str | None]:
-        """Start a new session on `host`, in `workspace`, and attach to it
-        (see the attach new session spec). Ask for the host and the workspace
-        if they are None. `found` gives the rows of the list. Return a message
-        for the list or None, and the new session id if it is known."""
+        """Start a new session of `harness` on `host`, in `workspace`, and
+        attach to it (see the attach new session spec and the attach new
+        harness spec). Ask for the host, the harness and the workspace if they
+        are None. `found` gives the rows of the list. Return a message for the
+        list or None, and the new session id if it is known."""
         try:
-            return self._new(found, host, workspace)
+            return self._new(found, host, workspace, harness)
         except (EOFError, KeyboardInterrupt):
             self.tell("")
             return "cancelled", None
@@ -601,34 +611,89 @@ class Actions:
         found: Callable[[], Sequence[Row]],
         host: str | None,
         workspace: str | None,
+        harness: str | None,
     ) -> tuple[str | None, str | None]:
         remotes = {} if self.no_remote else dict(self.remotes())
+        if harness is not None:
+            self.ctx.state.put(LAST_HARNESS, harness)
         if host is None:
-            host = self._choose_host(remotes)
+            hosts = self._hosts(remotes, harness)
+            if not hosts:
+                what = f"{harness} sessions" if harness else "a session"
+                return f"no host can start {what}", None
+            host = self._choose_host(hosts, remotes)
             if host is None:
                 return "cancelled", None
         if host != self.ctx.host and host not in remotes:
             return f"no way to reach {host}", None
+        can = self._harnesses_of(host, remotes)
+        if harness is None:
+            if not can:
+                return f"{host} can start no session", None
+            harness = self._choose_harness(can)
+            if harness is None:
+                return "cancelled", None
+        elif harness not in can:
+            return f"{host} cannot start {harness} sessions", None
         if workspace is None:
             workspace = self._choose_workspace(found(), host)
             if workspace is None:
                 return "cancelled", None
+        if host != self.ctx.host:
+            return self._new_there(host, remotes[host], workspace, harness), None
+        if harness == AGY:
+            return self._new_agy(workspace)
+        return self._new_here(workspace)
+
+    def _harnesses_of(self, host: str, remotes: Mapping[str, Remote]) -> list[str]:
+        """The harnesses that `host` can start, in the sequence of
+        `HARNESS_NAMES`. A host record with no value: Claude Code only."""
         if host == self.ctx.host:
-            return self._new_here(workspace)
-        return self._new_there(host, remotes[host], workspace), None
+            names: Collection[str] = self.harnesses
+        else:
+            names = remotes[host].harnesses or (CLAUDE_CODE,)
+        return [h for h in HARNESS_NAMES if h in names]
+
+    def _hosts(self, remotes: Mapping[str, Remote], harness: str | None) -> list[str]:
+        """This host, then the other hosts in name order, that can start
+        `harness`, or any harness if it is None."""
+        out: list[str] = []
+        for h in [self.ctx.host, *sorted(remotes)]:
+            can = self._harnesses_of(h, remotes)
+            if harness in can if harness is not None else can:
+                out.append(h)
+        return out
+
+    def _choose_harness(self, can: Sequence[str]) -> str | None:
+        """The user's choice of a harness, if the host can start more than
+        one. The first row is the last choice. None if the user goes back."""
+        if len(can) == 1:
+            return can[0]
+        last = self.ctx.state.get(LAST_HARNESS)
+        rows = sorted(can, key=lambda h: h != last)
+        choices = [Choice(h, HARNESS_NAMES[h]) for h in rows]
+        picked = self.choose(Question("harness of the new session", choices))
+        if picked is not None:
+            self.ctx.state.put(LAST_HARNESS, picked)
+        return picked
 
     def _host_way(self, host: str, remote: Remote) -> Way:
         chosen = self.chosen.get(host)
         return chosen if chosen in remote.ways else remote.ways[0]
 
-    def _choose_host(self, remotes: Mapping[str, Remote]) -> str | None:
-        """This host if no other host can be reached, else the user's choice.
-        None if the user goes back."""
-        if not remotes:
-            return self.ctx.host
-        choices = [Choice(self.ctx.host, "this host")]
-        for h in sorted(remotes):
-            choices.append(Choice(h, f"via {self._host_way(h, remotes[h]).label()}"))
+    def _choose_host(
+        self, hosts: Sequence[str], remotes: Mapping[str, Remote]
+    ) -> str | None:
+        """The host if there is one, else the user's choice. None if the
+        user goes back."""
+        if len(hosts) == 1:
+            return hosts[0]
+        choices = [
+            Choice(h, "this host")
+            if h == self.ctx.host
+            else Choice(h, f"via {self._host_way(h, remotes[h]).label()}")
+            for h in hosts
+        ]
         return self.choose(Question("host of the new session", choices))
 
     def workspaces(self, found: Sequence[Row], host: str) -> list[str]:
@@ -695,13 +760,47 @@ class Actions:
             return None, None
         return None, result.session
 
-    def _new_there(self, host: str, remote: Remote, workspace: str) -> str | None:
+    def _new_agy(self, workspace: str) -> tuple[str | None, str | None]:
+        """Start agy in the driver's tmux server, attach to it, and settle
+        its tmux session when the attach ends (see the attach new harness
+        spec)."""
+        agy = self.agy
+        if agy is None:
+            return "this host cannot run agy sessions (agy or tmux)", None
+        self.tell(f"Starting an agy session in {workspace} on {self.ctx.host}…")
+        started = agy.start_new(workspace)
+        if started.name is None or started.pid is None:
+            return f"not started: {started.reason}", None
+        try:
+            code = self.run(agy.tmux.attach_argv(started.name), workspace)
+        except KeyboardInterrupt:
+            agy.finish_new(started.pid)
+            raise
+        settled = agy.finish_new(started.pid)
+        if code != 0:
+            note = "; agy is stopped" if settled.stopped else ""
+            return (
+                f"tmux attach to {started.name} exited with status {code}{note}",
+                None,
+            )
+        if settled.stopped:
+            self.tell("The new session got no message, so agy is stopped.")
+        return None, settled.session
+
+    def _new_there(
+        self, host: str, remote: Remote, workspace: str, harness: str
+    ) -> str | None:
         way = self._host_way(host, remote)
-        command = new_argv(way, remote.client, workspace, self.kube_context, remote.ssh)
-        intro = [f"To start a session in {workspace} on {host}, run:"]
+        # A client that sends no harnesses does not know `--harness`.
+        given = harness if remote.harnesses is not None else None
+        command = new_argv(
+            way, remote.client, workspace, self.kube_context, remote.ssh, given
+        )
+        kind = "an agy session" if harness == AGY else "a session"
+        intro = [f"To start {kind} in {workspace} on {host}, run:"]
         if not self._confirmed(host, remote, way, command, intro):
             return "cancelled"
-        self.tell(f"Starting a session in {workspace} on {host}…")
+        self.tell(f"Starting {kind} in {workspace} on {host}…")
         code = self.run(command, self.cwd)
         if code == 0:
             return None
