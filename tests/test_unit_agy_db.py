@@ -204,3 +204,76 @@ def test_replay_runs_only_table_and_index_statements(tmp_path: Path, sql: str) -
     with pytest.raises((ValueError, sqlite3.DatabaseError)):
         agy_db.write(snap, out)
     assert not victim.exists()
+
+
+def _fields(data: object) -> dict[int, bytes]:
+    """The fields of a protobuf, with the raw bytes of each field."""
+    assert isinstance(data, bytes)
+    return {num: raw for num, raw, _ in agy_db._fields(data)}  # pyright: ignore[reportPrivateUsage]
+
+
+def test_fork(tmp_path: Path) -> None:
+    """The database of a fork has the changes that agy's `/fork` makes
+    (R-13)."""
+    new = "f1ab4b11-2868-4837-96a7-0aad23e09f95"
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, "/w/one", steps=3)
+    source = agy_db.read(db)
+    snap = agy_db.read(db)
+    assert agy_db.fork(snap, SID, new)
+    [(_, old_key)] = [k for k in source.rows if k[0] == "trajectory_meta"]
+    [(_, new_key)] = [k for k in snap.rows if k[0] == "trajectory_meta"]
+    assert new_key != old_key
+    trajectory = snap.rows[("trajectory_meta", new_key)]
+    assert trajectory["cascade_id"] == new
+    assert trajectory["trajectory_id"] == json.loads(new_key)
+    key = ("trajectory_metadata_blob", '"main"')
+    before, after = _fields(source.rows[key]["data"]), _fields(snap.rows[key]["data"])
+    assert after[6] == ld(6, new.encode())
+    assert after[2] != before[2]
+    assert after[3] != before[3] and len(after[3]) == len(before[3])
+    assert after[1] == before[1] and after[7] == before[7] and after[18] == before[18]
+    # The steps do not change: they still name the source.
+    assert {k: r for k, r in snap.rows.items() if k[0] == "steps"} == {
+        k: r for k, r in source.rows.items() if k[0] == "steps"
+    }
+    # The row of the fork, with the layout that agy 1.5.22 writes: the
+    # source trajectory, the last step (2), fields 3 to 5, the source id.
+    reference = snap.rows[("parent_references", "0")]
+    assert reference["idx"] == 0
+    assert reference["data"] == (
+        ld(1, json.loads(old_key).encode())
+        + b"\x10\x02\x18\x04\x20\x0f\x28\x02"
+        + ld(6, SID.encode())
+    )
+    out = tmp_path / f"{new}.db"
+    agy_db.write(snap, out)
+    assert agy_db.read_parent_ids(out) == [SID]
+    assert agy_db.forked_from(agy_db.read_parent_ids(out), new) == SID
+    # A fork of the fork adds a row after the copied row.
+    third = "0c6d8f52-35a4-4a8e-9a39-5c0d6b0e8d9f"
+    assert agy_db.fork(snap, new, third)
+    agy_db.write(snap, tmp_path / f"{third}.db")
+    ids = agy_db.read_parent_ids(tmp_path / f"{third}.db")
+    assert ids == [SID, new]
+    assert agy_db.forked_from(ids, third) == new
+
+
+def test_fork_refuses_an_unknown_layout(tmp_path: Path) -> None:
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, None)
+    snap = agy_db.read(db)
+    other = "f1ab4b11-2868-4837-96a7-0aad23e09f95"
+    assert not agy_db.fork(snap, other, SID)
+    assert agy_db.same(snap, agy_db.read(db))
+    del snap.rows[("trajectory_metadata_blob", '"main"')]
+    assert not agy_db.fork(snap, SID, other)
+
+
+def test_forked_from() -> None:
+    other = "f1ab4b11-2868-4837-96a7-0aad23e09f95"
+    assert agy_db.forked_from([], SID) is None
+    # A rewind names the conversation itself.
+    assert agy_db.forked_from([SID], SID) is None
+    assert agy_db.forked_from([other, SID], SID) == other
+    assert agy_db.forked_from(["grand", other, SID], SID) == other

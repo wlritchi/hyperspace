@@ -1798,7 +1798,8 @@ def _restore_held(ctx: Context, adapter: Restorer, workspace: str) -> int:
 def cmd_fork(args: argparse.Namespace, cfg: Config) -> int:
     workspace = str(Path(args.cwd or os.getcwd()).resolve())
 
-    def run(ctx: Context, adapter: ClaudeCode) -> int:
+    def run(ctx: Context, _: ClaudeCode) -> int:
+        adapter = _restorer(cfg, ctx, harness_of(ctx.api, args.session))
         result = fork(ctx, adapter, args.session, workspace, args.branch)
         print(f"forked {result.old_id} ({result.generation}) as {result.new_id}")
         argv = adapter.resume_argv(result.new_id)
@@ -2098,7 +2099,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("session")
     p.add_argument("--branch", metavar="GENERATION")
     p.add_argument("--cwd", help="the workspace (default: the current directory)")
-    p.add_argument("--resume", action="store_true", help="then run claude --resume")
+    p.add_argument("--resume", action="store_true", help="then resume the fork")
     p.set_defaults(func=cmd_fork)
 
     p = sub.add_parser(

@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from agy_db_fixture import add_step, make_db
+from agy_db_fixture import add_step, ld, make_db
 from hyperspace_client import cli
 from hyperspace_client.adapters.agy import LOG, Agy, parse_locks
 from hyperspace_client.agy_driver import (
@@ -194,6 +194,37 @@ def test_session_metadata_and_workspace(tmp_path: Path) -> None:
     assert agy.workspace(SID) == "/home/u/my project"
     assert agy.first_cwd(session) == "/home/u/my project"
     assert agy.sync_workspace(SID, "/srv/work") == "/home/u/my project"
+
+
+def test_agy_fork_gives_forked_from(tmp_path: Path) -> None:
+    """A conversation that agy's `/fork` made has a `parent_references` row
+    that names the source; a rewind adds a row that names the conversation
+    itself (R-13)."""
+    conversation(tmp_path, SID, STEPS)
+    db = tmp_path / "conversations" / f"{SID}.db"
+    db.unlink()
+    make_db(db, SID, "/w")
+    agy = Agy(tmp_path, agy="hyperspace-test-no-agy")
+    [session] = agy.discover()
+    assert "links" not in agy.session_metadata(session)
+
+    def reference(idx: int, source: str) -> None:
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO parent_references VALUES (?, ?)",
+            (idx, ld(1, b"trajectory") + b"\x10\x01" + ld(6, source.encode())),
+        )
+        conn.commit()
+        conn.close()
+
+    # A rewind only.
+    reference(0, SID)
+    assert agy.forked_from(SID) is None
+    assert "links" not in agy.session_metadata(session)
+    # A fork, then a rewind in the fork.
+    reference(1, SUB)
+    reference(2, SID)
+    assert agy.session_metadata(session)["links"] == {"forked_from": SUB}
 
 
 def test_trust(tmp_path: Path) -> None:

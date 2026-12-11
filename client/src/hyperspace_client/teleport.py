@@ -16,7 +16,7 @@ import os
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -25,6 +25,7 @@ import httpx
 from hyperspace_client.adapters import (
     HarnessRestore,
     LocalFile,
+    LocalSession,
     Restorer,
     RestoreRefused,
 )
@@ -32,7 +33,6 @@ from hyperspace_client.adapters.claude_code import (
     STUB_MAX,
     TRANSCRIPT,
     ClaudeCode,
-    is_stub,
     sanitize_path,
 )
 from hyperspace_client.api import Api, ApiError
@@ -732,7 +732,7 @@ class ForkResult:
 
 def fork(
     ctx: Context,
-    adapter: ClaudeCode,
+    adapter: Restorer,
     session_id: str,
     workspace: str,
     branch: str | None = None,
@@ -741,16 +741,13 @@ def fork(
     id; the adapter writes the copy in the harness's fork format; the new
     session's first sync uploads it and takes its lease."""
     harness = adapter.harness
+    main = adapter.transcript_rel
     manifest = ctx.api.manifest(harness, session_id)
-    entry = next(
-        (
-            f
-            for f in manifest["files"]
-            if f["path"] == TRANSCRIPT and f["kind"] == "log"
-        ),
-        None,
-    )
-    if entry is None or entry["kind"] != "log":
+    logs: dict[str, LogManifest] = {
+        f["path"]: f for f in manifest["files"] if f["kind"] == "log"
+    }
+    entry = logs.get(main)
+    if entry is None:
         raise TeleportError("the session has no transcript on the server")
     generations = {g["id"]: g for g in entry["generations"]}
     if branch is None:
@@ -767,7 +764,16 @@ def fork(
     if branch not in generations:
         raise TeleportError(f"no generation {branch} in the transcript")
     length = generations[branch]["length"]
-    if length <= STUB_MAX and is_stub(
+    # The generation of each log that follows the branch, by path.
+    chosen: dict[str, GenerationInfo] = {main: generations[branch]}
+    for path in adapter.branch_logs:
+        other = logs.get(path)
+        if other is None:
+            raise TeleportError(f"the session has no {path} on the server")
+        chosen[path] = _same_branch(
+            other, entry, branch, manifest["state"]["state"] == "conflicted"
+        )
+    if length <= STUB_MAX and adapter.is_stub_data(
         _log_bytes(ctx.api, harness, session_id, branch, length)
     ):
         raise TeleportError(
@@ -776,26 +782,26 @@ def fork(
         )
     event = ctx.api.fork(harness, session_id, branch, length)
     new_id = validate_session_id(event["session_id"])
+    # The sync of the new session uses the adapter of its harness.
+    ctx = replace(ctx, adapter=adapter)
     # Copy every remote file, not only files discoverable on this host.
     # Upload from a private staging directory so a shared local plan cannot
     # replace the source plan before its backup is complete.
     with tempfile.TemporaryDirectory(prefix="fork-", dir=ctx.state.directory) as temp:
-        target = Path(temp) / f"{new_id}.jsonl"
-        session = adapter.session_for_transcript(target)
-        assert session is not None
+        session = LocalSession(harness, new_id, Path(temp) / f"{new_id}.jsonl")
         syncer = Syncer(ctx, session, workspace)
         metadata: dict[str, Any] = {}
         for index, item in enumerate(manifest["files"]):
             validate_file_path(item["path"])
             if item["kind"] == "log":
-                gen = (
-                    generations[branch] if item["path"] == TRANSCRIPT else _active(item)
-                )
+                gen = chosen.get(item["path"]) or _active(item)
                 data = _log_bytes(
                     ctx.api, harness, session_id, gen["id"], gen["length"]
                 )
-                if item["path"].endswith(".jsonl"):
-                    data = adapter.fork_records(data, session_id, new_id)
+                try:
+                    data = adapter.fork_log(item["path"], data, session_id, new_id)
+                except RestoreRefused as exc:
+                    raise TeleportError(str(exc)) from None
             else:
                 version = item["versions"][-1]
                 data = ctx.api.read_blob(
@@ -810,9 +816,11 @@ def fork(
                 metadata = syncer.sync_log(local, metadata)
             else:
                 syncer.sync_blob(local)
+        source = manifest.get("metadata", {})
+        metadata = {**adapter.fork_metadata(dict(source)), **metadata}
         # The fork continues the task of the source, so it has the same
         # origin. The transcript does not hold the origin.
-        origin = manifest.get("metadata", {}).get("links", {}).get("origin")
+        origin = source.get("links", {}).get("origin")
         if origin:
             metadata["links"] = {**(metadata.get("links") or {}), "origin": origin}
         ctx.api.add_metadata(
@@ -823,6 +831,32 @@ def fork(
         )
     restored = restore(ctx, adapter, new_id, workspace)
     return ForkResult(session_id, new_id, branch, restored.transcript)
+
+
+def _same_branch(
+    entry: LogManifest, main: LogManifest, branch: str, conflicted: bool
+) -> GenerationInfo:
+    """The generation of a second log on the same branch as generation
+    `branch` of the main log. If the session is not conflicted and `branch`
+    is active, it is the active generation. Else it is the generation to
+    which the host that wrote `branch` appended last: in a conflict, each
+    host appends to its own branch of each log, and the server selects the
+    active generation of each log separately."""
+    if branch == main["active"] and not conflicted:
+        return _active(entry)
+    host = next(_writer(g) for g in main["generations"] if g["id"] == branch)
+    mine = [g for g in entry["generations"] if _writer(g) == host]
+    if not mine:
+        raise TeleportError(
+            f"{entry['path']} has no branch from host {host}, which wrote {branch}"
+        )
+    return max(mine, key=lambda g: g["last_append"])
+
+
+def _writer(gen: GenerationInfo) -> str:
+    """The host of the last append to a generation. An older server gives
+    only the host that created it."""
+    return gen.get("last_host", gen["host"])
 
 
 @dataclass

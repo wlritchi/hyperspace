@@ -145,3 +145,21 @@ class Restorer(Adapter, Protocol):
     def resume_argv(self, session_id: str) -> list[str]:
         """The command that resumes the session in its workspace."""
         ...
+
+    # The logs other than the main log that a fork takes from the branch of
+    # the main log. A fork takes each other log from its active branch.
+    branch_logs: tuple[str, ...]
+
+    def fork_log(self, rel_path: str, data: bytes, old_id: str, new_id: str) -> bytes:
+        """The content of a log of session `old_id` in its fork `new_id`.
+        Raise `RestoreRefused` to stop the fork."""
+        ...
+
+    def fork_metadata(self, source: dict[str, Any]) -> dict[str, Any]:
+        """The metadata that a fork takes from the server metadata of its
+        source, for data that the files of the fork do not give."""
+        ...
+
+    def server_metadata(self, metadata: dict[str, Any]) -> dict[str, Any]:
+        """The keys of `metadata` that go to the server."""
+        ...

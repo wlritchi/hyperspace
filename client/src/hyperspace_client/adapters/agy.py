@@ -535,18 +535,34 @@ class Agy:
                 meta["last_timestamp"] = created
         return meta
 
+    def forked_from(self, session_id: str) -> str | None:
+        """The conversation that this conversation is a fork of (R-13)."""
+        try:
+            ids = agy_db.read_parent_ids(self.db_path(session_id))
+        except sqlite3.Error:
+            return None
+        found = agy_db.forked_from(ids, session_id)
+        return found if found is not None and _ID.fullmatch(found) else None
+
     def session_metadata(self, session: LocalSession) -> dict[str, Any]:
         """The metadata that is not in the log: the title, the parent of a
-        subagent's conversation, and the version of agy."""
+        subagent's conversation, the source of a fork, and the version of
+        agy."""
         out: dict[str, Any] = {}
         found = self._summaries().get(session.session_id)
         title = found.title if found is not None and found.title else None
         title = title or self._summary(session.session_id).get("Title")
         if isinstance(title, str) and title:
             out["title"] = title[:500]
+        links: dict[str, str] = {}
         parent = self.parent(session.session_id)
         if parent is not None:
-            out["links"] = {"parent": parent}
+            links["parent"] = parent
+        source = self.forked_from(session.session_id)
+        if source is not None:
+            links["forked_from"] = source
+        if links:
+            out["links"] = links
         version = self.harness_version()
         if version:
             out["harness_version"] = version
@@ -662,6 +678,37 @@ class Agy:
 
     def resume_argv(self, session_id: str) -> list[str]:
         return [self.agy, "--conversation", session_id]
+
+    # --- Fork (R-13) ---------------------------------------------------------------
+
+    # The database must have the same branch as the log.
+    branch_logs: tuple[str, ...] = (ROWS,)
+
+    @staticmethod
+    def fork_log(rel_path: str, data: bytes, old_id: str, new_id: str) -> bytes:
+        """The row log of the fork: a snapshot of the database that agy's
+        `/fork` would make. The other logs do not contain the conversation
+        id, and do not change."""
+        if rel_path != ROWS:
+            return data
+        snap = agy_db.replay(data)
+        if not snap.schema.get("sql"):
+            raise RestoreRefused("the backup of the conversation database is empty")
+        if not agy_db.fork(snap, old_id, new_id):
+            raise RestoreRefused(
+                f"cannot fork {old_id}: its database has an unknown format"
+            )
+        return agy_db.dump(snap)
+
+    @staticmethod
+    def fork_metadata(source: dict[str, Any]) -> dict[str, Any]:
+        """The title and the agy version, which agy keeps outside the files
+        of a conversation."""
+        return {k: source[k] for k in ("title", "harness_version") if k in source}
+
+    @staticmethod
+    def server_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in metadata.items() if not k.startswith("_")}
 
     # --- Tail ----------------------------------------------------------------------
 

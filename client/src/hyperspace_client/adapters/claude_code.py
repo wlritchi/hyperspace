@@ -988,6 +988,20 @@ class ClaudeCode:
     def resume_argv(session_id: str) -> list[str]:
         return ["claude", "--resume", session_id]
 
+    # --- Fork ----------------------------------------------------------------
+
+    branch_logs: tuple[str, ...] = ()
+
+    @classmethod
+    def fork_log(cls, rel_path: str, data: bytes, old_id: str, new_id: str) -> bytes:
+        if rel_path.endswith(".jsonl"):
+            return cls.fork_records(data, old_id, new_id)
+        return data
+
+    @staticmethod
+    def fork_metadata(source: dict[str, Any]) -> dict[str, Any]:
+        return {}
+
     # --- Files ---------------------------------------------------------------
 
     def files(self, session: LocalSession, metadata: dict[str, Any]) -> list[LocalFile]:

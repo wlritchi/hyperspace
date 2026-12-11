@@ -6,7 +6,8 @@ See "The row log" in the agy restore spec. agy changes its database in place
 A replay of the log gives a database that agy resumes (R-5).
 
 This module knows SQLite, not the meaning of agy's tables, except in
-`set_workspace`, which edits one protobuf of agy (R-7).
+`set_workspace`, which edits one protobuf of agy (R-7), and in the functions
+of forks (R-13).
 """
 
 from __future__ import annotations
@@ -18,7 +19,9 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Iterator
+import time
+import uuid
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -82,6 +85,11 @@ def _put(table: str, key: Any, row: dict[str, Value]) -> dict[str, Any]:
 
 def _line(record: dict[str, Any]) -> bytes:
     return json.dumps(record, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+
+
+def dump(snap: Snapshot) -> bytes:
+    """A row log whose replay gives `snap`: a compacted log."""
+    return b"".join(_line(r) for r in snap.records())
 
 
 def _hash(record: dict[str, Any]) -> str:
@@ -339,7 +347,7 @@ class RowLog:
         elif not self.log.exists():
             self.log.touch()
         if self._too_large(snap):
-            _atomic(self.log, b"".join(_line(r) for r in snap.records()))
+            _atomic(self.log, dump(snap))
         self._save(stamp, new_schema, new_hashes)
         return bool(lines)
 
@@ -504,4 +512,144 @@ def set_workspace(snap: Snapshot, session_id: str, uri: str) -> bool:
     if _URI_FIELD not in seen:
         out += _ld(_URI_FIELD, value)
     snap.rows[key] = {**row, "data": bytes(out)}
+    return True
+
+
+# --- Forks (R-13) ------------------------------------------------------------------
+#
+# agy's `/fork` copies the database under a new id. It gives the copy a new
+# `trajectory_meta` row (a new `trajectory_id`, and the new id as
+# `cascade_id`), writes the new id in field 6, a new time in field 2 and a new
+# UUID in field 3 of `trajectory_metadata_blob`, and adds a
+# `parent_references` row. `/rewind` also adds such a row, which names the
+# conversation itself (measured with agy 1.5.22).
+
+_TRAJECTORY_TABLE = "trajectory_meta"
+_PARENTS_TABLE = "parent_references"
+_STEPS_TABLE = "steps"
+_CREATED_FIELD = 2
+_UUID_FIELD = 3
+# The fields of a `parent_references` row: the `trajectory_id` of the
+# source, the index of the last step that the copy keeps, and the source id.
+_PARENT_TRAJECTORY_FIELD = 1
+_PARENT_STEP_FIELD = 2
+_PARENT_ID_FIELD = 6
+# Fields 3, 4 and 5 of a `parent_references` row. agy 1.5.22 wrote these
+# values in each row of a `/fork` and of a `/rewind`; their meaning is not
+# known.
+_PARENT_CONSTANTS = ((3, 4), (4, 15), (5, 2))
+_UUID = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _vfield(num: int, value: int) -> bytes:
+    """A varint field. Proto3 does not write a field that has the value 0."""
+    return _enc_varint(num << 3) + _enc_varint(value) if value else b""
+
+
+def parent_ids(rows: Iterable[tuple[Value, ...]]) -> list[str]:
+    """The conversation ids (field 6) of `parent_references` rows, given as
+    1-tuples of their `data` value. A row that does not parse is skipped."""
+    out: list[str] = []
+    for (data,) in rows:
+        if not isinstance(data, bytes):
+            continue
+        try:
+            fields = _fields(data)
+        except ValueError:
+            continue
+        for num, _, payload in fields:
+            if num == _PARENT_ID_FIELD and payload is not None:
+                out.append(payload.decode(errors="replace"))
+    return out
+
+
+def read_parent_ids(path: Path) -> list[str]:
+    """The conversation ids of the `parent_references` rows of a database,
+    in the order of their index. Raise `sqlite3.Error` if the database or
+    the table cannot be read."""
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=_TIMEOUT)
+    try:
+        return parent_ids(
+            db.execute(f"SELECT data FROM {_quote(_PARENTS_TABLE)} ORDER BY idx")
+        )
+    finally:
+        db.close()
+
+
+def forked_from(ids: list[str], session_id: str) -> str | None:
+    """The conversation that `session_id` is a fork of: the id of the last
+    `parent_references` row that names a different conversation. A row of a
+    rewind names the conversation itself. The earlier rows, which a fork
+    copies from its source, name the ancestors of the source."""
+    for found in reversed(ids):
+        if found != session_id:
+            return found
+    return None
+
+
+def _int_keys(snap: Snapshot, table: str) -> list[int]:
+    keys: list[int] = []
+    for t, key in snap.rows:
+        value = json.loads(key) if t == table else None
+        if isinstance(value, int):
+            keys.append(value)
+    return keys
+
+
+def fork(snap: Snapshot, old_id: str, new_id: str) -> bool:
+    """Change `snap`, a copy of the database of `old_id`, into the database
+    of its fork `new_id`, as agy's `/fork` does. The `steps` rows do not
+    change. Return False, with no change, if the database does not have the
+    layout of agy 1.5.22."""
+    found = _meta(snap)
+    trajectories = [k for k in snap.rows if k[0] == _TRAJECTORY_TABLE]
+    if found is None or len(trajectories) != 1:
+        return False
+    old_key = trajectories[0]
+    trajectory = snap.rows[old_key]
+    source_trajectory = trajectory.get("trajectory_id")
+    if (
+        trajectory.get("cascade_id") != old_id
+        or not isinstance(source_trajectory, str)
+        or json.loads(old_key[1]) != source_trajectory
+    ):
+        return False
+    key, row, data = found
+    try:
+        fields = _fields(data)
+    except ValueError:
+        return False
+    if not any(n == _ID_FIELD and p == old_id.encode() for n, _, p in fields):
+        return False
+
+    now = time.time_ns()
+    created = _vfield(1, now // 10**9) + _vfield(2, now % 10**9)
+    out = bytearray()
+    for num, raw, payload in fields:
+        if num == _ID_FIELD:
+            out += _ld(_ID_FIELD, new_id.encode())
+        elif num == _CREATED_FIELD and payload is not None:
+            out += _ld(_CREATED_FIELD, created)
+        elif num == _UUID_FIELD and payload is not None and _UUID.fullmatch(payload):
+            out += _ld(_UUID_FIELD, str(uuid.uuid4()).encode())
+        else:
+            out += raw
+    snap.rows[key] = {**row, "data": bytes(out)}
+
+    new_trajectory = str(uuid.uuid4())
+    del snap.rows[old_key]
+    snap.rows[_key(_TRAJECTORY_TABLE, new_trajectory)] = {
+        **trajectory,
+        "trajectory_id": new_trajectory,
+        "cascade_id": new_id,
+    }
+
+    reference = (
+        _ld(_PARENT_TRAJECTORY_FIELD, source_trajectory.encode())
+        + _vfield(_PARENT_STEP_FIELD, max(_int_keys(snap, _STEPS_TABLE), default=0))
+        + b"".join(_vfield(n, v) for n, v in _PARENT_CONSTANTS)
+        + _ld(_PARENT_ID_FIELD, old_id.encode())
+    )
+    index = max(_int_keys(snap, _PARENTS_TABLE), default=-1) + 1
+    snap.rows[_key(_PARENTS_TABLE, index)] = {"idx": index, "data": reference}
     return True

@@ -118,6 +118,16 @@ state. A second empty `HOME` stood for a different host. `<data>` is
   rows do not change, and they still contain the source id. The fork's
   `transcript_full.jsonl` starts at the fork; agy does not copy the source
   log. `/rewind` also adds a `parent_references` row, to its own conversation.
+  A second probe (phase 4) gave the details. `/fork` also writes a new time (a
+  timestamp message) in field 2 and a new UUID in field 3 of
+  `trajectory_metadata_blob`; agy's index has that UUID too. A turn does not
+  change fields 2 and 3. A `parent_references` row has, in order: field 1, the
+  `trajectory_id` of the source (for a rewind, the replaced trajectory); field
+  2, the index of the last step that the copy keeps; fields 3, 4 and 5, the
+  varints 4, 15 and 2 in each row of a fork and of a rewind (their meaning is
+  not known); field 6, the conversation id. A fork keeps the rows of its
+  source, so the rows of a fork of a fork name the first source, then the
+  second.
 - **R-14. Log after a rewind.** `/rewind` does not change
   `transcript_full.jsonl`. agy appends the new steps with step indexes that
   the log already has. G-2 thus holds also for rewinds.
@@ -287,15 +297,29 @@ no agy process, as agy's `/fork` does (R-13):
 
 1. The server gives the new id.
 2. The adapter replays the branch of `db.jsonl` into a new db. It changes the
-   `trajectory_meta` row (a new random `trajectory_id`, and the new id) and
-   field 6 of `trajectory_metadata_blob`. It does not change the `steps` rows,
-   as agy does not. It does not add a `parent_references` row: the server
-   records `forked_from`.
+   `trajectory_meta` row (a new random `trajectory_id`, and the new id),
+   fields 2 (the time of the fork), 3 (a new UUID) and 6 (the new id) of
+   `trajectory_metadata_blob`, and adds a `parent_references` row with the
+   layout of R-13 that names the source. It does not change the `steps` rows,
+   as agy does not. The fork's db is thus the db that `/fork` makes, and the
+   detection below gives the correct link also for a fork of a conversation
+   that agy forked (see "Decisions"). The server records `forked_from` too.
 3. It writes a new `db.jsonl` from the new db (a snapshot), and copies
    `transcript_full.jsonl` without change: its records do not contain the
    conversation id. Unlike agy's `/fork`, the fork's log thus has the history.
 4. It copies the blobs, uploads all files as the new session, and restores it
-   as the main spec says.
+   as the main spec says. The fork gets the title and the agy version of the
+   source from the server metadata: agy keeps them outside the files of the
+   conversation.
+
+**The branch of `db.jsonl`.** `--branch G` names a generation of
+`transcript_full.jsonl`. If the session is not conflicted and G is active, the
+fork uses the active generation of `db.jsonl`. Else it uses the generation of
+`db.jsonl` to which the host of the last append to G appended last: in a
+conflict, each host appends to its own branch of each log, and the server
+selects the active generation of each log separately. The manifest gives the
+host of the last append to each generation as `last_host`. With an older
+server, the client uses the host that made the generation.
 
 A fork does not copy the children. The fork's agent cannot message the
 subagents of the source.
@@ -303,9 +327,11 @@ subagents of the source.
 ## Detection of agy's own forks
 
 A fork that the user makes with `/fork` is a new conversation, and part 1
-backs it up as a new session. The adapter sets `forked_from` when the db has a
-`parent_references` row whose field 6 is a different conversation id (R-13). A
-rewind adds a row with the conversation's own id, and does not make a link.
+backs it up as a new session. The adapter sets `forked_from` to the
+conversation of the last `parent_references` row whose field 6 is a different
+conversation id (R-13). A rewind adds a row with the conversation's own id,
+and does not make a link. The earlier rows, which a fork copies from its
+source, name the ancestors of the source.
 
 ## Implementation phases
 
@@ -365,3 +391,8 @@ The user made these decisions on 2026-12-11:
   so the two models differ.
 - **The project file.** The restore writes the default project file when it is
   missing (step 6 of "Restore").
+- **The row of a fork.** `hyperspace fork` adds a `parent_references` row as
+  agy's `/fork` does, with the constant fields 3 to 5 of R-13. Without it, the
+  fork keeps only the rows of its source, and the detection gives the source
+  of the source as `forked_from` for a fork of a conversation that agy forked.
+  The risk: the meaning of fields 3 to 5 is not known.

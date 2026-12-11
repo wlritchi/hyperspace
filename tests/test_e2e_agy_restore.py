@@ -25,7 +25,7 @@ from hyperspace_client.agy_driver import AgyDriver, Tmux
 from hyperspace_client.api import ApiError
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
-from hyperspace_client.teleport import TeleportError, restore, restore_held
+from hyperspace_client.teleport import TeleportError, fork, restore, restore_held
 
 ROOT = "4444bddc-7a7d-4e46-babf-0af101212e59"
 CHILD = "29d5a2b4-d07d-45ab-9ff9-e8c3db843099"
@@ -285,6 +285,80 @@ def test_driver_restores_held_sessions(
     shutil.rmtree(runner.data / "conversations")
     driver.restore()
     assert not runner.agy.has_conversation(ROOT)
+
+
+def steps_of(snap: agy_db.Snapshot) -> dict[agy_db.Key, dict[str, agy_db.Value]]:
+    return {k: r for k, r in snap.rows.items() if k[0] == "steps"}
+
+
+def test_fork(backed_up: Host, runner: Host) -> None:
+    """A fork with no agy process: the database of the fork is the one that
+    agy's `/fork` makes, the log has the history, and the fork restores as
+    any session (see "Fork" in the agy restore spec)."""
+    result = fork(runner.ctx, runner.agy, ROOT, RUNNER_WS)
+    new = result.new_id
+    assert new != ROOT
+    assert result.transcript == runner.agy.log_path(new)
+    source = agy_db.read(backed_up.data / "conversations" / f"{ROOT}.db")
+    db = runner.data / "conversations" / f"{new}.db"
+    copy = agy_db.read(db)
+    [trajectory] = [r for k, r in copy.rows.items() if k[0] == "trajectory_meta"]
+    assert trajectory["cascade_id"] == new
+    assert agy_db.read_parent_ids(db) == [ROOT]
+    assert steps_of(copy) == steps_of(source)
+    assert agy_db.workspace_uri(copy) == f"file://{RUNNER_WS}"
+    assert result.transcript.read_bytes() == backed_up.agy.log_path(ROOT).read_bytes()
+    out = runner.agy.brain_dir(new) / ".system_generated" / "steps" / "1"
+    assert (out / "output.txt").read_text() == "tool output"
+    assert runner.agy.find_transcripts(new) == [result.transcript]
+    # The fork does not copy the children, and the source does not change.
+    assert not runner.agy.has_conversation(ROOT)
+    assert not runner.agy.has_conversation(CHILD)
+    api = runner.ctx.api
+    assert list(api.all_sessions(harness="agy", parent=new)) == []
+    manifest = api.manifest("agy", new)
+    assert manifest["forked_from"]["session_id"] == ROOT
+    assert manifest["metadata"]["title"] == f"title {ROOT[:4]}"
+    lease = manifest["state"]["lease"]
+    assert (lease["state"], lease["host"]) == ("held", "runner-1")
+    # The next sync of the fork finds the source in the database.
+    [session] = [s for s in runner.agy.discover() if s.session_id == new]
+    assert not Syncer(runner.ctx, session, RUNNER_WS).run().errors
+    links = api.manifest("agy", new)["metadata"]["links"]
+    assert links["forked_from"] == ROOT
+
+
+def turn(host: Host, steps: list[int]) -> None:
+    """A turn of the agent on `host`: new steps in the log and the db."""
+    with host.agy.log_path(ROOT).open("a") as f:
+        for idx in steps:
+            step = {"step_index": idx, "type": "PLANNER_RESPONSE", "content": host.name}
+            f.write(json.dumps(step) + "\n")
+    for idx in steps:
+        add_step(host.data / "conversations" / f"{ROOT}.db", ROOT, idx)
+
+
+def test_fork_of_a_branch(backed_up: Host, runner: Host) -> None:
+    """In a conflict, the database of a fork comes from the same host as
+    the branch of the log."""
+    restore(runner.ctx, runner.agy, ROOT, RUNNER_WS, steal=True)
+    turn(runner, [2])
+    [session] = [s for s in runner.agy.discover() if s.session_id == ROOT]
+    assert not Syncer(runner.ctx, session, RUNNER_WS).run().errors
+    # The laptop was off during the steal, and its user kept working.
+    turn(backed_up, [2, 3])
+    back_up(backed_up)
+    api = runner.ctx.api
+    state = api.manifest("agy", ROOT)["state"]
+    assert state["state"] == "conflicted"
+    with pytest.raises(TeleportError, match="choose a branch"):
+        fork(runner.ctx, runner.agy, ROOT, RUNNER_WS)
+    for host, steps in (("laptop", 4), ("runner-1", 3)):
+        [branch] = [b for b in state["branches"] if b["host"] == host]
+        result = fork(runner.ctx, runner.agy, ROOT, RUNNER_WS, branch["generation"])
+        copy = agy_db.read(runner.data / "conversations" / f"{result.new_id}.db")
+        assert len(steps_of(copy)) == steps
+        assert len(result.transcript.read_bytes().splitlines()) == steps
 
 
 def test_a_backup_with_no_rows(
