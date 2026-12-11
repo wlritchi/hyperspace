@@ -1,8 +1,8 @@
 # Hyperspace: restore, teleport and fork of agy sessions
 
-Status: draft. Date: 2026-12-11. This spec is part 2 of "Later parts" in the
-[agy sessions spec](2026-12-11-agy-sessions.md) (part 1). It uses the terms of
-the [main spec](2026-10-12-hyperspace.md), the
+Status: accepted. Date: 2026-12-11. This spec is part 2 of "Later parts" in
+the [agy sessions spec](2026-12-11-agy-sessions.md) (part 1). It uses the
+terms of the [main spec](2026-10-12-hyperspace.md), the
 [launcher options spec](2026-12-02-launcher-options.md) and part 1.
 
 ## Problem
@@ -171,7 +171,7 @@ The adapter backs up a db as a log of its rows, not as a copy of its file.
 
 | Server path                                    | Kind | Local file                                                |
 | ---------------------------------------------- | ---- | --------------------------------------------------------- |
-| transcript (the name that part 1 gives it)     | log  | `brain/<id>/.system_generated/logs/transcript_full.jsonl` |
+| `transcript_full.jsonl`                        | log  | `brain/<id>/.system_generated/logs/transcript_full.jsonl` |
 | `db.jsonl`                                     | log  | `$XDG_STATE_HOME/hyperspace/agy/<source>/<id>/db.jsonl`   |
 | `brain/.system_generated/steps/<n>/output.txt` | blob | the same path under `brain/<id>/` (tool results)          |
 | `brain/.system_generated/messages/<name>`      | blob | the same path under `brain/<id>/`                         |
@@ -233,7 +233,7 @@ spec. The steps that are specific to agy:
 8. **Resume.** The restore prints `agy --conversation <id>`. With `--resume`,
    it runs that command in the target workspace.
 
-The restore does not change `trustedWorkspaces` (see "Open questions").
+The restore does not change `trustedWorkspaces` (see "Decisions").
 
 `--no-tool-results` skips `steps/<n>/output.txt`. The `steps` rows hold the
 absolute paths of these files (R-11). The paths change when `HOME` changes.
@@ -342,17 +342,19 @@ adapter from the harness of the session.
 - A manual check with a real agy, as in the spike: restore on a second `HOME`
   and ask the agent for a fact from before the restore.
 
-## Open questions
+## Decisions
+
+The user made these decisions on 2026-12-11:
 
 - **Trust.** A runner resumes a restored session with no person at the
-  terminal, and agy shows the trust prompt for a new workspace. Options: the
-  runner's setup trusts its workspace (host configuration, as the login); or a
-  client setting lets `restore` add the target workspace to
-  `trustedWorkspaces`. This spec takes the first option.
-- **Subagents as child sessions.** The main spec says that subagents are not
-  child sessions, and Claude Code subagents are files of the parent session.
-  Part 1 makes agy subagents child sessions. The alternative is to back up a
-  subagent's files in the root session (`subagents/<child>/db.jsonl`), so that
-  a restore needs one lease. This spec follows part 1.
-- **The project file.** Is a write of the default project file acceptable, or
-  must the runner's setup make it?
+  terminal. Its setup trusts its workspace in `trustedWorkspaces`: trust is
+  host configuration, as the agy login is. Hyperspace never writes
+  `settings.json`. A resume in a workspace that is not trusted fails with the
+  trust reason of part 1.
+- **Subagents.** agy subagents stay child sessions, as part 1 makes them, with
+  a lease for each conversation. Restore and teleport act on the root session
+  and bring its children. The main spec says that Claude Code subagents are
+  not child sessions; agy subagents are separate conversations of the harness,
+  so the two models differ.
+- **The project file.** The restore writes the default project file when it is
+  missing (step 6 of "Restore").
