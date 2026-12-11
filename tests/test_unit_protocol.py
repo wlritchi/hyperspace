@@ -202,8 +202,14 @@ def test_heartbeat_validation() -> None:
         "final": True,
         "wakes": True,
         "launches": True,
+        "harnesses": ["claude-code", "agy"],
     }
     assert validate_heartbeat(full) == full
+    assert validate_heartbeat({"interval": 60, "harnesses": ["agy", "agy"]}) == {
+        "interval": 60,
+        "sessions": [],
+        "harnesses": ["agy"],
+    }
     assert "wakes" not in validate_heartbeat({"interval": 60, "wakes": False})
     assert "launches" not in validate_heartbeat({"interval": 60, "launches": False})
     assert validate_heartbeat({"interval": 3600}) == {"interval": 3600, "sessions": []}
@@ -229,6 +235,10 @@ def test_heartbeat_validation() -> None:
         {"interval": 60, "source": "../x"},
         {"interval": 60, "source": "x" * 65},
         {"interval": 60, "source": 3},
+        {"interval": 60, "harnesses": "agy"},
+        {"interval": 60, "harnesses": ["Agy"]},
+        {"interval": 60, "harnesses": [3]},
+        {"interval": 60, "harnesses": [f"h{i}" for i in range(17)]},
     ):
         with pytest.raises(ValidationError):
             validate_heartbeat(bad)

@@ -33,6 +33,7 @@ from typing import Any, Concatenate
 
 from framelog import FrameLog
 from hyperspace_protocol import (
+    DEFAULT_HARNESSES,
     MAX_BODY,
     REOPEN_NOTE_PREFIX,
     BlobManifest,
@@ -431,6 +432,11 @@ _MIGRATIONS: list[str] = [
         account, origin, COALESCE(last_activity, created)
     ) WHERE origin IS NOT NULL;
     """,
+    # The harnesses that the launcher of a source can start, as a JSON list.
+    # NULL: the heartbeat had no `harnesses` (DEFAULT_HARNESSES).
+    """
+    ALTER TABLE host_heartbeats ADD COLUMN harnesses TEXT;
+    """,
 ]
 
 # `recheck_conflict` compares two branches in pieces of this size.
@@ -730,6 +736,13 @@ def _past_expiry(received: str, interval: int, now: str) -> bool:
     """True if a heartbeat at `received` with `interval` expired at `now`."""
     age = _parse_iso(now) - _parse_iso(received)
     return age > timedelta(seconds=HEARTBEAT_EXPIRY * interval)
+
+
+def _harnesses(heartbeat: sqlite3.Row) -> list[str]:
+    """The harnesses that the launcher of a heartbeat's source can start."""
+    if heartbeat["harnesses"] is None:
+        return list(DEFAULT_HARNESSES)
+    return json.loads(heartbeat["harnesses"])
 
 
 def _new_id(prefix: str) -> str:
@@ -2302,7 +2315,7 @@ class Store:
             # send `wakes`, and they must not clear the marks of the launcher
             # of the same source. A launcher that stops clears them. A
             # launcher that acts on wakes and not on launches clears the
-            # launch mark.
+            # launch mark. The harnesses go with the marks.
             final = request.get("final", False)
             wakes = request.get("wakes", False) and not final
             launches = request.get("launches", False) and not final
@@ -2311,10 +2324,10 @@ class Store:
                 INSERT INTO host_heartbeats
                 (account, host, source, received, interval, final, unclosed,
                  wakes_received, wakes_interval,
-                 launches_received, launches_interval)
+                 launches_received, launches_interval, harnesses)
                 VALUES (:account, :host, :source, :now, :interval, :final,
                         :unclosed, :wakes_received, :wakes_interval,
-                        :launches_received, :launches_interval)
+                        :launches_received, :launches_interval, :harnesses)
                 ON CONFLICT (account, host, source) DO UPDATE SET
                     received = excluded.received,
                     interval = excluded.interval,
@@ -2329,7 +2342,9 @@ class Store:
                         ELSE launches_received END,
                     launches_interval = CASE WHEN :set_launch_mark
                         THEN excluded.launches_interval
-                        ELSE launches_interval END
+                        ELSE launches_interval END,
+                    harnesses = CASE WHEN :set_launch_mark
+                        THEN excluded.harnesses ELSE harnesses END
                 """,
                 {
                     "account": account,
@@ -2345,6 +2360,11 @@ class Store:
                     "launches_received": now if launches else None,
                     "launches_interval": request["interval"] if launches else None,
                     "set_launch_mark": int(wakes or launches or final),
+                    "harnesses": (
+                        json.dumps(request["harnesses"])
+                        if "harnesses" in request
+                        else None
+                    ),
                 },
             )
             return {"received": now, "recorded": recorded}
@@ -2427,16 +2447,18 @@ class Store:
             return None
         return {"received": row["received"], "count": row["count"]}
 
-    def _acts_on_wakes(self, account: str, host: str, now: str) -> bool:
-        """True if a launcher that acts on wakes runs on `host`: a heartbeat
-        of a source of the host with `wakes: true` has not expired."""
+    def _acts_on_wakes(self, account: str, host: str, harness: str, now: str) -> bool:
+        """True if a launcher that acts on wakes of `harness` runs on `host`:
+        a heartbeat of a source of the host with `wakes: true` and with the
+        harness in its `harnesses` has not expired."""
         rows = self._db.execute(
-            "SELECT wakes_received, wakes_interval FROM host_heartbeats "
+            "SELECT wakes_received, wakes_interval, harnesses FROM host_heartbeats "
             "WHERE account = ? AND host = ? AND wakes_received IS NOT NULL",
             (account, host),
         ).fetchall()
         return any(
             not _past_expiry(r["wakes_received"], r["wakes_interval"], now)
+            and harness in _harnesses(r)
             for r in rows
         )
 
@@ -2496,7 +2518,7 @@ class Store:
             if liveness is not None and liveness["state"] == "live":
                 return "live"
             if lease["state"] == "held" and self._acts_on_wakes(
-                key.account, session["lease_host"], now
+                key.account, session["lease_host"], key.harness, now
             ):
                 return "waking"
             return "queued"
@@ -2517,17 +2539,21 @@ class Store:
 
     # --- Launches -------------------------------------------------------
 
-    def _acts_on_launches(self, account: str, host: str, now: str) -> bool:
-        """True if a launcher that acts on launches runs on `host`: a
-        heartbeat of a source of the host with `launches: true` has not
-        expired."""
+    def _acts_on_launches(
+        self, account: str, host: str, harness: str, now: str
+    ) -> bool:
+        """True if a launcher that acts on launches of `harness` runs on
+        `host`: a heartbeat of a source of the host with `launches: true` and
+        with the harness in its `harnesses` has not expired."""
         rows = self._db.execute(
-            "SELECT launches_received, launches_interval FROM host_heartbeats "
+            "SELECT launches_received, launches_interval, harnesses "
+            "FROM host_heartbeats "
             "WHERE account = ? AND host = ? AND launches_received IS NOT NULL",
             (account, host),
         ).fetchall()
         return any(
             not _past_expiry(r["launches_received"], r["launches_interval"], now)
+            and harness in _harnesses(r)
             for r in rows
         )
 
@@ -2599,6 +2625,14 @@ class Store:
         with self._tx():
             return self._expire_claims(self.now())
 
+    def _has_session_id(self, account: str, session_id: str) -> bool:
+        """True if the account has a session with this id, of any harness."""
+        row = self._db.execute(
+            "SELECT 1 FROM sessions WHERE account = ? AND session_id = ? LIMIT 1",
+            (account, session_id),
+        ).fetchone()
+        return row is not None
+
     def launch(
         self, account: str, harness: str, caller: str, request: LaunchRequest
     ) -> LaunchResponse:
@@ -2637,9 +2671,9 @@ class Store:
                     return {"launch": row["id"], "verdict": row["verdict"]}
             for link in ("parent", "origin"):
                 sid = request.get(link)
-                if sid is not None and (
-                    self._session_row(SessionKey(account, harness, sid)) is None
-                ):
+                # A link can name a session of a different harness: for
+                # example, an agy session that a Claude Code session started.
+                if sid is not None and not self._has_session_id(account, sid):
                     raise StoreError(
                         "bad_request", f"{link} is not a session in the account"
                     )
@@ -2647,7 +2681,9 @@ class Store:
             if self.get_host(account, host) is None:
                 raise NotFound("no such host")
             verdict: LaunchVerdict = (
-                "starting" if self._acts_on_launches(account, host, now) else "queued"
+                "starting"
+                if self._acts_on_launches(account, host, harness, now)
+                else "queued"
             )
             launch_id = _new_id("l")
             self._db.execute(

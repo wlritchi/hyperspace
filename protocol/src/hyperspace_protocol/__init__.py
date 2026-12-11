@@ -39,6 +39,9 @@ CAP_LAUNCH = "launch"
 # `origin=` for `GET /sessions`, a column copy of `links.origin`, and `origin`
 # in a launch (see the follow-ups spec).
 CAP_SESSION_ORIGIN = "session-origin"
+# `harnesses` in a heartbeat: the wake and launch verdicts count only a
+# launcher that can start the harness (see the agy sessions spec).
+CAP_HEARTBEAT_HARNESSES = "heartbeat-harnesses"
 CAPABILITIES = [
     CAP_WORKSPACE_UTF8,
     CAP_RESTORE_PRECONDITION,
@@ -49,6 +52,7 @@ CAPABILITIES = [
     CAP_WAKE,
     CAP_LAUNCH,
     CAP_SESSION_ORIGIN,
+    CAP_HEARTBEAT_HARNESSES,
 ]
 
 # One request carries at most this much uncompressed file data. The client
@@ -65,6 +69,10 @@ MAX_WORKSPACE_LENGTH = 4096
 MAX_STATUS_NOTE = 300
 MAX_STATUS_EXCERPT = 1000
 MAX_HEARTBEAT_SESSIONS = 1000
+# A heartbeat names at most this many harnesses.
+MAX_HEARTBEAT_HARNESSES = 16
+# The harnesses of a heartbeat with no `harnesses` field (an older client).
+DEFAULT_HARNESSES = ("claude-code",)
 # Heartbeat intervals, in seconds.
 MIN_HEARTBEAT_INTERVAL = 10
 MAX_HEARTBEAT_INTERVAL = 3600
@@ -378,6 +386,21 @@ def validate_heartbeat(value: dict[str, Any]) -> HeartbeatRequest:
         raise ValidationError("launches must be a boolean")
     if launches:
         request["launches"] = True
+    if "harnesses" in value:
+        names = value["harnesses"]
+        if not isinstance(names, list):
+            raise ValidationError("harnesses must be a list")
+        if len(cast(list[Any], names)) > MAX_HEARTBEAT_HARNESSES:
+            raise ValidationError(
+                f"harnesses has more than {MAX_HEARTBEAT_HARNESSES} entries"
+            )
+        harnesses: list[str] = []
+        for name in cast(list[Any], names):
+            if not isinstance(name, str):
+                raise ValidationError("each harness must be a string")
+            if validate_harness(name) not in harnesses:
+                harnesses.append(name)
+        request["harnesses"] = harnesses
     return cast(HeartbeatRequest, request)
 
 
@@ -834,6 +857,10 @@ class HeartbeatRequest(TypedDict):
     # heartbeat with `wakes` and without `launches` clears the launch mark of
     # the source; a heartbeat without both keeps it.
     launches: NotRequired[bool]
+    # The harnesses that the launcher of this source can start. The server
+    # keeps the value of the last heartbeat that sets the wake or launch
+    # marks. Absent: `DEFAULT_HARNESSES`.
+    harnesses: NotRequired[list[str]]
 
 
 class HeartbeatResponse(TypedDict):

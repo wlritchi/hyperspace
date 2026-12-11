@@ -181,6 +181,26 @@ def test_verdict_follows_the_launch_mark(store: Store, clock: Clock) -> None:
     assert store.launch(ACCOUNT, HARNESS, "laptop", request())["verdict"] == "queued"
 
 
+def test_starting_needs_a_launcher_of_the_harness(store: Store) -> None:
+    def verdict(harness: str) -> str:
+        return store.launch(ACCOUNT, harness, "laptop", request())["verdict"]
+
+    beat(store, wakes=True, launches=True)
+    assert (verdict(HARNESS), verdict("agy")) == ("starting", "queued")
+    beat(store, source="agy", wakes=True, launches=True, harnesses=["agy"])
+    assert (verdict(HARNESS), verdict("agy")) == ("starting", "starting")
+    beat(store, wakes=True, launches=True, harnesses=["agy"])
+    assert verdict(HARNESS) == "queued"
+
+
+def test_links_can_name_a_session_of_another_harness(store: Store) -> None:
+    start(store, PARENT)
+    lid = store.launch(ACCOUNT, "agy", "laptop", request(origin=PARENT.session_id))[
+        "launch"
+    ]
+    assert store.get_launch(ACCOUNT, "agy", lid)["origin"] == PARENT.session_id
+
+
 def test_a_second_source_keeps_the_host_marked(store: Store) -> None:
     beat(store, source="a", wakes=True, launches=True)
     beat(store, source="b", wakes=True)

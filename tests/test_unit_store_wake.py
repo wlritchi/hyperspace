@@ -237,6 +237,27 @@ def test_hook_heartbeat_keeps_the_mark(store: Store, clock: Clock) -> None:
     assert store.wake(KEY, 1) == "waking"
 
 
+def test_waking_needs_a_launcher_of_the_harness(store: Store) -> None:
+    agy = SessionKey("acct", "agy", "a1")
+    start(store)
+    start(store, agy)
+    # A heartbeat with no `harnesses` (an older client) starts Claude Code.
+    beat(store, "laptop", wakes=True)
+    assert store.wake(KEY, 1) == "waking"
+    assert store.wake(agy, 1) == "queued"
+    beat(store, "laptop", source="agy", wakes=True, harnesses=["agy"])
+    assert store.wake(agy, 1) == "waking"
+    # A source that starts only agy does not wake a Claude Code session.
+    beat(store, "laptop", wakes=True, harnesses=["agy"])
+    assert store.wake(KEY, 1) == "queued"
+    # A hook heartbeat with no `wakes` keeps the harnesses of the mark.
+    beat(store, "laptop", source="agy")
+    assert store.wake(agy, 1) == "waking"
+    beat(store, "laptop", source="agy", final=True)
+    beat(store, "laptop", final=True)
+    assert store.wake(agy, 1) == "queued"
+
+
 def test_final_heartbeat_clears_the_mark(store: Store) -> None:
     start(store)
     beat(store, "laptop", wakes=True)
