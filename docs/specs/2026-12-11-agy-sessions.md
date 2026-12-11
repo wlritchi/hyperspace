@@ -62,8 +62,10 @@ These are not parts of Hyperspace:
 
 ## Facts about agy
 
-Measured with agy 1.5.22 on 2026-12-11 (G-1 to G-8, G-10, G-11). G-9 comes
-from the subspace spike with agy 1.5.28 on 2026-12-10. `<data>` is
+Measured with agy 1.5.22 on 2026-12-11 (G-1 to G-8, G-10 to G-15). G-9 comes
+from the subspace spike with agy 1.5.28 on 2026-12-10. Facts marked "agy
+restore spike" and "agy plugin spike" come from the sessions that measured agy
+for the later parts, with agy 1.5.22 on 2026-12-11. `<data>` is
 `~/.gemini/antigravity-cli` (`ANTIGRAVITY_APP_DATA_DIR`).
 
 - **G-1. Storage.** For each conversation id, agy keeps:
@@ -82,8 +84,16 @@ from the subspace spike with agy 1.5.28 on 2026-12-10. `<data>` is
 - **G-2. The log grows at the end.** In a probe with two turns and an exit and
   resume between them, `transcript_full.jsonl` kept its inode and all its
   earlier bytes, and agy added steps only at the end. Each step had `status`
-  `DONE` when it showed in the file. Not checked: a long turn, the rotation of
-  a chunk, and `agy conversations compact`.
+  `DONE` when it showed in the file. Chunk rotation (checked on 2026-12-11 on
+  four conversations of two to four chunks): `transcript_full.jsonl` kept the
+  inode from before the first chunk, and it was the concatenation of the
+  chunks. A chunk ends at 102400 bytes, also in the middle of a step.
+  `agy conversations compact` acts on `conversations/<id>.db` and keeps the
+  originals in `conversations_precompact/`. On a small conversation it
+  reclaimed nothing and did not change the log. After `/rewind`, agy keeps the
+  log and appends the new steps, with `step_index` values that it used before
+  (agy restore spike). Not checked: a long turn, and a compact that reclaims
+  space.
 - **G-3. Resume.** `agy --conversation <id> -i <prompt>` continues the
   conversation under the same id, and runs the prompt as the first turn.
 - **G-4. Presence.** An agy process holds an exclusive `flock` on
@@ -97,12 +107,21 @@ from the subspace spike with agy 1.5.28 on 2026-12-10. `<data>` is
 - **G-6. Environment.** The shells of the agent's `run_command` get
   `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_APP_DATA_DIR` and the
   environment of the agy process (for example `TMUX_PANE`).
-- **G-7. Trust.** agy shows a prompt before the first turn in a directory that
-  is not in `trustedWorkspaces` of `<data>/settings.json`. A choice of "Yes"
-  adds the directory.
+- **G-7. Trust.** agy shows a prompt in a directory that is not in
+  `trustedWorkspaces` of `<data>/settings.json`. A choice of "Yes" adds the
+  directory. agy compares the exact path: a directory in a trusted directory
+  is not trusted. The prompt does not stop the first turn: with `-i`, agy runs
+  the turn, tool calls included, while the TUI shows the prompt and before the
+  user answers (measured twice on 2026-12-11; the agy plugin spike saw the
+  same). "No, exit" then ends agy.
 - **G-8. Metadata.** `<data>/cache/conversation_metadata.json` gives each
   conversation's `Title`, `WorkspaceURIs` (`file://` URIs, can be `null`),
-  `UpdatedAt` and `NumSteps`.
+  `UpdatedAt` and `NumSteps`, and `is_internal` next to the summary. It is not
+  complete: `agy -p` and a new data directory write no entry, or an entry with
+  no title (agy restore spike). `<data>/conversation_summaries.db` (SQLite, in
+  WAL mode) has a row for each conversation in the table
+  `conversation_summaries`, with `title`, `workspace_uris` (a JSON list, or
+  "") and `parent_conversation_id`.
 - **G-9. Two writers.** If a second agy process opens a conversation that a
   first process has open, both write it.
 - **G-10. tmux configuration.** `tmux -L <name>` starts a separate server, but
@@ -110,6 +129,23 @@ from the subspace spike with agy 1.5.28 on 2026-12-10. `<data>` is
   started the user's saved shells in the new server. A plugin that saves the
   sessions of a server can also write over the user's saved state.
 - **G-11. Exit.** `/quit` ends agy. A tmux session whose only pane exits ends.
+- **G-12. Start of a conversation.** A start with `-i` and no `--conversation`
+  makes the conversation (`brain/<id>/` and `conversations/<id>.db`) and takes
+  its presence lock before it shows the trust prompt. With no `-i`, agy makes
+  no conversation until the first message. `--conversation` with an id that
+  agy cannot load starts a new conversation (agy restore spike).
+- **G-13. Device numbers.** On btrfs, the device of a lock in `/proc/locks`
+  (the file system) is not the device that `stat` gives for the file (the
+  subvolume). Only the inode identifies a presence file.
+- **G-14. Subagents.** A subagent has a conversation of its own, with its own
+  `.db` and `brain/<id>/`. Its `parent_references` table is empty, and its
+  steps have no `has_subtrajectory`. In `conversation_metadata.json`, its
+  entry has `is_internal: true` and an empty summary. In
+  `conversation_summaries.db`, its row has the parent's id in
+  `parent_conversation_id` (measured on 2026-12-11 with a subagent from
+  2026-12-10).
+- **G-15. Clean.** `agy conversations clean --yes <id>` deletes the `.db` and
+  the presence file, but keeps `brain/<id>/` with the logs.
 
 ## Harness and flavor
 
@@ -186,10 +222,11 @@ its agy conversations when the pod restarts.
 ### The `harnesses` heartbeat field
 
 A heartbeat gets an optional field `harnesses`: the harnesses that the
-launcher of this source can start. The server keeps it with the source's
-heartbeat. If it is absent (an older client), the value is `["claude-code"]`.
-A new capability `heartbeat-harnesses` tells the client that the server uses
-the field.
+launcher of this source can start. The server keeps it with the wake and
+launch marks of the source: a heartbeat that sets or clears the marks also
+sets the harnesses, and a heartbeat of a hook (no `wakes`) keeps them. If it
+is absent (an older client), the value is `["claude-code"]`. A new capability
+`heartbeat-harnesses` tells the client that the server uses the field.
 
 The server uses it for the verdicts:
 
@@ -202,6 +239,10 @@ The server uses it for the verdicts:
 - A launcher lists pending launches and wakes only for the harnesses of its
   drivers (the `harness=` filter of the lists).
 
+The `parent` and the `origin` of a launch can name a session of a different
+harness, for example the Claude Code session that starts an agy session. The
+server checks only that the account has a session with that id.
+
 ## The agy adapter
 
 The adapter of the flavor `agy` is in
@@ -209,23 +250,35 @@ The adapter of the flavor `agy` is in
 content.
 
 - **Sessions.** Each directory `<data>/brain/<id>/` that has
-  `.system_generated/logs/transcript_full.jsonl`. The session id is the
-  conversation id. It is also the subspace session id of an agy session (the
-  root conversation id of the subspace agy spec).
+  `.system_generated/logs/transcript_full.jsonl`, of a conversation that has
+  its `conversations/<id>.db` (G-15: a deleted conversation keeps its log).
+  The session id is the conversation id. It is also the subspace session id of
+  an agy session (the root conversation id of the subspace agy spec).
+- **Subagents.** The conversation of a subagent is a child session ("Child
+  sessions" in the main spec): its metadata gets `links.parent` from
+  `parent_conversation_id` in `conversation_summaries.db` (G-14). The adapter
+  skips a conversation that `conversation_metadata.json` marks internal if the
+  index gives no parent.
 - **Files.** One log, `transcript_full.jsonl`, from that path. Its records end
   with a newline. The `.db`, `transcript.jsonl` (a copy with cut fields) and
   the other files of `brain/<id>/` are not backed up in this spec.
 - **Activity.** One for each step record.
 - **Metadata.**
-  - Workspace: the first `file://` URI in `WorkspaceURIs` (G-8). If there is
-    none, the directory where the driver started agy. If there is none, the
-    session has no workspace, and `attach` cannot resume it.
-  - Title: `Title` (G-8).
+  - Workspace: the first `file://` URI in `workspace_uris` of
+    `conversation_summaries.db`, else in `WorkspaceURIs` of
+    `conversation_metadata.json` (G-8). If there is none, the directory where
+    the driver started agy. If there is none, the session has no workspace,
+    and `attach` cannot resume it. The server needs a workspace path, so the
+    adapter then sends `<data>/brain/<id>`, and a resume never uses a
+    directory in `<data>`.
+  - Title: `title` of `conversation_summaries.db`, else `Title` (G-8).
   - First and last timestamps: `created_at` of the first and last step.
   - Harness version: the output of `agy --version`, which the driver reads
     once at its start.
-- **Tail.** `hyperspace tail` shows the `content` of `USER_INPUT` steps and of
-  `PLANNER_RESPONSE` steps.
+- **Tail.** `hyperspace tail` shows the `content` of `USER_INPUT` steps (the
+  text in `<USER_REQUEST>`) and of `PLANNER_RESPONSE` steps. A turn starts at
+  a `USER_INPUT` step. Nothing uses `step_index`, which is not always larger
+  than the step before it (G-2).
 - **When it syncs.** This spec gives agy no hooks. Thus the `agy` driver syncs
   the agy sessions whose log changed (size or mtime) at each launcher tick,
   and once more when an agy process of the driver exits. `hyperspace sync`
@@ -235,15 +288,10 @@ The sync engine and the server need no change. The first append from a host
 takes the lease, as for Claude Code. A rewrite of the log (G-2 does not
 exclude it) gives a `rewrite` generation, as for Claude Code.
 
-The implementation must check two things before it relies on them:
-
-- How agy stores the conversations of subagents (the `parent_references`
-  table, `has_subtrajectory`). A conversation with a parent is a child session
-  ("Child sessions" in the main spec). If no reliable link exists, the adapter
-  skips conversations that `conversation_metadata.json` marks `Internal`.
-- That chunk rotation and `agy conversations compact` keep the bytes of
-  `transcript_full.jsonl`. If they do not, the adapter backs up the chunk
-  files as logs instead.
+The implementation checked two things before it relied on them: how agy stores
+the conversations of subagents (G-14), and that chunk rotation and
+`agy conversations compact` keep the bytes of `transcript_full.jsonl` (G-2).
+Thus the adapter backs up `transcript_full.jsonl` and not the chunk files.
 
 ## The agy driver
 
@@ -260,9 +308,9 @@ these settings:
 - `set -g status off`.
 
 Each agy process has a tmux session with one pane. The session name is
-`agy-<id>`, or `launch-<launch id>` until the driver knows the id of a launch.
-The command of the pane is the agy argv, with no shell. Thus the pane pid is
-the agy pid (G-5).
+`agy-<id>`, or `launch-<launch id>` until the driver knows the id of a launch
+(`launch-direct-<pid>` for a direct launch). The command of the pane is the
+agy argv, with no shell. Thus the pane pid is the agy pid (G-5).
 
 The environment of each agy process is the child environment of the launcher
 (without the session variables, as for Claude Code), plus:
@@ -272,14 +320,17 @@ The environment of each agy process is the child environment of the launcher
 - For a launch, the launch variables that Claude Code gets.
 
 The launcher sets them with `new-session -e`, because the tmux server keeps
-the environment of the client that started it.
+the environment of the client that started it. For the same reason, each tmux
+command of the driver runs with the child environment of the launcher, with no
+`TMUX`, `TMUX_PANE` or `CLAUDE_CODE_MESSAGING_SOCKET`. The child environment
+has no `ANTIGRAVITY_CONVERSATION_ID`, also for Claude Code.
 
 ### Liveness
 
 A conversation is live on this host if a process holds the `flock` on its
 presence file (G-4). The driver reads `/proc/locks`, and finds the presence
-files by inode. It never takes the lock itself, because a lock test can make a
-start of agy fail at the same time.
+files by inode only (G-13). It never takes the lock itself, because a lock
+test can make a start of agy fail at the same time.
 
 For each live conversation, the driver also records if its pid is a pane pid
 of the Hyperspace tmux server (a managed process) or not (a process in a
@@ -297,42 +348,57 @@ To resume a conversation, the driver:
 1. Reads `/proc/locks` again. If a process holds the presence lock, it does
    not start agy (G-9).
 2. If a tmux session `agy-<id>` exists, it does not start a second one. It
-   logs that the session exists with no presence lock (for example, agy shows
-   the trust prompt).
-3. Runs
+   logs that the session exists with no presence lock.
+3. With a prompt, checks that agy trusts the workspace (`trustedWorkspaces`,
+   the exact path). If it does not, the resume fails: agy would run the turn
+   behind the trust prompt (G-7).
+4. Runs
    `tmux -L hyperspace new-session -d -s agy-<id> -c <workspace> -e … -- agy <agy options> --conversation <id> -i <prompt>`.
    The prompt is the status message and the wake suffix of the wake spec, as
    for Claude Code (G-3). With no prompt (a resume from `attach`), there is no
    `-i`.
-4. Waits for the pane pid to hold the presence lock of `<id>`. If the pane
-   exits, if the pid holds the lock of a different id, or if 120 seconds go
-   by, the resume failed. The driver stops the tmux session, logs the last
-   lines of the pane, and handles the failure as a failed start of Claude
-   Code. A resume from `attach` does not wait: the user sees the pane at once,
-   and can answer a prompt of agy (for example the trust prompt, G-7).
+5. Waits for the pane pid to hold the presence lock of `<id>`. If the pane
+   exits, if the pid holds the lock of a different id (G-12: agy starts a new
+   conversation for an id that it cannot load), or if 120 seconds go by, the
+   resume failed. The driver stops the tmux session, logs the last lines of
+   the pane, and handles the failure as a failed start of Claude Code. A
+   resume from `attach` does not wait: the user sees the pane at once, and can
+   answer a prompt of agy (for example the trust prompt, G-7).
 
 `<agy options>` comes from a new client setting `launcher_agy_args`
 (`HYPERSPACE_LAUNCHER_AGY_ARGS`), as `launcher_claude_args` gives the options
-of Claude Code.
+of Claude Code. The setting cannot have the options that the driver sets
+(`--conversation`, `-i` and their aliases) or that start a session that is not
+a TUI (`-p`, `--remote-agent`). The setting `agy_bin` (`HYPERSPACE_AGY`) names
+the agy program, as `claude_bin` names Claude Code.
 
 ### Launch
 
 `hyperspace launch` gets the option `--harness <name>` (default
 `claude-code`). The request goes to `POST /v1/launch/<harness>`.
 
+A launch has no person at the terminal, and trust is the user's decision. Thus
+the driver first checks that agy trusts the launch's workspace
+(`trustedWorkspaces`, the exact path). If it does not, the driver does not
+start agy, and fails the launch with the reason
+`agy does not trust <workspace>; run agy there once and choose Yes`. A check
+of the pane comes too late: agy runs the first turn behind the trust prompt
+(G-7).
+
 The driver starts the launch in a tmux session `launch-<launch id>`, in the
 launch's workspace, with
 `agy <agy options> [--model …] [--effort …] -i <prompt>`. The launch name has
-no agy option. The driver then waits, as in step 4 above, for the pane pid to
+no agy option. The driver then waits, as in step 5 above, for the pane pid to
 hold a presence lock. The inode of that lock gives the new conversation id
-(G-5). The driver renames the tmux session to `agy-<id>`, syncs the new
-session, and links the launch to it. The link sets the origin, as for Claude
-Code.
+(G-5). For 3 more seconds, the driver also checks the pane for the trust
+prompt, in case agy does not trust a directory that the check found in
+`trustedWorkspaces`. Then it stops the tmux session and fails the launch with
+the same reason. Else the driver renames the tmux session to `agy-<id>`, syncs
+the new session, and links the launch to it. The link sets the origin, as for
+Claude Code.
 
-A launch has no person at the terminal. If the pane shows the trust prompt
-(G-7), the driver does not answer it: trust is the user's decision. It stops
-the tmux session and fails the launch with the reason
-`agy does not trust <workspace>; run agy there once and choose Yes`.
+A direct launch (direct launch spec) starts agy in the same way, with no
+launch record.
 
 ### Process count
 
@@ -353,7 +419,9 @@ The status of an agy session changes when:
 - the agent runs `hyperspace status` or `hyperspace done`. The CLI finds the
   current session from `ANTIGRAVITY_CONVERSATION_ID` (G-6), with the harness
   `agy`, when `CLAUDE_CODE_SESSION_ID` is absent;
-- a person runs them for the session;
+- a person runs them for the session. The CLI finds the harness of a session
+  that it gets as an argument from the server: the first harness whose routes
+  have the session. `hyperspace tail` and `hyperspace show` do the same;
 - a wake reopens a `done` session, as for Claude Code.
 
 Hyperspace's agent skills and the automatic changes (`working`, `ready` with
@@ -372,6 +440,11 @@ host:
   runs in a terminal outside Hyperspace, and gives its pid. Attach cannot
   connect to it, as for a Claude Code session in a terminal.
 - **Not live.** The driver resumes the session with no prompt, then attaches.
+
+An agy session with no local conversation (restore), on a free lease (bring
+here), or on another host with no way to reach that host (teleport) gives a
+message: this spec gives no restore or teleport of agy sessions. If this host
+cannot run the agy driver, the list says so.
 
 Remote attach does not change: it runs `hyperspace attach --no-remote <sid>`
 on the other host, and that host's client finds the harness of the session.

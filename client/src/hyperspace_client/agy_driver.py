@@ -1,0 +1,751 @@
+"""The `agy` driver of the launcher: agy sessions as TUIs in tmux.
+
+See "The agy driver" in the agy sessions spec. agy has no background mode,
+so the driver runs each agy process in a tmux session of its own tmux server
+(`tmux -L hyperspace`). A conversation is live on this host while a process
+holds the `flock` of its presence file (G-4). The driver reads the locks in
+`/proc/locks` and never takes a lock itself.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import time
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+import httpx
+
+from hyperspace_client.adapters import LocalSession
+from hyperspace_client.adapters.agy import HARNESS, Agy
+from hyperspace_client.adapters.claude_code import without_option
+from hyperspace_client.api import ApiError
+from hyperspace_client.backfill import child_env
+from hyperspace_client.launcher import (
+    FOREIGN_LAUNCH,
+    MAX_RESUMES,
+    MAX_SESSIONS,
+    RESUME_WINDOW,
+    DirectLaunch,
+    needs_process,
+    save_launch_links,
+    source_id,
+)
+from hyperspace_client.status import printable
+from hyperspace_client.sync import Context, Syncer
+from hyperspace_protocol import (
+    CAP_LAUNCH,
+    CAP_WAKE,
+    MAX_HEARTBEAT_SESSIONS,
+    HeartbeatRequest,
+    Launch,
+    LaunchRequest,
+)
+
+log = logging.getLogger("hyperspace")
+
+SOCKET = "hyperspace"
+# Another socket name, for tests.
+SOCKET_ENV = "HYPERSPACE_TMUX_SOCKET"
+# The settings of the driver's tmux server when the user has no
+# `$XDG_CONFIG_HOME/hyperspace/tmux.conf`. Ctrl+Z goes back to the attach
+# list, as from `claude attach` (A-2 in the attach spec).
+TMUX_CONF = "bind -n C-z detach-client\nset -g status off\n"
+# For the tmux fallback of the subspace agy plugin.
+NUDGE_ENV = "SUBSPACE_AGY_TMUX_NUDGE"
+# The longest wait for a new agy process to hold the presence lock.
+START_TIMEOUT = 120.0
+# After agy holds the presence lock of a launch, the driver checks the pane
+# for the trust prompt this long.
+TRUST_SETTLE = 3.0
+_POLL = 0.5
+_TMUX_TIMEOUT = 10.0
+# The text of agy 1.5.22's trust prompt (G-7).
+TRUST_PROMPT = "Do you trust the contents of this project?"
+# Variables of the client's terminal or Claude Code session that the tmux
+# server and agy must not get, in addition to `SESSION_VARS`.
+_NOT_INHERITED = ("TMUX", "TMUX_PANE", "CLAUDE_CODE_MESSAGING_SOCKET")
+# The lines of the pane that a failure logs.
+_LOG_LINES = 5
+# A line of /proc/locks for a held lock:
+# "34: FLOCK  ADVISORY  WRITE 280489 00:26:35226332 0 EOF". A blocked request
+# has "->" after the number, and is not a held lock.
+_LOCK_LINE = re.compile(
+    r"^\d+:\s+FLOCK\s+\S+\s+\S+\s+(\d+)\s+[0-9a-f]+:[0-9a-f]+:(\d+)\s"
+)
+
+
+def parse_locks(text: str) -> dict[int, set[int]]:
+    """The pids that hold a `flock`, by inode. A lock does not give the
+    device of the stat of its file: on btrfs, `/proc/locks` gives the device
+    of the file system and `stat` the device of the subvolume. Thus only the
+    inode identifies a file."""
+    out: dict[int, set[int]] = {}
+    for line in text.splitlines():
+        found = _LOCK_LINE.match(line)
+        if found is not None:
+            out.setdefault(int(found.group(2)), set()).add(int(found.group(1)))
+    return out
+
+
+def unavailable(
+    agy: str, tmux: str = "tmux", locks: Path = Path("/proc/locks")
+) -> str | None:
+    """Why this host cannot run the driver, or None if it can."""
+    missing = [name for name in (agy, tmux) if shutil.which(name) is None]
+    if missing:
+        return f"{' and '.join(missing)} not on the PATH"
+    if not locks.is_file():
+        return f"no {locks}"
+    return None
+
+
+def tmux_config(config_home: Path, state_dir: Path) -> Path:
+    """The configuration of the driver's tmux server: the user's file, else
+    a file with the driver's settings. Never `~/.tmux.conf`, whose plugins
+    can restore or save sessions (G-10)."""
+    own = config_home / "tmux.conf"
+    if own.is_file():
+        return own
+    path = state_dir / "tmux.conf"
+    try:
+        if path.read_text() == TMUX_CONF:
+            return path
+    except OSError:
+        pass
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text(TMUX_CONF)
+    return path
+
+
+@dataclass(frozen=True)
+class Live:
+    """A process that holds the presence lock of a conversation."""
+
+    pid: int
+    # True if the process is the pane of a session of the driver's tmux
+    # server; else it runs in a terminal of the user.
+    managed: bool
+    # The tmux session of a managed process.
+    tmux_session: str | None = None
+
+
+class TmuxError(Exception):
+    pass
+
+
+@dataclass
+class Tmux:
+    """The driver's tmux server. Each command runs with the launcher's child
+    environment, so that a server that the command starts keeps no variable
+    of a session, and with no `TMUX`, so that it works in the user's tmux."""
+
+    config: Path
+    socket: str = SOCKET
+    binary: str = "tmux"
+
+    def _base(self) -> list[str]:
+        return [self.binary, "-L", self.socket, "-f", str(self.config)]
+
+    @staticmethod
+    def _env() -> dict[str, str]:
+        env = child_env()
+        for name in _NOT_INHERITED:
+            env.pop(name, None)
+        return env
+
+    def _run(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                [*self._base(), *args],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=_TMUX_TIMEOUT,
+                env=self._env(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise TmuxError(f"tmux {args[0]}: {exc}") from None
+
+    def sessions(self) -> dict[str, int]:
+        """The pane pid of each session. A server that does not run has no
+        sessions."""
+        done = self._run(["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"])
+        out: dict[str, int] = {}
+        if done.returncode != 0:
+            return out
+        for line in done.stdout.splitlines():
+            name, _, pid = line.rpartition(" ")
+            if name and pid.isdigit():
+                out.setdefault(name, int(pid))
+        return out
+
+    def new(self, name: str, cwd: str, env: Mapping[str, str], argv: list[str]) -> None:
+        """Start a session whose pane runs `argv` with no shell, so that the
+        pane pid is the pid of the command (G-5). The server keeps the
+        environment of the client that started it, so the variables of this
+        command go with `-e`."""
+        args = ["new-session", "-d", "-s", name, "-c", cwd]
+        for key, value in env.items():
+            args += ["-e", f"{key}={value}"]
+        done = self._run([*args, "--", *argv])
+        if done.returncode != 0:
+            raise TmuxError(
+                f"tmux new-session: {done.stderr.strip() or done.returncode}"
+            )
+
+    def rename(self, old: str, new: str) -> bool:
+        return self._run(["rename-session", "-t", f"={old}", new]).returncode == 0
+
+    def kill(self, name: str) -> None:
+        self._run(["kill-session", "-t", f"={name}"])
+
+    def capture(self, name: str) -> str:
+        done = self._run(["capture-pane", "-p", "-t", f"={name}:"])
+        return done.stdout if done.returncode == 0 else ""
+
+    def attach_argv(self, name: str) -> list[str]:
+        """The command that attaches this terminal to a session. `env -u`
+        removes `TMUX`, so that tmux attaches also inside the user's tmux."""
+        return ["env", "-u", "TMUX", *self._base(), "attach-session", "-t", f"={name}"]
+
+
+def session_name(sid: str) -> str:
+    return f"agy-{sid}"
+
+
+def _last_lines(text: str) -> str:
+    lines = [line.rstrip() for line in printable(text).splitlines() if line.strip()]
+    return " | ".join(lines[-_LOG_LINES:]) or "no output"
+
+
+@dataclass(frozen=True)
+class Started:
+    """The result of a start of agy: the conversation id, else the
+    reason of the failure."""
+
+    session: str | None = None
+    reason: str | None = None
+
+
+@dataclass
+class AgyDriver:
+    ctx: Context
+    adapter: Agy
+    tmux: Tmux
+    interval: int
+    # Act on launches; with False, act only on wakes.
+    stay: bool = False
+    resume_held: bool = False
+    launches: bool | Literal["own"] = True
+    agy_args: list[str] = field(default_factory=list[str])
+    # No start while this many agy processes run on the host.
+    max_sessions: int = MAX_SESSIONS
+    # The workspace of a launch with no workspace.
+    workspace: str = ""
+    # True if the client configuration excludes a workspace from backups.
+    excluded: Callable[[str], bool] = lambda _: False
+    locks: Path = Path("/proc/locks")
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
+    # Session id to (size, mtime) of its log at the last sync.
+    _seen: dict[str, tuple[int, int]] = field(
+        default_factory=dict[str, tuple[int, int]]
+    )
+    # The sessions that a process of the driver ran at the last tick.
+    _managed: set[str] = field(default_factory=set[str])
+    _resumes: dict[str, deque[float]] = field(default_factory=dict[str, deque[float]])
+    _limited: set[str] = field(default_factory=set[str])
+    _exists_logged: set[str] = field(default_factory=set[str])
+    _capped: bool = False
+
+    harness = HARNESS
+
+    @property
+    def config_dir(self) -> Path:
+        return self.adapter.config_dir
+
+    @property
+    def agy(self) -> str:
+        return self.adapter.agy
+
+    def context(self) -> Context:
+        """A context with the agy adapter. It reads `ctx.api` each time,
+        because a new login replaces it."""
+        return Context(self.ctx.api, self.ctx.state, self.adapter, self.ctx.host)
+
+    # --- Liveness ----------------------------------------------------------------
+
+    def _held(self) -> dict[int, set[str]]:
+        """The conversations whose presence lock each pid holds."""
+        try:
+            locks = parse_locks(self.locks.read_text())
+        except OSError as exc:
+            log.warning("agy: %s: %s", self.locks, exc)
+            return {}
+        held: dict[int, set[str]] = {}
+        presence = self.adapter.presence_dir
+        try:
+            entries = list(os.scandir(presence))
+        except OSError:
+            return held
+        for entry in entries:
+            if not entry.name.endswith(".lock"):
+                continue
+            try:
+                inode = entry.inode()
+            except OSError:
+                continue
+            for pid in locks.get(inode, ()):
+                held.setdefault(pid, set()).add(entry.name.removesuffix(".lock"))
+        return held
+
+    def live(self) -> dict[str, Live]:
+        """The conversations that a process on this host has open."""
+        held = self._held()
+        if not held:
+            return {}
+        try:
+            panes = {pid: name for name, pid in self.tmux.sessions().items()}
+        except TmuxError as exc:
+            log.warning("agy: %s", exc)
+            panes = {}
+        out: dict[str, Live] = {}
+        for pid, sids in held.items():
+            name = panes.get(pid)
+            for sid in sids:
+                out[sid] = Live(pid, name is not None, name)
+        return out
+
+    # --- Sync --------------------------------------------------------------------
+
+    def sync_changed(self, also: set[str] | None = None) -> int:
+        """Sync each session whose log changed since its last sync, and the
+        sessions in `also`. Return the number of syncs."""
+        count = 0
+        for session in self.adapter.discover():
+            try:
+                st = session.transcript.stat()
+            except OSError:
+                continue
+            stamp = (st.st_size, st.st_mtime_ns)
+            sid = session.session_id
+            if self._seen.get(sid) == stamp and sid not in (also or ()):
+                continue
+            if self.sync(session):
+                self._seen[sid] = stamp
+                count += 1
+        return count
+
+    def sync(self, session: LocalSession) -> bool:
+        """Sync one session. Return False if it must be synced again."""
+        ctx = self.context()
+        state = ctx.state
+        sid = session.session_id
+        record = state.session(HARNESS, sid)
+        workspace = self.adapter.sync_workspace(sid, record.workspace)
+        if self.excluded(workspace):
+            log.info("%s: workspace %s is excluded", sid, workspace)
+            return True
+        with state.try_lock(HARNESS, sid) as locked:
+            if not locked:
+                return False
+            try:
+                result = Syncer(ctx, session, workspace).run()
+            except ApiError as exc:
+                log.warning("%s: %s", sid, exc)
+                return False
+        if result.uploaded:
+            log.info("%s: uploaded %d bytes", sid, result.uploaded)
+        return True
+
+    # --- Ticks ---------------------------------------------------------------------
+
+    def acts_on_wakes(self) -> bool:
+        return self.ctx.api.has_capability(CAP_WAKE)
+
+    def heartbeat(
+        self, live: list[str], wakes: bool, launches: bool, final: bool = False
+    ) -> None:
+        request: HeartbeatRequest = {
+            "interval": self.interval,
+            "source": source_id(self.config_dir),
+            "sessions": [
+                {"harness": HARNESS, "session_id": sid}
+                for sid in live[:MAX_HEARTBEAT_SESSIONS]
+            ],
+            "harnesses": [HARNESS],
+        }
+        if wakes:
+            request["wakes"] = True
+        if launches:
+            request["launches"] = True
+        if final:
+            request["final"] = True
+        self.ctx.api.heartbeat(request)
+
+    def final_heartbeat(self) -> None:
+        self.heartbeat([], wakes=False, launches=False, final=True)
+
+    def tick(self) -> list[str]:
+        """Sync the changed sessions, send the heartbeat, resume the sessions
+        that need a process, and act on launches. Return the live
+        sessions."""
+        found = self.live()
+        managed = {sid for sid, run in found.items() if run.managed}
+        # A process of the driver that exits can have written its last steps
+        # since the last tick.
+        exited = self._managed - set(found)
+        self._managed = managed
+        # The server skips a listed session that it does not have.
+        live = list(found)
+        try:
+            self.sync_changed(exited)
+            wakes = self.acts_on_wakes()
+            acts = self.stay and self.ctx.api.has_capability(CAP_LAUNCH)
+            launches = acts and self.launches is True
+            self.heartbeat(live, wakes, launches)
+            if self.resume_held or wakes:
+                self.resume_needed(found)
+            if launches:
+                self.launch_pending()
+            elif acts and self.launches == "own":
+                self.reject_foreign_launches()
+        except (ApiError, httpx.HTTPError, OSError) as exc:
+            log.warning("agy: %s: %s", type(exc).__name__, exc)
+        return live
+
+    def resume_needed(self, found: Mapping[str, Live]) -> None:
+        filters: dict[str, str | list[str]] = (
+            {"open": "1"} if self.resume_held else {"wake": "pending"}
+        )
+        held = self.ctx.api.all_sessions(
+            None, harness=HARNESS, lease_host=self.ctx.host, **filters
+        )
+        running = len({run.pid for run in found.values()})
+        waiting = 0
+        for summary in held:
+            sid = summary["session_id"]
+            prompt = needs_process(
+                summary, self.ctx.host, sid in found, self.resume_held
+            )
+            if prompt is None:
+                continue
+            if running >= self.max_sessions:
+                waiting += 1
+            elif self.resume(sid, prompt, summary["state"]["lease"].get("workspace")):
+                running += 1
+        if waiting and not self._capped:
+            log.warning(
+                "agy: %d agy processes run (at most %d); %d resumes wait",
+                running,
+                self.max_sessions,
+                waiting,
+            )
+        self._capped = bool(waiting)
+
+    # --- Starts ----------------------------------------------------------------------
+
+    def _env(self, launch: Mapping[str, str] | None = None) -> dict[str, str]:
+        return {NUDGE_ENV: "1", **(launch or {})}
+
+    def _wait(self, name: str, sid: str | None, trust: bool = False) -> Started:
+        """Wait until the pane of the tmux session `name` holds the presence
+        lock of `sid`, or of any conversation if `sid` is None. With `trust`,
+        also fail when the pane shows the trust prompt."""
+        deadline = self.clock() + START_TIMEOUT
+        screen = ""
+        found: str | None = None
+        settle = 0.0
+        while True:
+            pid = self.tmux.sessions().get(name)
+            if pid is None:
+                return Started(reason=f"agy exited: {_last_lines(screen)}")
+            screen = self.tmux.capture(name) or screen
+            if trust and TRUST_PROMPT in screen:
+                return Started(reason="trust")
+            if found is None:
+                held = self._held().get(pid, set())
+                if sid is not None and sid in held:
+                    found = sid
+                elif sid is not None and held:
+                    return Started(
+                        reason=f"agy opened the conversation {min(held)}, not {sid}"
+                    )
+                elif sid is None and len(held) == 1:
+                    found = next(iter(held))
+                if found is not None:
+                    if not trust:
+                        return Started(session=found)
+                    settle = self.clock() + TRUST_SETTLE
+            elif self.clock() >= settle:
+                return Started(session=found)
+            if self.clock() >= deadline:
+                return Started(
+                    reason=f"no presence lock after {START_TIMEOUT:.0f} s: "
+                    f"{_last_lines(screen)}"
+                )
+            self.sleep(_POLL)
+
+    def resume(
+        self, sid: str, prompt: str | None, home: str | None = None, wait: bool = True
+    ) -> bool:
+        """Resume the conversation in tmux, with `prompt` as its first turn
+        (G-3). Start agy in `home` (the lease workspace) if it is here, else
+        in the recorded workspace. With no `wait` (a resume for attach), do
+        not wait for agy: the user sees the pane at once. Return True if agy
+        started."""
+        now = self.clock()
+        recent = self._resumes.setdefault(sid, deque[float]())
+        while recent and now - recent[0] >= RESUME_WINDOW:
+            recent.popleft()
+        if len(recent) >= MAX_RESUMES:
+            if sid not in self._limited:
+                self._limited.add(sid)
+                log.error(
+                    "%s: resumed %d times in an hour; no resume", sid, len(recent)
+                )
+            return False
+        self._limited.discard(sid)
+        # A second process would also write the conversation (G-9).
+        if sid in self.live():
+            log.info("%s: not resumed: a process has it open", sid)
+            return False
+        name = session_name(sid)
+        if name in self.tmux.sessions():
+            if sid not in self._exists_logged:
+                self._exists_logged.add(sid)
+                log.warning(
+                    "%s: not resumed: the tmux session %s exists, but no process"
+                    " holds the presence lock of the conversation",
+                    sid,
+                    name,
+                )
+            return False
+        self._exists_logged.discard(sid)
+        if not self.adapter.has_conversation(sid):
+            log.warning("%s: not resumed: no local conversation", sid)
+            return False
+        recorded = self.ctx.state.session(HARNESS, sid).workspace
+        workspace = next(
+            (
+                w
+                for w in (home, recorded, self.adapter.workspace(sid))
+                if w
+                and os.path.isabs(w)
+                and os.path.isdir(w)
+                and not self.adapter.no_workspace(w)
+            ),
+            None,
+        )
+        if workspace is None:
+            log.warning("%s: not resumed: no workspace", sid)
+            return False
+        if prompt is not None and not self.adapter.trusts(workspace):
+            log.warning("%s: not resumed: agy does not trust %s", sid, workspace)
+            return False
+        argv = [self.agy, *self.agy_args, "--conversation", sid]
+        if prompt is not None:
+            argv += ["-i", prompt]
+        recent.append(self.clock())
+        self._record_workspace(sid, workspace)
+        try:
+            self.tmux.new(name, workspace, self._env(), argv)
+        except TmuxError as exc:
+            log.warning("%s: resume failed: %s", sid, exc)
+            return False
+        if not wait:
+            log.info("%s: started in %s", sid, workspace)
+            return True
+        started = self._wait(name, sid)
+        if started.session is None:
+            self.tmux.kill(name)
+            log.warning("%s: resume failed: %s", sid, started.reason)
+            return False
+        log.info("%s: resumed in %s", sid, workspace)
+        return True
+
+    def _record_workspace(self, sid: str, workspace: str) -> None:
+        """The workspace of a conversation whose metadata gives none (see
+        `Agy.sync_workspace`)."""
+        state = self.ctx.state
+        record = state.session(HARNESS, sid)
+        if record.workspace != workspace:
+            record.workspace = workspace
+            state.save_session(record, ("workspace",))
+
+    def launch_argv(self, item: Launch | LaunchRequest) -> list[str]:
+        """The request's model and effort over the host's options. agy has
+        no option for the launch name."""
+        argv = [self.agy, *self.agy_args]
+        for key in ("model", "effort"):
+            value = item.get(key)
+            if value is not None:
+                argv = [*without_option(argv, "--" + key), f"--{key}={value}"]
+        return [*argv, "-i", item.get("prompt", "")]
+
+    def start(
+        self,
+        item: Launch | LaunchRequest,
+        workspace: str,
+        tag: str,
+        launch_env: Mapping[str, str] | None = None,
+    ) -> Started:
+        """Start a new conversation in the tmux session `launch-<tag>`, and
+        rename the session to `agy-<id>` when agy holds the presence lock of
+        the new conversation (G-5)."""
+        if not self.adapter.trusts(workspace):
+            # The check is before the start: with `-i`, agy runs the first
+            # turn behind its trust prompt (G-7). Trust is the user's choice.
+            return Started(reason=trust_reason(workspace))
+        name = f"launch-{tag}"
+        try:
+            self.tmux.new(
+                name, workspace, self._env(launch_env), self.launch_argv(item)
+            )
+        except TmuxError as exc:
+            return Started(reason=str(exc))
+        started = self._wait(name, None, trust=True)
+        if started.session is None:
+            self.tmux.kill(name)
+            if started.reason == "trust":
+                return Started(reason=trust_reason(workspace))
+            return started
+        sid = started.session
+        if not self.tmux.rename(name, session_name(sid)):
+            log.warning("%s: tmux session %s keeps its name", sid, name)
+        self._record_workspace(sid, workspace)
+        log.info("%s: started in %s", sid, workspace)
+        return started
+
+    def _running(self) -> int:
+        return len({run.pid for run in self.live().values()})
+
+    def launch_pending(self, launch_id: str | None = None) -> bool:
+        """Claim pending launches of agy once, or only `launch_id`. Return
+        True if the process limit held a launch."""
+        if not self.launches or not self.ctx.api.has_capability(CAP_LAUNCH):
+            return False
+        api = self.ctx.api
+        candidates = (
+            [launch_id]
+            if launch_id is not None
+            else [item["launch"] for item in api.pending_launches(HARNESS)]
+        )
+        running = self._running()
+        for lid in candidates:
+            if running >= self.max_sessions:
+                if not self._capped:
+                    log.warning("agy: process limit holds pending launches")
+                self._capped = True
+                return True
+            try:
+                item = api.claim_launch(HARNESS, lid)
+            except ApiError as exc:
+                if exc.status == 409:
+                    continue
+                raise
+            workspace = item.get("workspace") or self.workspace
+            if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
+                api.fail_launch(
+                    HARNESS, lid, "workspace must be an absolute existing directory"
+                )
+                continue
+            if not item.get("prompt"):
+                api.fail_launch(HARNESS, lid, "launch prompt is empty")
+                continue
+            marker = {"HYPERSPACE_LAUNCH": lid}
+            for link in ("parent", "origin"):
+                value = item.get(link)
+                if value:
+                    marker["HYPERSPACE_LAUNCH_" + link.upper()] = value
+            started = self.start(item, workspace, lid, marker)
+            if started.session is None:
+                api.fail_launch(HARNESS, lid, started.reason or "agy did not start")
+                continue
+            running += 1
+            sid = started.session
+            save_launch_links(
+                self.ctx.state,
+                HARNESS,
+                sid,
+                lid,
+                item.get("parent"),
+                item.get("origin"),
+            )
+            self._sync_new(sid)
+            try:
+                api.link_launch(HARNESS, lid, sid)
+            except ApiError as exc:
+                if exc.status != 409:
+                    raise
+                log.error("launch %s: conflicting session link: %s", lid, exc)
+        return False
+
+    def _sync_new(self, sid: str) -> None:
+        """Sync a new conversation, if agy wrote its first step."""
+        path = self.adapter.log_path(sid)
+        session = self.adapter.session_for_transcript(path)
+        if session is not None and path.is_file():
+            self.sync(session)
+
+    def launch_direct(self, item: LaunchRequest) -> DirectLaunch:
+        """Start a session on this host with no launch record (see the
+        direct launch spec)."""
+        if not self.launches:
+            return DirectLaunch(reason="launches are off on this host")
+        workspace = item.get("workspace") or self.workspace
+        if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
+            return DirectLaunch(
+                reason="workspace must be an absolute existing directory"
+            )
+        if not item.get("prompt"):
+            return DirectLaunch(reason="launch prompt is empty")
+        if self._running() >= self.max_sessions:
+            return DirectLaunch(
+                reason=f"the host is at its limit of {self.max_sessions} agy processes"
+            )
+        started = self.start(item, workspace, f"direct-{os.getpid()}")
+        if started.session is None:
+            return DirectLaunch(reason=started.reason)
+        save_launch_links(
+            self.ctx.state,
+            HARNESS,
+            started.session,
+            None,
+            item.get("parent"),
+            item.get("origin"),
+        )
+        self._sync_new(started.session)
+        return DirectLaunch(session=started.session, job=session_name(started.session))
+
+    def reject_foreign_launches(self) -> None:
+        """Fail pending launches of agy that another host made."""
+        api = self.ctx.api
+        for item in api.pending_launches(HARNESS):
+            if item["caller"] == self.ctx.host:
+                continue
+            lid = item["launch"]
+            try:
+                api.claim_launch(HARNESS, lid)
+                api.fail_launch(HARNESS, lid, FOREIGN_LAUNCH)
+            except ApiError as exc:
+                if exc.status != 409:
+                    log.warning("agy: launch %s: %s", lid, exc)
+                continue
+            log.info("agy: rejected foreign launch %s", lid)
+
+    def attach_argv(self, sid: str) -> list[str]:
+        return self.tmux.attach_argv(session_name(sid))
+
+
+def trust_reason(workspace: str) -> str:
+    return f"agy does not trust {workspace}; run agy there once and choose Yes"

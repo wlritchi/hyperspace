@@ -142,6 +142,7 @@ def test_auth(env: Env) -> None:
             "wake",
             "launch",
             "session-origin",
+            "heartbeat-harnesses",
         ],
     }
 

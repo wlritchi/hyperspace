@@ -368,6 +368,30 @@ session's transcript, and `--model` replaces it.
 If the relay needs values, for example its server URL and its token, put them
 in the configuration of the relay plugin.
 
+A launcher with `--stay` also runs Antigravity CLI (`agy`) sessions, if `agy`
+and `tmux` are on the `PATH` (see the
+[agy sessions spec](specs/2026-12-11-agy-sessions.md)). It backs up each agy
+conversation, resumes an agy session for a wake, and starts the launches of
+`hyperspace launch --harness agy`. Each agy process runs as a TUI in the tmux
+server `tmux -L hyperspace`, which never reads `~/.tmux.conf`. Its
+configuration is `$XDG_CONFIG_HOME/hyperspace/tmux.conf` if that file exists,
+else a file with Ctrl+Z bound to detach. `hyperspace attach` connects to these
+sessions. The agy options for each start go in `launcher_agy_args` (or
+`HYPERSPACE_LAUNCHER_AGY_ARGS`, a JSON list):
+
+```toml
+launcher_agy_args = ["--model", "gemini-4-neon-high"]
+```
+
+A launch or a resume for a wake starts agy only in a directory that agy trusts
+(its `trustedWorkspaces`): with a first prompt, agy runs the turn before the
+user answers its trust prompt. Run `agy` once in a directory and choose "Yes"
+to trust it. The model provider login of agy is host configuration, as the
+Claude Code login is. To keep the launcher away from agy, set
+`harnesses = ["claude-code"]` in `config.toml`;
+`hyperspace launcher --harness <name>` limits one launcher. The launcher that
+the SessionStart hook starts runs only Claude Code sessions.
+
 If `config.toml` has `host_kind`, delete it: the client has no host kind (see
 the [launcher options spec](specs/2026-12-02-launcher-options.md)), and the
 launcher logs a warning at its start. If `config.toml` has `launcher_env` or

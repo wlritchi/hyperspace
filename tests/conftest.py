@@ -43,6 +43,16 @@ def no_claude_session(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def no_agy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the tests away from the user's agy conversations and tmux. A
+    test of the agy driver sets its own data directory and binary."""
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path / "agy-data"))
+    monkeypatch.setenv("HYPERSPACE_AGY", "hyperspace-test-no-agy")
+    monkeypatch.setenv("HYPERSPACE_TMUX_SOCKET", f"hyperspace-test-{os.getpid()}")
+
+
+@pytest.fixture(autouse=True)
 def token_cache(monkeypatch: pytest.MonkeyPatch) -> MemoryCache:
     cache = MemoryCache()
     monkeypatch.setattr(keycache, "CACHE", cache)

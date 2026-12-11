@@ -60,7 +60,12 @@ process, in the runner's workspace, in place of its own supervisor. See
 and the [launcher options spec](specs/2026-12-02-launcher-options.md).
 `--stay` keeps the launcher up, makes it wait for the server at its start, and
 makes it act on launches. `--resume-held` makes it restore and resume the
-sessions whose lease the runner holds. The launcher:
+sessions whose lease the runner holds. If the image has `agy` and `tmux`, the
+launcher also runs agy sessions (see the
+[agy sessions spec](specs/2026-12-11-agy-sessions.md)). Hyperspace does not
+restore agy sessions, so `~/.gemini/antigravity-cli` must be on the persistent
+volume, or the runner loses its agy conversations when the pod restarts. The
+launcher:
 
 1. Registers the host. If the server or the proxy is not available, it waits
    and tries again, from 5 seconds to at most 5 minutes between tries. A

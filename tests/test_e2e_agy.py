@@ -1,0 +1,470 @@
+# vim: filetype=python
+"""The agy driver with a real tmux server on a test socket and a fake `agy`
+(`fake_agy.py`), against an in-process server: launches, resumes for wakes,
+the refusals, attach of a managed session, the status of an agy session, and
+a launcher with more than one driver. The real `agy`, its data directory and
+the user's tmux server are never used."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from _hs import Server, make_server
+from hyperspace_client import attach, cli
+from hyperspace_client.adapters.agy import Agy
+from hyperspace_client.agy_driver import (
+    NUDGE_ENV,
+    AgyDriver,
+    Tmux,
+    session_name,
+    tmux_config,
+    trust_reason,
+)
+from hyperspace_client.drivers import Group, Slot
+from hyperspace_client.launcher import RESUME_WAKE, host_lock
+from hyperspace_client.state import State
+from hyperspace_client.sync import Context, register_host
+from hyperspace_protocol import SessionSummary
+
+FAKE = str(Path(__file__).resolve().parent / "fake_agy.py")
+
+pytestmark = [
+    pytest.mark.slow,
+    pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux"),
+]
+
+
+@pytest.fixture
+def server(tmp_path: Path) -> Iterator[Server]:
+    s = make_server(
+        tmp_path / "server",
+        hosts={
+            "laptop": ("laptop", {"append", "read", "grant", "launch"}, "all"),
+            "sender": ("sender", {"wake"}, "own"),
+        },
+    )
+    yield s
+    s.close()
+
+
+@pytest.fixture
+def data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "agy"
+    path.mkdir()
+    # The tmux server keeps the environment of the command that starts it,
+    # and the fake agy reads its data directory from it.
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(path))
+    return path
+
+
+@pytest.fixture
+def workspace(tmp_path: Path, data: Path) -> str:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    trust(data, str(ws))
+    return str(ws)
+
+
+@pytest.fixture
+def tmux(tmp_path: Path) -> Iterator[Tmux]:
+    t = Tmux(
+        tmux_config(tmp_path / "config", tmp_path / "state"),
+        f"hs-{uuid.uuid4().hex[:12]}",
+    )
+    yield t
+    subprocess.run(
+        ["tmux", "-L", t.socket, "kill-server"], check=False, capture_output=True
+    )
+
+
+@pytest.fixture
+def ctx(server: Server, tmp_path: Path, data: Path) -> Iterator[Context]:
+    c = Context(
+        api=server.api("laptop"),
+        state=State(tmp_path / "state"),
+        adapter=Agy(data, agy=FAKE),
+        host="laptop",
+    )
+    register_host(c, force=True)
+    yield c
+    c.state.close()
+
+
+@pytest.fixture
+def driver(ctx: Context, data: Path, tmux: Tmux, workspace: str) -> AgyDriver:
+    return AgyDriver(
+        ctx,
+        Agy(data, agy=FAKE),
+        tmux,
+        60,
+        stay=True,
+        workspace=workspace,
+        sleep=lambda s: time.sleep(min(s, 0.1)),
+    )
+
+
+def trust(data: Path, *paths: str) -> None:
+    (data / "settings.json").write_text(json.dumps({"trustedWorkspaces": list(paths)}))
+
+
+def mode(data: Path, name: str) -> None:
+    (data / "fake-agy.json").write_text(json.dumps({"mode": name}))
+
+
+def runs(data: Path) -> list[dict[str, Any]]:
+    path = data / "runs.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def wait_for(check: Any, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.05)
+
+
+def launch(ctx: Context, workspace: str, prompt: str = "hello") -> str:
+    return ctx.api.launch(
+        "agy", {"host": "laptop", "prompt": prompt, "workspace": workspace}
+    )["launch"]
+
+
+def started(ctx: Context, driver: AgyDriver, workspace: str) -> str:
+    """A conversation that a launch started. Return its id."""
+    lid = launch(ctx, workspace)
+    driver.launch_pending()
+    item = ctx.api.get_launch("agy", lid)
+    assert item["state"] == "started", item
+    return item["session"]
+
+
+def test_launch_takes_the_id_from_the_lock(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str, tmux: Tmux
+) -> None:
+    lid = launch(ctx, workspace)
+    assert driver.launch_pending() is False
+    item = ctx.api.get_launch("agy", lid)
+    assert item["state"] == "started"
+    sid = item["session"]
+    # The tmux session has the id, and its pane is the agy process.
+    pid = tmux.sessions()[session_name(sid)]
+    live = driver.live()
+    assert live[sid].pid == pid and live[sid].managed
+    [run] = runs(data)
+    assert run["argv"] == ["-i", "hello"]
+    assert run["cwd"] == workspace
+    assert run["env"][NUDGE_ENV] == "1"
+    assert run["env"]["HYPERSPACE_LAUNCH"] == lid
+    assert "CLAUDE_CODE_SESSION_ID" not in run["env"]
+    # The driver synced the new conversation and linked the launch.
+    manifest = ctx.api.manifest("agy", sid)
+    assert manifest["metadata"]["workspace"] == workspace
+    assert manifest["metadata"]["links"]["launch"] == lid
+    assert manifest["metadata"]["harness_version"] == "1.5.22-fake"
+    # A tick lists it as live.
+    assert driver.tick() == [sid]
+    assert ctx.api.state("agy", sid)["liveness"]["state"] == "live"
+
+
+def test_launch_options(driver: AgyDriver) -> None:
+    driver.agy_args = ["--model", "a", "--mode", "auto"]
+    argv = driver.launch_argv(
+        {"host": "h", "prompt": "p", "model": "b", "effort": "low", "name": "n"}
+    )
+    assert argv == [FAKE, "--mode", "auto", "--model=b", "--effort=low", "-i", "p"]
+
+
+def test_untrusted_workspace_fails_with_no_start(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str
+) -> None:
+    trust(data)
+    lid = launch(ctx, workspace)
+    driver.launch_pending()
+    item = ctx.api.get_launch("agy", lid)
+    assert (item["state"], item.get("reason")) == ("failed", trust_reason(workspace))
+    # With `-i`, agy runs the first turn behind the trust prompt, so the
+    # driver did not start it.
+    assert runs(data) == []
+
+
+def test_trust_prompt_fails_the_launch(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str, tmux: Tmux
+) -> None:
+    mode(data, "trust")
+    lid = launch(ctx, workspace)
+    driver.launch_pending()
+    item = ctx.api.get_launch("agy", lid)
+    assert (item["state"], item.get("reason")) == ("failed", trust_reason(workspace))
+    assert tmux.sessions() == {}
+    assert driver.live() == {}
+
+
+def test_failed_start_fails_the_launch(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str
+) -> None:
+    mode(data, "exit")
+    lid = launch(ctx, workspace)
+    driver.launch_pending()
+    item = ctx.api.get_launch("agy", lid)
+    assert item["state"] == "failed"
+    assert item.get("reason", "").startswith("agy exited")
+
+
+def test_resume_for_a_wake(
+    ctx: Context,
+    server: Server,
+    driver: AgyDriver,
+    data: Path,
+    workspace: str,
+    tmux: Tmux,
+) -> None:
+    sid = started(ctx, driver, workspace)
+    sender = server.api("sender")
+    # The user quits agy; the next tick syncs and sends the heartbeat.
+    tmux.kill(session_name(sid))
+    wait_for(lambda: sid not in driver.live())
+    assert driver.tick() == []
+    assert sender.wake("agy", {"session": sid})["verdict"] == "waking"
+    driver.tick()
+    resume = runs(data)[-1]
+    assert resume["argv"] == ["--conversation", sid, "-i", RESUME_WAKE]
+    assert resume["cwd"] == workspace
+    assert resume["env"][NUDGE_ENV] == "1"
+    assert "HYPERSPACE_LAUNCH" not in resume["env"]
+    assert driver.live()[sid].managed
+    assert driver.tick() == [sid]
+    assert sender.wake("agy", {"session": sid})["verdict"] == "live"
+    # The new turn of the resume is on the server.
+    log = data / "brain" / sid / ".system_generated" / "logs" / "transcript_full.jsonl"
+    assert len(log.read_text().splitlines()) == 4
+    assert ctx.api.manifest("agy", sid)["metadata"]["record_count"] == 4
+
+
+def test_no_resume_while_another_process_holds_the_lock(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str, tmux: Tmux
+) -> None:
+    sid = started(ctx, driver, workspace)
+    tmux.kill(session_name(sid))
+    wait_for(lambda: sid not in driver.live())
+    # agy in a terminal of the user.
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            HOLDER,
+            str(data / "presence" / f"{sid}.lock"),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline() == "held\n"
+        live = driver.live()
+        assert live[sid].pid == holder.pid and not live[sid].managed
+        count = len(runs(data))
+        assert driver.resume(sid, RESUME_WAKE) is False
+        assert len(runs(data)) == count
+        # The heartbeat lists it, so a wake is `live`.
+        assert driver.tick() == [sid]
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_resume_that_opens_another_conversation_fails(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str, tmux: Tmux
+) -> None:
+    sid = started(ctx, driver, workspace)
+    tmux.kill(session_name(sid))
+    wait_for(lambda: sid not in driver.live())
+    mode(data, "other")
+    assert driver.resume(sid, RESUME_WAKE) is False
+    assert session_name(sid) not in tmux.sessions()
+    wait_for(lambda: driver.live() == {})
+
+
+def test_no_second_tmux_session(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str, tmux: Tmux
+) -> None:
+    sid = started(ctx, driver, workspace)
+    tmux.kill(session_name(sid))
+    wait_for(lambda: sid not in driver.live())
+    # A pane with no presence lock, for example at a prompt of agy.
+    tmux.new(session_name(sid), workspace, {}, ["sleep", "60"])
+    count = len(runs(data))
+    assert driver.resume(sid, RESUME_WAKE) is False
+    assert len(runs(data)) == count
+
+
+def test_attach_a_managed_session_and_resume_a_stopped_one(
+    ctx: Context, driver: AgyDriver, data: Path, workspace: str, tmux: Tmux
+) -> None:
+    sid = started(ctx, driver, workspace)
+    driver.tick()
+    ran: list[list[str]] = []
+
+    def run(argv: list[str], cwd: str) -> int:
+        ran.append(argv)
+        # The real command needs a terminal. Check that its target exists.
+        target = argv[argv.index("-t") + 1]
+        return subprocess.run(
+            ["tmux", "-L", tmux.socket, "has-session", "-t", target], check=False
+        ).returncode
+
+    def summaries() -> list[SessionSummary]:
+        return list(ctx.api.all_sessions(None, open="1"))
+
+    state = ctx.state
+    claude = cli.ClaudeCode(Path(workspace) / "no-claude")
+    actions = attach.Actions(
+        ctx, claude, None, "claude", workspace, run=run, agy=driver
+    )  # type: ignore[arg-type]
+    [row] = attach.load_rows(state, claude, "laptop", summaries, None, driver)
+    assert (row.harness, row.action, row.local_label()) == (
+        "agy",
+        attach.ATTACH,
+        "in tmux",
+    )
+    assert actions.do(row) is None
+    assert ran[-1][:3] == ["env", "-u", "TMUX"]
+    assert ran[-1][-2:] == ["-t", f"={session_name(sid)}"]
+    assert ran[-1][ran[-1].index("-L") + 1] == tmux.socket
+    # A stopped session resumes with no prompt, and attach does not wait.
+    tmux.kill(session_name(sid))
+    wait_for(lambda: sid not in driver.live())
+    [row] = attach.load_rows(state, claude, "laptop", summaries, None, driver)
+    assert (row.action, row.local_label()) == (attach.RESUME, "not running")
+    assert actions.do(row) is None
+    wait_for(lambda: len(runs(data)) == 2)
+    assert runs(data)[-1]["argv"] == ["--conversation", sid]
+    wait_for(lambda: sid in driver.live())
+
+
+def test_status_from_the_agy_session(
+    ctx: Context,
+    driver: AgyDriver,
+    workspace: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid = started(ctx, driver, workspace)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", sid)
+    assert cli.harness_of(ctx.api, sid, sid) == "agy"
+    assert cli.harness_of(ctx.api, sid) == "agy"
+    request = cli._request(  # pyright: ignore[reportPrivateUsage]
+        "waiting", sid, reason=None, wake="message", note="for a review", by_user=False
+    )
+    assert request["source_kind"] == "agent"
+    event = cli.set_status(ctx, sid, request, "agy")
+    assert event is not None and event["status"] == "waiting"
+    assert ctx.api.state("agy", sid)["status"]["note"] == "for a review"
+    assert cli.tail(ctx.api, sid, 1, "agy").splitlines()[1:] == ["hello", "", "ok"]
+
+
+# A process that holds the lock of the presence file in its first argument.
+HOLDER = """
+import fcntl, sys, time
+f = open(sys.argv[1], "a")
+fcntl.flock(f, fcntl.LOCK_EX)
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+class Fake:
+    """A driver that records its ticks."""
+
+    def __init__(self, harness: str, live: list[str]) -> None:
+        self.harness = harness
+        self.live = live
+        self.ticks = 0
+        self.final = 0
+
+    def tick(self) -> list[str]:
+        self.ticks += 1
+        return self.live
+
+    def final_heartbeat(self) -> None:
+        self.final += 1
+
+
+def test_group_starts_a_driver_when_it_becomes_available(tmp_path: Path) -> None:
+    now = [0.0]
+    available: dict[str, str | None] = {"a": None, "b": "b not on the PATH"}
+    fakes = {"a": Fake("a", []), "b": Fake("b", [])}
+
+    def slot(name: str) -> Slot:
+        return Slot(name, tmp_path / name, lambda: available[name], lambda: fakes[name])
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+        if now[0] >= 500:
+            available["b"] = None
+
+    group = Group(
+        [slot("a"), slot("b")],
+        tmp_path / "state",
+        "laptop",
+        100,
+        1000.0,
+        sleep=sleep,
+        clock=lambda: now[0],
+    )
+    try:
+        assert group.run(max_ticks=7) == 0
+        # `b` started at the check after it became available.
+        assert (fakes["a"].ticks, fakes["b"].ticks) == (7, 1)
+        assert len(group.locks) == 2
+        # With no live session, it stops after the idle time, with a final
+        # heartbeat of each driver.
+        assert group.run() == 0
+        assert (fakes["a"].final, fakes["b"].final) == (1, 1)
+    finally:
+        group.close()
+
+
+def test_group_with_no_driver(tmp_path: Path) -> None:
+    group = Group(
+        [Slot("a", tmp_path / "a", lambda: "missing", lambda: Fake("a", []))],
+        tmp_path / "state",
+        "laptop",
+        100,
+        None,
+    )
+    assert group.run(max_ticks=1) == 1
+    group.close()
+
+
+def test_held_lock(tmp_path: Path) -> None:
+    """A driver whose lock another launcher holds does not start."""
+    with host_lock(tmp_path / "state", "laptop", tmp_path / "a", stays=True) as held:
+        assert held is not None
+        group = Group(
+            [
+                Slot("a", tmp_path / "a", lambda: None, lambda: Fake("a", [])),
+                Slot("b", tmp_path / "b", lambda: None, lambda: Fake("b", ["s"])),
+            ],
+            tmp_path / "state",
+            "laptop",
+            100,
+            None,
+            stays=True,
+        )
+        try:
+            # A launcher with --stay does not wait for another launcher with
+            # --stay.
+            group.check()
+            assert [s.harness for s in group.slots if s.driver] == ["b"]
+        finally:
+            group.close()

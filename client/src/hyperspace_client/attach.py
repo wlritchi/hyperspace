@@ -1,6 +1,7 @@
 """`hyperspace attach`: a list of the open sessions of the account. The user
-selects a session, and the terminal connects to it in Claude Code (see the
-attach spec)."""
+selects a session, and the terminal connects to it in Claude Code, or in the
+driver's tmux server for an agy session (see the attach spec and the agy
+sessions spec)."""
 
 from __future__ import annotations
 
@@ -27,7 +28,10 @@ from typing import Any
 import httpx
 
 from hyperspace_client import typeahead
+from hyperspace_client.adapters.agy import HARNESS as AGY
+from hyperspace_client.adapters.claude_code import HARNESS as CLAUDE_CODE
 from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
+from hyperspace_client.agy_driver import AgyDriver
 from hyperspace_client.api import ApiError
 from hyperspace_client.backfill import RunResult, child_env
 from hyperspace_client.launcher import Launcher, launch_job_id, run_bg
@@ -73,6 +77,9 @@ Cells = tuple[int, float, list[str]]
 UNTRUSTED = "Workspace not trusted"
 # The most output that `run_on_terminal` keeps.
 _MAX_OUTPUT = 64 * 1024
+# The local runs and the sessions with a local copy, of a harness that is
+# not Claude Code.
+Local = tuple[Mapping[str, LocalRun], Collection[str]]
 # The escape sequences of a terminal: CSI, OSC and the short ones.
 _ESCAPES = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])"
@@ -99,14 +106,20 @@ class Row:
     def title(self) -> str:
         return self.summary["metadata"].get("title") or ""
 
+    @property
+    def harness(self) -> str:
+        return self.summary["harness"]
+
     def local_label(self) -> str:
         """The local state of a row in the first group."""
+        agy = self.harness == AGY
         if self.action == CONFLICTED:
             label = "conflicted"
         elif self.local is None:
-            label = "no job" if self.action == RESUME else "no local copy"
+            idle = "not running" if agy else "no job"
+            label = idle if self.action == RESUME else "no local copy"
         elif self.local.kind == "running":
-            label = "job running"
+            label = "in tmux" if agy else "job running"
         elif self.local.kind == "stopped":
             label = "job stopped"
         else:
@@ -127,17 +140,22 @@ def rows(
     transcripts: Collection[str],
     host: str,
     remotes: Mapping[str, Remote] | None = None,
+    others: Mapping[str, Local] | None = None,
 ) -> list[Row]:
     """The row of each session. `local` is `ClaudeCode.local_runs()`,
-    `transcripts` the session ids with a local transcript, and `remotes` the
-    ways to reach each other host."""
+    `transcripts` the session ids with a local transcript, `remotes` the
+    ways to reach each other host, and `others` the same as `local` and
+    `transcripts` for each other harness."""
     out: list[Row] = []
     for s in sessions:
         sid = s["session_id"]
         state = s["state"]
         lease = state["lease"]
         holder = lease.get("host")
-        run = local.get(sid)
+        runs, copies = local, transcripts
+        if s["harness"] != CLAUDE_CODE:
+            runs, copies = (others or {}).get(s["harness"], ({}, ()))
+        run = runs.get(sid)
         mine = lease["state"] == "held" and holder == host
         free = lease["state"] == "free" or (
             lease["state"] == "reserved" and holder == host
@@ -156,7 +174,7 @@ def rows(
         elif run is not None:
             action = ATTACH
         elif mine:
-            action = RESUME if sid in transcripts else RESTORE
+            action = RESUME if sid in copies else RESTORE
         elif free:
             action = BRING_HERE
         else:
@@ -367,6 +385,8 @@ class Actions:
     chosen: dict[str, Way] = field(default_factory=dict[str, Way])
     # The ways to reach each other host, for a new session.
     remotes: Callable[[], Mapping[str, Remote]] = dict
+    # The agy driver, if this host can run agy.
+    agy: AgyDriver | None = None
 
     def tell(self, text: str) -> None:
         """Write a line. Text from the server can hold escape sequences."""
@@ -380,14 +400,40 @@ class Actions:
         sid = row.session_id
         if row.action == TERMINAL:
             assert row.local is not None
+            if row.harness == AGY:
+                return (
+                    f"{sid[:8]} runs in a terminal outside Hyperspace (pid "
+                    f"{row.local.pid}); attach cannot connect to it"
+                )
             return (
                 f"{sid[:8]} runs in a terminal (pid {row.local.pid}); "
                 "Claude Code cannot attach to it"
             )
+        if row.harness == AGY:
+            return self._agy_message(row)
         if row.action == CONFLICTED:
             return (
                 f"{sid[:8]} is conflicted: see `hyperspace show {sid}`; "
                 "`hyperspace fork` continues one branch under a new id"
+            )
+        return None
+
+    def _agy_message(self, row: Row) -> str | None:
+        """The message of an agy row that attach cannot act on: Hyperspace
+        does not restore agy sessions yet (see "Later parts" in the agy
+        sessions spec)."""
+        sid = row.session_id
+        if row.action in (ATTACH, RESUME) and self.agy is None:
+            return f"{sid[:8]}: this host cannot run agy sessions (agy or tmux)"
+        if row.action in (RESTORE, BRING_HERE):
+            return (
+                f"{sid[:8]}: this host has no copy of the agy conversation, "
+                "and Hyperspace cannot restore agy sessions"
+            )
+        if row.action == REMOTE and self.way(row) is None:
+            return (
+                f"{sid[:8]} runs on {row.holder}; agy sessions cannot move to "
+                "another host"
             )
         return None
 
@@ -411,6 +457,8 @@ class Actions:
         if shown is not None:
             return shown
         sid = row.session_id
+        if row.harness == AGY and row.action in (ATTACH, RESUME):
+            return self._agy_attach(row)
         if row.action == ATTACH:
             assert row.local is not None and row.local.short is not None
             if row.holder is not None:
@@ -433,6 +481,28 @@ class Actions:
         if self.way(row) is not None:
             return self._remote_attach(row)
         return self.teleport_steps(row)
+
+    def _agy_attach(self, row: Row) -> str | None:
+        """Attach to the tmux session of an agy session. Resume the session
+        first if no process has it open. The resume does not wait for agy:
+        the user sees the pane at once, and can answer a prompt of agy."""
+        agy = self.agy
+        assert agy is not None
+        sid = row.session_id
+        if row.action == RESUME:
+            collect = _Collect(sid)
+            log.addHandler(collect)
+            try:
+                resumed = agy.resume(sid, None, self._lease_workspace(row), wait=False)
+            finally:
+                log.removeHandler(collect)
+            if not resumed:
+                reason = collect.messages[-1] if collect.messages else "not resumed"
+                return f"{sid[:8]}: {reason}"
+        code = self.run(agy.attach_argv(sid), self.cwd)
+        if code != 0:
+            return f"tmux attach to {sid[:8]} exited with status {code}"
+        return None
 
     def way(self, row: Row) -> Way | None:
         """The way to attach to the row's session on its host. None when remote
@@ -708,6 +778,8 @@ class Actions:
         if row.action != REMOTE:
             return "the session is not on a different host"
         sid = row.session_id
+        if row.harness == AGY:
+            return f"{sid[:8]}: agy sessions cannot move to another host"
         state = row.summary["state"]
         lease = state["lease"]
         holder = row.holder or lease.get("host") or "?"
@@ -763,7 +835,7 @@ def _stderr_level(level: int) -> Iterator[None]:
 FOOTER = (
     "↑↓ pgup pgdn move · enter attach · n new · t tail · T teleport · v via"
     " · / filter · s sort · r refresh · q quit"
-    " · in Claude Code, ctrl+z comes back here"
+    " · in a session, ctrl+z comes back here"
 )
 
 
@@ -1019,8 +1091,8 @@ class Picker:
         if way is not None:
             where = f"{where} · via {way.via}"
         return (
-            f"  {cells[0][:8]}  {cells[1][:24]:<24}  {where[:36]:<36}  "
-            f"{cells[3]:>5}  {cells[4]}  {cells[5]}"
+            f"  {cells[0][:8]}  {r.harness[:11]:<11}  {cells[1][:24]:<24}  "
+            f"{where[:36]:<36}  {cells[3]:>5}  {cells[4]}  {cells[5]}"
         )
 
 
@@ -1041,12 +1113,23 @@ def load_rows(
     host: str,
     sessions: Callable[[], list[SessionSummary]],
     remotes: Callable[[], Mapping[str, Remote]] | None = None,
+    agy: AgyDriver | None = None,
 ) -> list[Row]:
     continued = state.continued_from(adapter.harness)
+    others: dict[str, Local] = {}
+    if agy is not None:
+        runs = {
+            sid: LocalRun("running", run.tmux_session, run.pid)
+            if run.managed
+            else LocalRun("terminal", None, run.pid)
+            for sid, run in agy.live().items()
+        }
+        others[AGY] = (runs, agy.adapter.conversation_ids())
     return rows(
         sessions(),
         adapter.local_runs(continued),
         adapter.transcript_index(),
         host,
         remotes() if remotes is not None else None,
+        others,
     )

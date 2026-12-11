@@ -66,6 +66,11 @@ class Adapter(Protocol):
         start with `_` are for the adapter and are not sent to the server."""
         ...
 
+    def session_metadata(self, session: LocalSession) -> dict[str, Any]:
+        """Metadata from files that are not logs of the session, for example
+        a title that the harness keeps in another file."""
+        ...
+
     def first_cwd(self, session: LocalSession) -> str | None:
         """The working directory of the session's first record, if known."""
         ...

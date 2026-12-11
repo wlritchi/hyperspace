@@ -1083,6 +1083,9 @@ class ClaudeCode:
     def server_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         return {k: metadata[k] for k in _SERVER_KEYS if k in metadata}
 
+    def session_metadata(self, session: LocalSession) -> dict[str, Any]:
+        return {}
+
     def first_cwd(self, session: LocalSession) -> str | None:
         try:
             with open(session.transcript, "rb") as f:

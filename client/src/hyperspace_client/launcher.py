@@ -153,8 +153,8 @@ DISTRIBUTION = "hyperspace-client"
 # The exit code of `Launcher.run` when a new version of the client is
 # installed. It is also the exit code of the process if `reexec` fails.
 RESTART = 75
-# The environment variable with the descriptor of the host lock, so that the
-# process that `reexec` starts keeps the lock.
+# The environment variable with the descriptors of the host locks, separated
+# by commas, so that the process that `reexec` starts keeps the locks.
 LOCK_FD_ENV = "HYPERSPACE_LAUNCHER_LOCK_FD"
 # A launcher with --stay that waits checks the host lock every TAKEOVER_POLL
 # seconds.
@@ -387,26 +387,48 @@ def host_lock(
 
 
 def _inherited_lock(path: Path) -> int | None:
-    """The descriptor in `LOCK_FD_ENV`, if it is a descriptor of the lock file
-    `path` and it gets the lock. Remove the variable, so that no child process
-    gets it."""
+    """The descriptor in `LOCK_FD_ENV` of the lock file `path`, if it gets
+    the lock. Remove it from the variable, and the variable when it is
+    empty, so that no child process gets it."""
     value = os.environ.pop(LOCK_FD_ENV, None)
     if value is None:
         return None
-    try:
-        fd = int(value)
-        held, here = os.fstat(fd), path.stat()
-    except (ValueError, OSError):
-        return None
-    if (held.st_dev, held.st_ino) != (here.st_dev, here.st_ino):
-        return None
-    try:
-        # A flock belongs to the open file, so this process gets it at once.
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return None
-    os.set_inheritable(fd, False)
-    return fd
+    rest: list[str] = []
+    found: int | None = None
+    for item in value.split(","):
+        try:
+            fd = int(item)
+            held, here = os.fstat(fd), path.stat()
+        except (ValueError, OSError):
+            continue
+        if found is not None or (held.st_dev, held.st_ino) != (
+            here.st_dev,
+            here.st_ino,
+        ):
+            rest.append(item)
+            continue
+        try:
+            # A flock belongs to the open file, so this process gets it at
+            # once.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            continue
+        os.set_inheritable(fd, False)
+        found = fd
+    if rest:
+        os.environ[LOCK_FD_ENV] = ",".join(rest)
+    return found
+
+
+def drop_inherited_locks() -> None:
+    """Close the inherited lock descriptors that no `host_lock` took, for
+    example of a harness that is not available after the restart."""
+    value = os.environ.pop(LOCK_FD_ENV, None)
+    for item in (value or "").split(","):
+        try:
+            os.close(int(item))
+        except (ValueError, OSError):
+            continue
 
 
 def installed_version() -> str | None:
@@ -421,24 +443,27 @@ def installed_version() -> str | None:
         return None
 
 
-def reexec(lock: int) -> None:
+def reexec(lock: int | list[int]) -> None:
     """Replace this process with a new start of the same command, so that the
-    installed client runs. The new process keeps the host lock, so that no
+    installed client runs. The new process keeps the host locks, so that no
     other launcher can start between the two. Return only if the start
     failed."""
+    locks = [lock] if isinstance(lock, int) else lock
     # `--unlock` can read the keyring, which can ask for a passphrase. The
     # token cache has the token, because each tick reads it.
     argv = [arg for arg in sys.orig_argv if arg != "--unlock"]
     for stream in (sys.stdout, sys.stderr):
         stream.flush()
-    os.set_inheritable(lock, True)
-    os.environ[LOCK_FD_ENV] = str(lock)
+    for fd in locks:
+        os.set_inheritable(fd, True)
+    os.environ[LOCK_FD_ENV] = ",".join(str(fd) for fd in locks)
     try:
         os.execv(sys.executable, argv)
     except OSError as exc:
         log.warning("launcher: start of the new client version: %s", exc)
     del os.environ[LOCK_FD_ENV]
-    os.set_inheritable(lock, False)
+    for fd in locks:
+        os.set_inheritable(fd, False)
 
 
 def load_unclosed(state: State, adapter: ClaudeCode) -> dict[str, dict[str, Any]]:
@@ -487,6 +512,7 @@ def send_heartbeat(
             {"harness": harness, "session_id": sid}
             for sid in live[:MAX_HEARTBEAT_SESSIONS]
         ],
+        "harnesses": [harness],
     }
     unclosed: list[UnclosedSession] = [
         {"harness": harness, "session_id": sid, "reason": e["reason"]}
@@ -1004,6 +1030,17 @@ class Launcher:
                 current = adapter.job(job.short, state.continued_from(adapter.harness))
                 if current is not None:
                     self._checked[job.short] = (current.mtime, now)
+
+    @property
+    def harness(self) -> str:
+        return self.adapter.harness
+
+    @property
+    def config_dir(self) -> Path:
+        return self.adapter.config_dir
+
+    def final_heartbeat(self) -> None:
+        send_heartbeat(self.ctx, self.adapter, [], self.interval, final=True)
 
     def acts_on_wakes(self) -> bool:
         """True if this launcher resumes a session for a wake request."""

@@ -598,6 +598,11 @@ class Syncer:
                 continue
             if self._as_log(f) or not self.sync_blob(f):
                 metadata = self.sync_log(LocalFile(f.rel_path, "log", f.path), metadata)
+        extra = self.ctx.adapter.session_metadata(self.session)
+        links = extra.pop("links", None)
+        metadata.update(extra)
+        if links:
+            metadata["links"] = {**metadata.get("links", {}), **links}
         saved_links = state.get(f"launch_links:{self._h}:{self._sid}")
         if saved_links:
             metadata["links"] = {**metadata.get("links", {}), **json.loads(saved_links)}

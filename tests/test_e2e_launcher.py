@@ -44,6 +44,7 @@ from hyperspace_client.cli import (
     status_label,
 )
 from hyperspace_client.config import Config, ConfigError, check_claude_args, load
+from hyperspace_client.drivers import Group
 from hyperspace_client.hooks import handle
 from hyperspace_client.launcher import (
     FOREIGN_LAUNCH,
@@ -1057,8 +1058,22 @@ def start_launcher(
             seen.append(self)
         return result
 
+    def group_run(self: Group, max_ticks: int | None = None) -> int:
+        # A launcher with --stay runs its drivers in a group. Run the Claude
+        # Code driver as the launcher with no agy driver did.
+        for slot in self.slots:
+            if slot.harness == HARNESS:
+                # CI has no `claude` on the PATH.
+                slot.unavailable = lambda: None
+        self.check()
+        for driver in self.running():
+            if isinstance(driver, Launcher):
+                return driver.run(max_ticks)
+        return 1
+
     monkeypatch.setattr("hyperspace_client.cli._context", context)
     monkeypatch.setattr(Launcher, "run", run)
+    monkeypatch.setattr(Group, "run", group_run)
     monkeypatch.setattr("time.sleep", sleeps.append)
     return main(["launcher", *argv]), sleeps, ran
 

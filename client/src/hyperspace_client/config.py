@@ -15,6 +15,9 @@ environment.
 | Launcher idle exit |                           | `launcher_idle_exit` |
 | Claude Code binary | `HYPERSPACE_CLAUDE`       | `claude_bin`         |
 | Runner resume args | `HYPERSPACE_LAUNCHER_CLAUDE_ARGS` (JSON) | `launcher_claude_args` |
+| agy binary         | `HYPERSPACE_AGY`          | `agy_bin`            |
+| agy options        | `HYPERSPACE_LAUNCHER_AGY_ARGS` (JSON) | `launcher_agy_args` |
+| Launcher harnesses |                           | `harnesses`          |
 | Resume process cap | `HYPERSPACE_LAUNCHER_MAX_SESSIONS` | `launcher_max_sessions` |
 | Idle stop minutes  | `HYPERSPACE_IDLE_STOP_MINUTES` | `idle_stop_minutes` |
 | Ways to reach host |                           | `reach`              |
@@ -121,6 +124,11 @@ class Config:
     claude_bin: str = "claude"
     # More Claude Code options for a runner's resumes, for example the model.
     launcher_claude_args: list[str] = field(default_factory=list[str])
+    agy_bin: str = "agy"
+    # More agy options for each start of agy.
+    launcher_agy_args: list[str] = field(default_factory=list[str])
+    # The harnesses that the launcher can run. None: all.
+    harnesses: list[str] | None = None
     # True starts the launches of all hosts of the account, "own" starts only
     # the launches of this host, and False starts no launches.
     launches: bool | Literal["own"] = True
@@ -182,7 +190,11 @@ class Config:
 # The variables of a Claude Code session that runs this command. The resumed
 # session must not get them, or `hyperspace status` would act on the wrong
 # session.
-SESSION_VARS = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_JOB_DIR")
+SESSION_VARS = (
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_JOB_DIR",
+    "ANTIGRAVITY_CONVERSATION_ID",
+)
 
 # Names that a config.toml for an older client can contain. A hook must not
 # fail because of them, so `load` ignores their values and records the names
@@ -229,6 +241,41 @@ _VARIADIC = frozenset(
         "--tools",
     }
 )
+
+
+# The agy options (1.5.22) that the driver sets itself, or that start a
+# session that is not a TUI.
+_AGY_OWNS = frozenset(
+    {
+        "--conversation",
+        "-r",
+        "--resume",
+        "--continue",
+        "-c",
+        "-i",
+        "--prompt-interactive",
+        "-p",
+        "--print",
+        "--prompt",
+        "--remote-agent",
+    }
+)
+# The harnesses that a launcher can run (see the agy sessions spec).
+HARNESSES = ("claude-code", "agy")
+
+
+def check_agy_args(value: object) -> list[str]:
+    """The launcher's extra agy options: a list of strings with no option
+    that the driver sets itself."""
+    if not isinstance(value, list) or not all(
+        isinstance(a, str) and a and "\0" not in a for a in value
+    ):
+        raise ConfigError("launcher_agy_args must be a list of non-empty strings")
+    args = cast(list[str], value)
+    for arg in args:
+        if arg == "--" or arg.split("=", 1)[0] in _AGY_OWNS:
+            raise ConfigError(f"launcher_agy_args cannot contain {arg}")
+    return args
 
 
 def check_claude_args(value: object) -> list[str]:
@@ -407,6 +454,27 @@ def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
     else:
         claude_args = data.get("launcher_claude_args", [])
     cfg.launcher_claude_args = check_claude_args(claude_args)
+    cfg.agy_bin = str(env.get("HYPERSPACE_AGY") or data.get("agy_bin") or "agy")
+    raw_agy = env.get("HYPERSPACE_LAUNCHER_AGY_ARGS")
+    if raw_agy:
+        try:
+            agy_args: object = json.loads(raw_agy)
+        except ValueError:
+            raise ConfigError(
+                "HYPERSPACE_LAUNCHER_AGY_ARGS must be a JSON list of strings"
+            ) from None
+    else:
+        agy_args = data.get("launcher_agy_args", [])
+    cfg.launcher_agy_args = check_agy_args(agy_args)
+    if "harnesses" in data:
+        names: object = data["harnesses"]
+        if not isinstance(names, list) or not all(
+            n in HARNESSES for n in cast(list[object], names)
+        ):
+            raise ConfigError(
+                f"harnesses must be a list of names from {', '.join(HARNESSES)}"
+            )
+        cfg.harnesses = [str(n) for n in cast(list[object], names)]
     cap: object = env.get("HYPERSPACE_LAUNCHER_MAX_SESSIONS") or data.get(
         "launcher_max_sessions", 10
     )
