@@ -64,7 +64,7 @@ class Snapshot:
     )
 
     def records(self) -> Iterator[dict[str, Any]]:
-        """The records of a log that gives this snapshot."""
+        """The records of a log whose replay gives this snapshot."""
         yield {"op": "schema", **self.schema}
         for (table, key), row in sorted(self.rows.items()):
             yield _put(table, json.loads(key), row)

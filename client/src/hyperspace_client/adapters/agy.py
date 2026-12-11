@@ -39,10 +39,11 @@ LOG = "transcript_full.jsonl"
 # The row log of the conversation database (see "The row log" in the agy
 # restore spec). The adapter writes it in the client state directory.
 ROWS = "db.jsonl"
-# The files of `brain/<id>/` that the adapter backs up as blobs, by their
-# path in that directory (R-11). Not `scratch/`, the chunks of the log, or
-# `transcript.jsonl` (a copy of the log with cut fields).
+# The first segment of the session file path of a side file of `brain/<id>/`.
 BRAIN = "brain"
+# The side files of `brain/<id>/` that the adapter backs up as blobs (R-11).
+# It skips `scratch/`, the chunks of the log, and `transcript.jsonl` (a copy
+# of the log with cut fields).
 _SIDE_DIRS = (
     (".system_generated", "messages"),
     (".system_generated", "subagents"),
