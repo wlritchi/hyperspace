@@ -108,6 +108,8 @@ Kubernetes do that. `hyperspace attach` uses it to select what to try.
 - `reach`: the ways to reach this host, in the sequence of preference. An
   empty list tells other hosts not to offer remote attach to this host. If the
   field is absent, the host did not say.
+- `harnesses`: the harnesses that `attach --new` can start on this host (see
+  the [attach new harness spec](2026-12-11-attach-new-harness.md)).
 
 The entries:
 

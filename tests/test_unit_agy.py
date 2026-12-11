@@ -1,25 +1,38 @@
 # vim: filetype=python
 """The agy adapter on fixture files, the /proc/locks parser, the availability
-check of the agy driver, its tmux configuration, the agy settings, and the
-current session in an agy shell."""
+check of the agy driver, its tmux configuration, the settle of its tmux
+sessions, the agy settings, and the current session in an agy shell."""
 
+import argparse
 import json
 import os
 import sqlite3
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
+from agy_db_fixture import add_step, make_db
 from hyperspace_client import cli
-from hyperspace_client.adapters.agy import LOG, Agy
+from hyperspace_client.adapters import SURRENDERED
+from hyperspace_client.adapters.agy import DATA_ENV, LOG, Agy, parse_locks
+from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.agy_driver import (
+    NEW_PREFIX,
     TMUX_CONF,
-    parse_locks,
+    AgyDriver,
+    Pane,
+    Settled,
+    Tmux,
     tmux_config,
     unavailable,
 )
-from hyperspace_client.config import ConfigError, check_agy_args, load
+from hyperspace_client.api import Api
+from hyperspace_client.config import Config, ConfigError, check_agy_args, load
+from hyperspace_client.state import Cursor, State
+from hyperspace_client.sync import Context
 
 SID = "4444bddc-7a7d-4e46-babf-0af101212e59"
 SUB = "29d5a2b4-d07d-45ab-9ff9-e8c3db843099"
@@ -104,8 +117,15 @@ def test_discover_and_files(tmp_path: Path) -> None:
     )
     assert agy.session_for_transcript(log) == session
     assert agy.session_for_transcript(tmp_path / "x.jsonl") is None
-    [f] = agy.files(session, {})
+    # An empty database file gives a row log with an empty schema.
+    [f, rows] = agy.files(session, {})
     assert (f.rel_path, f.kind, f.path) == (LOG, "log", log)
+    assert (rows.rel_path, rows.kind, rows.path) == (
+        "db.jsonl",
+        "log",
+        agy.rows_path(SID),
+    )
+    assert agy.rows_path(SID).is_relative_to(tmp_path / "state-home")
     assert agy.find_transcripts(SID) == [log]
     assert agy.conversation_ids() == {SID, SUB}
 
@@ -290,3 +310,326 @@ def test_current_session_in_agy(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(cli.Exit):
         cli._current()  # pyright: ignore[reportPrivateUsage]
     assert os.environ["ANTIGRAVITY_CONVERSATION_ID"] == "../x"
+
+
+def test_files_of_a_conversation(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    conversation(data, SID, STEPS, db=False)
+    make_db(data / "conversations" / f"{SID}.db", SID, "/w")
+    brain = data / "brain" / SID
+    side = {
+        ".system_generated/steps/2/output.txt": "ok",
+        ".system_generated/steps/x/output.txt": "not a step",
+        ".system_generated/messages/a b.json": "{}",
+        ".system_generated/subagents/" + SUB + ".json": "{}",
+        ".system_generated/tasks/task-1.log": "",
+        ".user_uploaded/pic.png": "png",
+        "scratch/clone.txt": "not backed up",
+        ".system_generated/logs/transcript.jsonl": "a copy",
+        ".system_generated/logs/chunks/transcript_full/00000000.jsonl": "a copy",
+    }
+    for rel, text in side.items():
+        (brain / rel).parent.mkdir(parents=True, exist_ok=True)
+        (brain / rel).write_text(text)
+    agy = Agy(data, state_dir=tmp_path / "state")
+    [session] = agy.discover()
+    files = agy.files(session, {})
+    assert [(f.rel_path, f.kind) for f in files] == [
+        (LOG, "log"),
+        ("db.jsonl", "log"),
+        ("brain/.system_generated/steps/2/output.txt", "blob"),
+        ("brain/.system_generated/messages/a%20b.json", "blob"),
+        (f"brain/.system_generated/subagents/{SUB}.json", "blob"),
+        ("brain/.system_generated/tasks/task-1.log", "blob"),
+        ("brain/.user_uploaded/pic.png", "blob"),
+    ]
+    rows = files[1].path
+    assert rows.is_relative_to(tmp_path / "state")
+    size = rows.stat().st_size
+    stamp = agy.change_stamp(SID)
+    assert agy.files(session, {})[1].path.stat().st_size == size
+    add_step(data / "conversations" / f"{SID}.db", SID, 7)
+    assert agy.change_stamp(SID) != stamp
+    agy.files(session, {})
+    assert rows.stat().st_size > size
+
+
+def test_is_running(tmp_path: Path) -> None:
+    (tmp_path / "presence").mkdir()
+    lock = tmp_path / "presence" / f"{SID}.lock"
+    lock.touch()
+    locks = tmp_path / "locks"
+    locks.write_text(
+        f"1: FLOCK  ADVISORY  WRITE 4242 00:26:{lock.stat().st_ino} 0 EOF\n"
+    )
+    agy = Agy(tmp_path, locks=locks)
+    assert agy.holders() == {4242: {SID}}
+    assert agy.is_running(SID)
+    assert not agy.is_running(SUB)
+
+
+OTHER = "8d1f6c3e-2b0a-4c55-9e7d-1f2a3b4c5d6e"
+
+
+@dataclass
+class FakeTmux(Tmux):
+    """The sessions of a tmux server, with no tmux."""
+
+    by_name: dict[str, Pane] = field(default_factory=dict[str, Pane])
+    killed: list[str] = field(default_factory=list[str])
+
+    def panes(self) -> dict[str, Pane]:
+        return dict(self.by_name)
+
+    def rename(self, old: str, new: str) -> bool:
+        self.by_name[new] = self.by_name.pop(old)
+        return True
+
+    def kill(self, name: str) -> None:
+        self.killed.append(name)
+        self.by_name.pop(name)
+
+
+def settle_driver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holds: dict[int, list[str]]
+) -> tuple[AgyDriver, FakeTmux, list[str]]:
+    """A driver whose pids hold the presence locks of `holds`, with a fake
+    tmux. It records the syncs."""
+    data = tmp_path / "agy"
+    (data / "presence").mkdir(parents=True)
+    lines: list[str] = []
+    for pid, sids in holds.items():
+        for sid in sids:
+            path = data / "presence" / f"{sid}.lock"
+            path.touch()
+            n = len(lines) + 1
+            ino = path.stat().st_ino
+            lines.append(f"{n}: FLOCK  ADVISORY  WRITE {pid} 00:26:{ino} 0 EOF")
+    locks = tmp_path / "locks"
+    locks.write_text("\n".join(lines) + "\n")
+    adapter = Agy(data, agy="agy", locks=locks)
+    state = State(tmp_path / "state")
+    ctx = Context(None, state, adapter, "laptop")  # type: ignore[arg-type]
+    tmux = FakeTmux(tmp_path / "tmux.conf")
+    driver = AgyDriver(ctx, adapter, tmux, 60, wall=lambda: 1000.0)
+    synced: list[str] = []
+    monkeypatch.setattr(driver, "_sync_new", synced.append)
+    return driver, tmux, synced
+
+
+def pane(pid: int, path: Path, attached: bool = False) -> Pane:
+    return Pane(pid, 0.0, attached, str(path))
+
+
+def test_settle_keeps_the_name_of_the_open_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A launch or a resume can hold a conversation with no log yet.
+    driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [SID]})
+    tmux.by_name = {f"agy-{SID}": pane(10, tmp_path)}
+    driver.settle(0.0)
+    assert list(tmux.by_name) == [f"agy-{SID}"]
+    assert synced == [] and tmux.killed == []
+
+
+def test_settle_names_the_session_after_clear_and_a_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    conversation(tmp_path / "agy", OTHER, [prompt(0, "hello")])
+    tmux.by_name = {f"agy-{SID}": pane(10, tmp_path)}
+    driver.settle(0.0)
+    assert list(tmux.by_name) == [f"agy-{OTHER}"]
+    assert synced == [OTHER]
+    assert driver.ctx.state.session("agy", OTHER).workspace == str(tmp_path)
+
+
+def test_settle_keeps_the_name_if_the_target_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    conversation(tmp_path / "agy", OTHER, [prompt(0, "hello")])
+    tmux.by_name = {
+        f"agy-{SID}": pane(10, tmp_path),
+        f"agy-{OTHER}": pane(11, tmp_path),
+    }
+    driver.settle(0.0)
+    assert set(tmux.by_name) == {f"agy-{SID}", f"agy-{OTHER}"}
+    assert tmux.by_name[f"agy-{SID}"].pid == 10
+    assert synced == [OTHER]
+
+
+def test_settle_keeps_a_session_whose_pane_holds_no_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # agy starts or exits, or the pane is not agy.
+    driver, tmux, _ = settle_driver(tmp_path, monkeypatch, {})
+    tmux.by_name = {f"agy-{SID}": pane(10, tmp_path)}
+    driver.settle(0.0)
+    assert list(tmux.by_name) == [f"agy-{SID}"] and tmux.killed == []
+
+
+@pytest.mark.parametrize("attached", [True, False])
+def test_settle_after_clear_with_no_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attached: bool
+) -> None:
+    driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    tmux.by_name = {f"agy-{SID}": pane(10, tmp_path, attached)}
+    found = tmux.panes()
+    settled = driver._settle(f"agy-{SID}", found[f"agy-{SID}"], 0.0, set(found))  # pyright: ignore[reportPrivateUsage]
+    # The name of the old conversation is free for a resume.
+    assert f"agy-{SID}" not in tmux.by_name
+    assert synced == []
+    if attached:
+        assert settled == Settled()
+        [name] = tmux.by_name
+        assert name.startswith(NEW_PREFIX) and len(name) == len(NEW_PREFIX) + 8
+    else:
+        assert settled == Settled(stopped=True)
+        assert tmux.by_name == {}
+        assert tmux.killed[0].startswith(NEW_PREFIX)
+
+
+def test_settle_after_clear_keeps_a_young_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, tmux, _ = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    tmux.by_name = {f"agy-{SID}": Pane(10, 900.0, False, str(tmp_path))}
+    driver.settle(600.0)
+    [name] = tmux.by_name
+    assert name.startswith(NEW_PREFIX) and tmux.killed == []
+
+
+def test_settle_leaves_the_sessions_of_launches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, tmux, _ = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    conversation(tmp_path / "agy", OTHER, [prompt(0, "hello")])
+    tmux.by_name = {"launch-abc": pane(10, tmp_path), "other": pane(11, tmp_path)}
+    driver.settle(0.0)
+    assert set(tmux.by_name) == {"launch-abc", "other"}
+
+
+def summaries(data: Path, rows: list[tuple[str, str]]) -> None:
+    """agy's index, with the parent of each conversation."""
+    index = sqlite3.connect(data / "conversation_summaries.db")
+    index.execute(
+        "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY,"
+        " title text, workspace_uris text, parent_conversation_id text)"
+    )
+    index.executemany(
+        "INSERT INTO conversation_summaries VALUES (?, '', '[]', ?)", rows
+    )
+    index.commit()
+    index.close()
+
+
+def test_index_and_local_children(tmp_path: Path) -> None:
+    log = conversation(tmp_path, SID, STEPS)
+    sub = conversation(tmp_path, SUB, STEPS)
+    gone = "f1ab4b11-2868-4837-96a7-0aad23e09f95"
+    conversation(tmp_path, gone, STEPS, db=False)
+    summaries(tmp_path, [(SID, ""), (SUB, SID), (gone, SID)])
+    agy = Agy(tmp_path)
+    assert agy.transcript_index() == {SID: [log], SUB: [sub]}
+    # A child with no database is not a resumable copy.
+    assert agy.local_children(SID) == [SUB]
+    assert agy.local_children(SUB) == []
+
+
+def test_move_aside(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    log = conversation(data, SID, STEPS)
+    db = data / "conversations" / f"{SID}.db"
+    make_db(db, SID, "/w")
+    out = data / "brain" / SID / ".system_generated" / "steps" / "1" / "output.txt"
+    out.parent.mkdir(parents=True)
+    out.write_text("tool output")
+    agy = Agy(data, state_dir=tmp_path / "state")
+    session = agy.discover()[0]
+    agy.files(session, {})
+    # A read leaves a WAL and its index (R-10).
+    assert Path(f"{db}-wal").exists()
+    state = State(tmp_path / "state")
+    for path in (log, agy.rows_path(SID), out):
+        state.save_cursor(Cursor(str(path), "agy", SID, "x", "g", 0, 0, 0, server="s"))
+    moved = agy.move_aside(log, state)
+    olds = [old for old, _ in moved]
+    assert olds[0] == agy.brain_dir(SID)
+    assert sorted(map(str, olds)) == sorted(
+        map(
+            str,
+            [
+                db,
+                Path(f"{db}-wal"),
+                Path(f"{db}-shm"),
+                agy.brain_dir(SID),
+                agy.rows_path(SID).parent,
+            ],
+        )
+    )
+    stamps = {new.name.rsplit(SURRENDERED, 1)[1] for _, new in moved}
+    assert len(stamps) == 1
+    assert all(not old.exists() and new.exists() for old, new in moved)
+    for path in (log, agy.rows_path(SID), out):
+        assert state.cursor(path, "s") is None
+    assert agy.discover() == []
+    assert agy.transcript_index() == {}
+    assert not agy.has_conversation(SID)
+    state.close()
+
+
+def test_move_aside_undoes_a_partial_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = conversation(tmp_path, SID, STEPS)
+    agy = Agy(tmp_path, state_dir=tmp_path / "state")
+    rename = os.rename
+
+    def fail_on_brain(src: Path, dst: Path) -> None:
+        if Path(src) == agy.brain_dir(SID):
+            raise OSError("no")
+        rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", fail_on_brain)
+    state = State(tmp_path / "state")
+    with pytest.raises(OSError, match="no"):
+        agy.move_aside(log, state)
+    assert agy.has_conversation(SID)
+    assert log.exists()
+    assert not list(tmp_path.glob(f"**/*{SURRENDERED}*"))
+    state.close()
+
+
+@pytest.mark.parametrize(
+    ("server", "local", "want"),
+    [
+        ("agy", False, "agy"),
+        ("claude-code", False, "claude-code"),
+        # The server does not have the session: the harness with a local copy.
+        ("claude-code", True, "agy"),
+    ],
+)
+def test_teleport_picks_the_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, local: bool, want: str
+) -> None:
+    data = tmp_path / "data"
+    if local:
+        conversation(data, SID, STEPS)
+    monkeypatch.setenv(DATA_ENV, str(data))
+    monkeypatch.setattr(cli, "harness_of", lambda api, sid: server)
+    sent: list[tuple[str, str]] = []
+
+    def send(ctx: Context, adapter: Any, sid: str, to: str | None) -> str:
+        assert ctx.adapter is adapter
+        sent.append((adapter.harness, sid))
+        return "ok"
+
+    monkeypatch.setattr(cli, "send", send)
+    ctx = Context(
+        cast(Api, None), cast(State, None), ClaudeCode(tmp_path / "claude"), "h"
+    )
+    monkeypatch.setattr(cli, "_with_context", lambda cfg, fn: fn(ctx, ctx.adapter))
+    cfg = cast(Config, SimpleNamespace(agy_bin="agy", state_dir=tmp_path / "state"))
+    assert cli.cmd_teleport(argparse.Namespace(session=SID, to=None), cfg) == 0
+    assert sent == [(want, SID)]

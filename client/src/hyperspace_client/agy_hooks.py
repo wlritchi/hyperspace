@@ -31,7 +31,6 @@ import httpx
 from hyperspace_client import agy_turns, backfill, launcher
 from hyperspace_client.adapters import LocalSession
 from hyperspace_client.adapters.agy import ASK_TOOL, HARNESS, Agy, process_start
-from hyperspace_client.agy_driver import parse_locks
 from hyperspace_client.api import Api, ApiError
 from hyperspace_client.config import Config, ConfigError
 from hyperspace_client.notices import check_resume, mark_resumed
@@ -107,11 +106,7 @@ def agy_process(adapter: Agy, session_id: str) -> int:
     always the parent: a shell runs the hook script, and the script runs the
     CLI. On Linux, it is the ancestor that holds the presence lock of the
     conversation (G-4), as the driver sees it. Else the parent."""
-    try:
-        inode = (adapter.presence_dir / f"{session_id}.lock").stat().st_ino
-        holders = parse_locks(Path("/proc/locks").read_text()).get(inode, set())
-    except OSError:
-        holders = set[int]()
+    holders = {pid for pid, held in adapter.holders().items() if session_id in held}
     pid: int | None = os.getppid()
     seen: set[int] = set()
     while holders and pid is not None and pid > 1 and pid not in seen:

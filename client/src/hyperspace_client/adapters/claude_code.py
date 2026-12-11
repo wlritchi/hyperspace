@@ -21,21 +21,26 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path, PurePath
-from typing import IO, Any, cast
+from typing import IO, TYPE_CHECKING, Any, cast
 
 from hyperspace_client.adapters import (
     LocalFile,
     LocalSession,
+    aside_path,
     decode_segment,
     encode_segment,
 )
 from hyperspace_protocol import MAX_STATUS_EXCERPT, validate_session_id
+
+if TYPE_CHECKING:
+    from hyperspace_client.state import State
 
 HARNESS = "claude-code"
 TRANSCRIPT = "transcript.jsonl"
@@ -952,6 +957,60 @@ class ClaudeCode:
 
     def project_dir(self, workspace: str) -> Path:
         return self.config_dir / "projects" / sanitize_path(workspace)
+
+    # --- Restore -------------------------------------------------------------
+
+    transcript_rel = TRANSCRIPT
+    restores_children = False
+
+    def restore_target(self, session_id: str, workspace: str) -> Path:
+        return self.project_dir(workspace) / f"{session_id}.jsonl"
+
+    def restore_path(self, target: Path, rel_path: str) -> Path | None:
+        return self.local_path(target.with_suffix(""), rel_path)
+
+    @staticmethod
+    def is_tool_result(rel_path: str) -> bool:
+        return rel_path.startswith("tool-results/")
+
+    @staticmethod
+    def is_stub_data(data: bytes) -> bool:
+        return is_stub(data)
+
+    @staticmethod
+    def prepare_restore(
+        session_id: str, workspace: str, files: dict[str, bytes], force: bool
+    ) -> None:
+        return None
+
+    @staticmethod
+    def arrival_paths(target: Path) -> dict[str, str]:
+        return {
+            "target_tool_results": str(target.with_suffix("") / "tool-results") + "/"
+        }
+
+    @staticmethod
+    def resume_argv(session_id: str) -> list[str]:
+        return ["claude", "--resume", session_id]
+
+    @staticmethod
+    def local_children(session_id: str) -> list[str]:
+        return []
+
+    def backup_workspace(self, session: LocalSession, recorded: str | None) -> str:
+        return recorded or self.first_cwd(session) or str(Path.cwd())
+
+    def prepare_send(self, session_id: str) -> None:
+        pass
+
+    @staticmethod
+    def move_aside(transcript: Path, state: State) -> list[tuple[Path, Path]]:
+        """Rename the transcript. The side files stay: they do not make the
+        session resumable."""
+        target = aside_path(transcript, time.time_ns())
+        os.rename(transcript, target)
+        state.forget_cursor(transcript)
+        return [(transcript, target)]
 
     # --- Files ---------------------------------------------------------------
 

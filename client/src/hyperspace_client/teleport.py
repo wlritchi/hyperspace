@@ -1,10 +1,13 @@
 """Teleport: send a session from this host, and restore it on another.
 
 See "Teleport" in the spec. `send` runs on the host that holds the lease:
-it syncs the session, grants it to the target, surrenders the lease, and
-moves the local transcript aside. `restore` runs on the target, in the
-directory where the session must continue: it takes the lease, writes the
-files with the server's bytes, and records an arrival for the notice.
+it syncs the session, grants it to the target, moves the local copy aside,
+and surrenders the lease. For agy, it does the same for each child session
+(see "Teleport (send)" in the agy restore spec).
+
+`restore` runs on the target, in the directory where the session must
+continue: it takes the lease, writes the files with the server's bytes, and
+records an arrival for the notice.
 """
 
 from __future__ import annotations
@@ -16,13 +19,20 @@ import os
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
 import httpx
 
-from hyperspace_client.adapters import LocalFile
+from hyperspace_client.adapters import (
+    HarnessRestore,
+    LocalFile,
+    Restorer,
+    RestoreRefused,
+    aside_path,
+)
 from hyperspace_client.adapters.claude_code import (
     STUB_MAX,
     TRANSCRIPT,
@@ -30,7 +40,7 @@ from hyperspace_client.adapters.claude_code import (
     is_stub,
     sanitize_path,
 )
-from hyperspace_client.api import Api, ApiError
+from hyperspace_client.api import Api, ApiError, NotFound
 from hyperspace_client.state import Cursor, Segment, SessionRecord, State
 from hyperspace_client.sync import CHUNK, Context, Syncer
 from hyperspace_protocol import (
@@ -50,8 +60,6 @@ from hyperspace_protocol import (
 
 log = logging.getLogger("hyperspace")
 
-SURRENDERED = ".hyperspace-surrendered-"
-
 
 class TeleportError(Exception):
     """A teleport or restore that must stop. The message tells the user what
@@ -66,6 +74,10 @@ class RestoreResult:
     files: int = 0
     skipped: list[str] = field(default_factory=list[str])
     fast_forward: bool = False
+    # The child sessions that the restore restored, and those that it could
+    # not restore, with the reason.
+    children: list[str] = field(default_factory=list[str])
+    failed_children: list[str] = field(default_factory=list[str])
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -84,7 +96,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 def move_aside(transcript: Path, state: State) -> Path:
     """Rename a transcript so that `claude --resume` does not find it."""
-    target = transcript.with_name(f"{transcript.name}{SURRENDERED}{time.time_ns()}")
+    target = aside_path(transcript, time.time_ns())
     os.rename(transcript, target)
     state.forget_cursor(transcript)
     return target
@@ -121,21 +133,54 @@ def _note_lease(record: SessionRecord, body: SessionStateBody, host: str) -> Non
 
 def send(
     ctx: Context,
-    adapter: ClaudeCode,
+    adapter: Restorer,
     session_id: str,
     to_host: str | None,
 ) -> str:
-    """Surrender this host's lease. Return a message for the user."""
+    """Surrender this host's lease, and those of the child sessions. Return
+    a message for the user."""
     validate_session_id(session_id)
-    with ctx.state.try_lock(adapter.harness, session_id) as locked:
-        if not locked:
+    with ExitStack() as stack:
+        if not stack.enter_context(ctx.state.try_lock(adapter.harness, session_id)):
             raise TeleportError("another sync of this session is running")
-        return _send(ctx, adapter, session_id, to_host)
+        children = _send_children(ctx, adapter, session_id)
+        for sid in children:
+            if not stack.enter_context(ctx.state.try_lock(adapter.harness, sid)):
+                raise TeleportError(f"another sync of child session {sid} is running")
+        return _send(ctx, adapter, session_id, children, to_host)
+
+
+def _send_children(ctx: Context, adapter: Restorer, session_id: str) -> list[str]:
+    """The child sessions of a session and their children: those that the
+    server has and those with a local copy."""
+    if not adapter.restores_children:
+        return []
+    out: list[str] = []
+    todo = [session_id]
+    while todo:
+        parent = todo.pop(0)
+        found = [s["session_id"] for s in _children_of(ctx, adapter.harness, parent)]
+        for sid in [*found, *adapter.local_children(parent)]:
+            if sid != session_id and sid not in out:
+                validate_session_id(sid)
+                out.append(sid)
+                todo.append(sid)
+    return out
+
+
+def _children_of(ctx: Context, harness: str, parent: str) -> list[SessionSummary]:
+    """The child sessions of `parent` on the server. The check of the link
+    also applies if the server ignores the `parent` filter."""
+    return [
+        s
+        for s in ctx.api.all_sessions(harness=harness, parent=parent)
+        if (s["metadata"].get("links") or {}).get("parent") == parent
+    ]
 
 
 def back_up(
     ctx: Context,
-    adapter: ClaudeCode,
+    adapter: Restorer,
     session_id: str,
     transcripts: list[Path],
     purpose: str,
@@ -145,10 +190,12 @@ def back_up(
     The caller holds the session's sync lock."""
     harness = adapter.harness
     record = ctx.state.session(harness, session_id)
+    if transcripts:
+        adapter.prepare_send(session_id)
     for transcript in transcripts:
         session = adapter.session_for_transcript(transcript)
         assert session is not None
-        workspace = record.workspace or adapter.first_cwd(session) or str(Path.cwd())
+        workspace = adapter.backup_workspace(session, record.workspace)
         # The surrender needs the server copy to match the local file, also
         # when the file is now shorter with no new record.
         result = Syncer(ctx, session, workspace, empty_rewrites=True).run()
@@ -188,40 +235,94 @@ def back_up(
 
 
 def _send(
-    ctx: Context, adapter: ClaudeCode, session_id: str, to_host: str | None
+    ctx: Context,
+    adapter: Restorer,
+    session_id: str,
+    children: list[str],
+    to_host: str | None,
 ) -> str:
     harness = adapter.harness
-    if adapter.is_running(session_id):
-        raise TeleportError(
-            f"session {session_id} is running on this host. Stop it first."
-        )
-    local = adapter.find_transcripts(session_id)
-    back_up(ctx, adapter, session_id, local, "surrender")
-    if adapter.is_running(session_id):
+    for sid in (session_id, *children):
+        if adapter.is_running(sid):
+            what = "session" if sid == session_id else "child session"
+            raise TeleportError(f"{what} {sid} is running on this host. Stop it first.")
+    # Act only on the children whose lease this host holds, or that the
+    # server does not have yet: their sync takes the lease.
+    skipped: list[str] = []
+    sends: list[str] = []
+    for sid in children:
+        try:
+            lease = ctx.api.state(harness, sid)["lease"]
+        except NotFound:
+            sends.append(sid)
+            continue
+        if lease["state"] == "held" and lease.get("host") == ctx.host:
+            sends.append(sid)
+        else:
+            holder = lease.get("host") or "no host"
+            skipped.append(f"{sid} (lease {lease['state']}, {holder})")
+    local = {sid: adapter.find_transcripts(sid) for sid in (session_id, *sends)}
+    for sid, transcripts in local.items():
+        back_up(ctx, adapter, sid, transcripts, "surrender")
+    if any(adapter.is_running(sid) for sid in local):
         raise TeleportError("session started during sync; stop it before surrender")
-    if to_host is not None and to_host != ctx.host:
-        ctx.api.grant(harness, session_id, to_host)
-    moved: list[Path] = []
-    try:
-        for transcript in local:
-            moved.append(move_aside(transcript, ctx.state))
-        state = ctx.api.surrender(harness, session_id, to_host)
-    except BaseException:
-        for transcript, backup in zip(local, moved, strict=False):
-            os.replace(backup, transcript)
-        raise
-    record = ctx.state.session(harness, session_id)
-    _note_lease(record, state, ctx.host)
-    ctx.state.save_session(record)
+    moved = _surrender(ctx, adapter, session_id, local[session_id], to_host)
+    done: list[str] = []
+    failed: list[str] = []
+    for sid in sends:
+        try:
+            _surrender(ctx, adapter, sid, local[sid], to_host)
+        except (ApiError, httpx.HTTPError, OSError) as exc:
+            log.warning("%s: child %s not surrendered: %s", session_id, sid, exc)
+            failed.append(f"{sid}: {exc}")
+        else:
+            done.append(sid)
     where = f"on {to_host}" if to_host else "on the target host"
     lines = [f"Surrendered the lease of {session_id}."]
     if moved:
         lines.append(f"Moved the local transcript aside: {moved[0]}")
+    if done:
+        lines.append("Surrendered the child sessions: " + ", ".join(done))
+    if skipped:
+        lines.append("Skipped the child sessions: " + ", ".join(skipped))
+    if failed:
+        lines.append(
+            "Could not surrender the child sessions (teleport each alone): "
+            + "; ".join(failed)
+        )
     lines.append(
         f"Next, {where}, in the directory where the session must continue:\n"
         f"  hyperspace restore {session_id} --resume"
     )
     return "\n".join(lines)
+
+
+def _surrender(
+    ctx: Context,
+    adapter: Restorer,
+    session_id: str,
+    transcripts: list[Path],
+    to_host: str | None,
+) -> list[Path]:
+    """Grant the session to the target, move its local copies aside, and
+    surrender the lease. If the surrender fails, put the copies back. Return
+    the paths that the copies have now."""
+    harness = adapter.harness
+    if to_host is not None and to_host != ctx.host:
+        ctx.api.grant(harness, session_id, to_host)
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for transcript in transcripts:
+            moved += adapter.move_aside(transcript, ctx.state)
+        state = ctx.api.surrender(harness, session_id, to_host)
+    except BaseException:
+        for old, new in reversed(moved):
+            os.replace(new, old)
+        raise
+    record = ctx.state.session(harness, session_id)
+    _note_lease(record, state, ctx.host)
+    ctx.state.save_session(record)
+    return [new for _, new in moved]
 
 
 # --- Receive ----------------------------------------------------------------------
@@ -336,7 +437,7 @@ def _source_tool_results(api: Api, manifest: Manifest) -> str | None:
 
 def restore(
     ctx: Context,
-    adapter: ClaudeCode,
+    adapter: Restorer,
     session_id: str,
     workspace: str,
     steal: bool = False,
@@ -348,14 +449,68 @@ def restore(
     with ctx.state.try_lock(adapter.harness, session_id) as locked:
         if not locked:
             raise TeleportError("another sync or restore of this session is running")
-        return _restore(
+        result = _restore(
             ctx, adapter, session_id, workspace, steal, force, tool_results, held_only
         )
+    if adapter.restores_children:
+        _restore_children(
+            ctx, adapter, result, steal, force, tool_results, held_only, {session_id}
+        )
+    return result
+
+
+def _restore_children(
+    ctx: Context,
+    adapter: Restorer,
+    result: RestoreResult,
+    steal: bool,
+    force: bool,
+    tool_results: bool,
+    held_only: bool,
+    seen: set[str],
+) -> None:
+    """Restore the child sessions of `result.session_id` that have no local
+    copy, in the same workspace, and their children (see "Subagents" in the
+    agy restore spec). A child that fails does not stop the others."""
+    harness = adapter.harness
+    for summary in _children_of(ctx, harness, result.session_id):
+        sid = summary["session_id"]
+        if sid in seen:
+            continue
+        seen.add(sid)
+        try:
+            validate_session_id(sid)
+            pending = ctx.state.get(f"restore_pending:{harness}:{sid}")
+            if adapter.find_transcripts(sid) and not pending:
+                continue
+            with ctx.state.try_lock(harness, sid) as locked:
+                if not locked:
+                    raise TeleportError("another sync or restore of it is running")
+                child = _restore(
+                    ctx,
+                    adapter,
+                    sid,
+                    result.workspace,
+                    steal,
+                    force,
+                    tool_results,
+                    held_only,
+                )
+        except (TeleportError, ApiError, ValueError) as exc:
+            log.warning("%s: child %s not restored: %s", result.session_id, sid, exc)
+            result.failed_children.append(f"{sid}: {exc}")
+            continue
+        result.children.append(sid)
+        _restore_children(
+            ctx, adapter, child, steal, force, tool_results, held_only, seen
+        )
+        result.children += child.children
+        result.failed_children += child.failed_children
 
 
 def _restore(
     ctx: Context,
-    adapter: ClaudeCode,
+    adapter: Restorer,
     session_id: str,
     workspace: str,
     steal: bool,
@@ -399,13 +554,12 @@ def _restore(
             raise TeleportError("this host does not hold the lease")
     _check_lease(manifest, ctx.host, steal)
 
-    project = adapter.project_dir(workspace)
-    target = project / f"{session_id}.jsonl"
+    target = adapter.restore_target(session_id, workspace)
     others = [t for t in adapter.find_transcripts(session_id) if t != target]
     if others and not force:
         raise TeleportError(
             "a copy of this session is in another project directory: "
-            f"{others[0]}. A second copy would make `claude --resume` fail. "
+            f"{others[0]}. A second copy would make the resume fail. "
             "Use --force to move it aside."
         )
 
@@ -413,7 +567,6 @@ def _restore(
     if revision is None:
         raise TeleportError("server did not provide a restore revision")
     result = RestoreResult(session_id, workspace, target)
-    session_dir = target.with_suffix("")
     prepared: list[tuple[LogManifest | BlobManifest, Path, bytes]] = []
     originals: dict[Path, bytes | None] = {}
     for entry in manifest["files"]:
@@ -422,10 +575,8 @@ def _restore(
         except ValueError:
             result.skipped.append(entry["path"])
             continue
-        path = adapter.local_path(session_dir, entry["path"])
-        if path is None or (
-            not tool_results and entry["path"].startswith("tool-results/")
-        ):
+        path = adapter.restore_path(target, entry["path"])
+        if path is None or (not tool_results and adapter.is_tool_result(entry["path"])):
             result.skipped.append(entry["path"])
             continue
         local = path.read_bytes() if path.exists() else None
@@ -455,8 +606,18 @@ def _restore(
     if target not in originals:
         raise TeleportError("the session has no restorable transcript")
     transcript = next(data for _, path, data in prepared if path == target)
-    if is_stub(transcript) and not force and not replay:
+    if adapter.is_stub_data(transcript) and not force and not replay:
+        assert isinstance(adapter, ClaudeCode)
         raise TeleportError(_stub_message(ctx, adapter, session_id, transcript))
+    try:
+        step: HarnessRestore | None = adapter.prepare_restore(
+            session_id,
+            workspace,
+            {entry["path"]: data for entry, _, data in prepared},
+            force,
+        )
+    except RestoreRefused as exc:
+        raise TeleportError(str(exc)) from None
 
     # Download everything before touching local files. Keep rollback copies
     # until the conditional lease request succeeds. Cursors save afterward.
@@ -497,6 +658,8 @@ def _restore(
                     result.fast_forward = True
             elif local != data or not path.exists():
                 _atomic_write(path, data)
+        if step is not None:
+            step.commit()
         pending["phase"] = "sent"
         ctx.state.put(pending_key, json.dumps(pending))
         response = _confirm_teleport(
@@ -507,6 +670,8 @@ def _restore(
             uncertain = True
             changed.clear()
             moved.clear()
+        elif step is not None:
+            step.rollback()
             if replay and isinstance(exc, ApiError) and exc.code == "stale_snapshot":
                 # This id did not commit. Keep files blocked, but a later
                 # retry can download a fresh snapshot and allocate a new id.
@@ -540,13 +705,17 @@ def _restore(
                 entry["path"],
             )
         result.files += 1
+    if step is not None:
+        step.done()
 
     record = ctx.state.session(harness, session_id)
     record.workspace = workspace
     record.transcript = str(target)
     _note_lease(record, response["session"], ctx.host)
     # Metadata for later syncs comes from the restored transcript.
-    record.metadata = adapter.update_metadata({}, TRANSCRIPT, target.read_bytes())
+    record.metadata = adapter.update_metadata(
+        {}, adapter.transcript_rel, target.read_bytes()
+    )
     server_links = manifest.get("metadata", {}).get("links", {})
     for key in ("parent", "origin", "launch"):
         if key in server_links:
@@ -564,13 +733,17 @@ def _restore(
         "target_host": ctx.host,
         "target_workspace": workspace,
         "tool_results": tool_results,
-        "target_tool_results": str(session_dir / "tool-results") + "/",
+        **adapter.arrival_paths(target),
     }
     if source is not None and (
         source["host"] != ctx.host or source["workspace"] != workspace
     ):
         arrival["source"] = source
-        old = _source_tool_results(api, manifest)
+        old = (
+            _source_tool_results(api, manifest)
+            if "target_tool_results" in arrival
+            else None
+        )
         if old is not None:
             arrival["source_tool_results"] = old
         ctx.state.add_arrival(harness, session_id, arrival)
@@ -751,7 +924,7 @@ class HeldRestore:
     failed: list[str]
 
 
-def restore_held(ctx: Context, adapter: ClaudeCode, workspace: str) -> HeldRestore:
+def restore_held(ctx: Context, adapter: Restorer, workspace: str) -> HeldRestore:
     """Restore each session whose lease this host holds and that has no
     local copy or has a pending restore, each in its own last workspace on
     this host."""
@@ -771,8 +944,8 @@ def restore_held(ctx: Context, adapter: ClaudeCode, workspace: str) -> HeldResto
             continue
         target = lease.get("workspace") or workspace
         try:
-            restore(ctx, adapter, sid, target, held_only=True)
-            result.restored += 1
+            done = restore(ctx, adapter, sid, target, held_only=True)
+            result.restored += 1 + len(done.children)
         except (TeleportError, ApiError) as exc:
             log.warning("%s: not restored: %s", sid, exc)
             result.failed.append(sid)

@@ -22,7 +22,7 @@ from typing import Any
 import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, text_reply
-from hyperspace_client import attach, reach
+from hyperspace_client import attach, cli, reach
 from hyperspace_client.adapters.claude_code import LocalRun
 from hyperspace_client.attach import (
     ATTACH,
@@ -42,6 +42,7 @@ from hyperspace_client.attach import (
 )
 from hyperspace_client.backfill import RunResult
 from hyperspace_client.cli import status_row
+from hyperspace_client.config import Config
 from hyperspace_client.launcher import Launcher
 from hyperspace_client.reach import SSH, Remote, Way
 from hyperspace_client.sync import Context, Syncer, register_host
@@ -1478,3 +1479,143 @@ def test_the_filter_continues_after_a_signal() -> None:
     screen = Screen(ord("/"), curses.error("no input"), "a", "\n", ord("q"))
     assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
     assert p.text == "a"
+
+
+# --- The harness of a new session --------------------------------------------------
+
+BOTH = ("claude-code", "agy")
+AGENT_AGY = Remote(LAPTOP2.ways, LAPTOP2.client, harnesses=BOTH)
+
+
+def test_a_host_with_only_claude_code_asks_no_harness(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    # The host, then the workspace. There is no harness question.
+    term = Terminal("y", picks=["agent\n", "/srv/far\n"])
+    a, _, _ = new_actions(ctx, fake, term, tmp_path, {"agent-1": LAPTOP2})
+    a.harnesses = BOTH
+    assert a.new(list) == (None, None)
+    assert "harness of the new session" not in term.said
+    assert "--harness" not in term.attached[0][0][-1]
+
+
+def test_a_new_session_on_another_host_can_be_an_agy_session(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    # The host, the harness (Down to agy), the workspace, the confirmation.
+    term = Terminal("y", picks=["agent\n", "\x0e\n", "/srv/far\n"])
+    a, bg, _ = new_actions(ctx, fake, term, tmp_path, {"agent-1": AGENT_AGY})
+    assert a.new(list) == (None, None)
+    assert "harness of the new session" in term.said
+    assert term.attached[0][0][-1].endswith(
+        "'/opt/hs/bin/hyperspace attach --no-remote --new --harness=agy "
+        "--workspace=/srv/far'"
+    )
+    assert any("Starting an agy session in /srv/far on agent-1" in s for s in term.said)
+    assert ctx.state.get(attach.LAST_HARNESS) == "agy"
+    assert bg.calls == []
+
+
+def test_a_host_that_sends_harnesses_gets_the_harness_of_claude_code(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    # A client that sends its harnesses knows `--harness`: give it, so that
+    # it does not ask again on that host.
+    term = Terminal("y", picks=["\n"])
+    a, _, _ = new_actions(ctx, fake, term, tmp_path, {"agent-1": AGENT_AGY})
+    assert a.new(list, "agent-1", "/srv/far") == (None, None)
+    assert term.attached[0][0][-1].endswith(
+        "--new --harness=claude-code --workspace=/srv/far'"
+    )
+
+
+def test_the_harness_option_selects_the_hosts(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    remotes = {"agent-1": AGENT_AGY, "agent-2": LAPTOP2}
+    # Only agent-1 can start agy: there is no host question, and no harness
+    # question.
+    term = Terminal("y", picks=["/srv/far\n"])
+    a, _, _ = new_actions(ctx, fake, term, tmp_path, remotes)
+    assert a.new(list, harness="agy") == (None, None)
+    assert term.said[0] == "workspace on agent-1"
+    assert "--harness=agy" in term.attached[0][0][-1]
+    assert ctx.state.get(attach.LAST_HARNESS) == "agy"
+    # A host that cannot start the harness.
+    a.run = term.run
+    message, _ = a.new(list, "agent-2", "/srv/far", "agy")
+    assert message == "agent-2 cannot start agy sessions"
+    message, _ = a.new(list, ctx.host, str(tmp_path), "agy")
+    assert message == "laptop cannot start agy sessions"
+    a.no_remote = True
+    message, _ = a.new(list, harness="agy")
+    assert message == "no host can start agy sessions"
+
+
+def test_the_harness_question_puts_the_last_choice_first(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    asked: list[list[str]] = []
+    term = Terminal(picks=["\x1b"])
+    a, _, _ = new_actions(ctx, fake, term, tmp_path)
+    a.harnesses = BOTH
+
+    def choose(question: Question) -> str | None:
+        asked.append([c.value for c in question.choices])
+        return term.choose(question)
+
+    a.choose = choose
+    assert a.new(list) == ("cancelled", None)
+    ctx.state.put(attach.LAST_HARNESS, "agy")
+    term.picks = ["\x1b"]
+    assert a.new(list) == ("cancelled", None)
+    assert asked == [list(BOTH), ["agy", "claude-code"]]
+
+
+def test_without_the_agy_driver_a_new_agy_session_fails(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    term = Terminal()
+    a, bg, _ = new_actions(ctx, fake, term, tmp_path)
+    a.harnesses = BOTH
+    message, _ = a.new(list, ctx.host, str(tmp_path), "agy")
+    assert message == "this host cannot run agy sessions (agy or tmux)"
+    assert bg.calls == []
+
+
+def test_the_harnesses_of_this_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    found = {"claude": "/bin/claude"}
+    monkeypatch.setattr(cli.shutil, "which", found.get)
+    agy: list[str | None] = [None]
+    monkeypatch.setattr(cli.agy_driver, "unavailable", lambda _: agy[0])
+    cfg = Config(host="laptop", state_dir=tmp_path)
+    assert cli.new_harnesses(cfg) == ["claude-code", "agy"]
+    cfg.harnesses = ["claude-code"]
+    assert cli.new_harnesses(cfg) == ["claude-code"]
+    cfg.harnesses = None
+    agy[0] = "no tmux"
+    found.clear()
+    assert cli.new_harnesses(cfg) == []
+
+
+def test_the_harness_needs_new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("HYPERSPACE_CONFIG", str(tmp_path / "none.toml"))
+    monkeypatch.setenv("HYPERSPACE_URL", "http://127.0.0.1")
+    monkeypatch.setenv("HYPERSPACE_TOKEN", "token")
+    monkeypatch.setenv("HYPERSPACE_HOST", "laptop")
+    assert cli.main(["attach", "--harness", "agy"]) == 1
+    assert "need --new" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["attach", "--new", "--harness", "other"])
+    assert exc.value.code == 2
+
+
+def test_the_host_record_has_the_harnesses(ctx: Context) -> None:
+    register_host(ctx, force=True, harnesses=BOTH)
+    [record] = [h for h in ctx.api.hosts() if h["name"] == "laptop"]
+    assert record.get("harnesses") == list(BOTH)

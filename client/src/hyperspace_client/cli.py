@@ -7,6 +7,7 @@ import getpass
 import json
 import logging
 import os
+import shlex
 import shutil
 import sys
 import time
@@ -32,7 +33,7 @@ from hyperspace_client import (
     reach,
 )
 from hyperspace_client import config as config_mod
-from hyperspace_client.adapters import LocalSession
+from hyperspace_client.adapters import LocalSession, Restorer
 from hyperspace_client.adapters.agy import HARNESS as AGY
 from hyperspace_client.adapters.agy import LOG as AGY_LOG
 from hyperspace_client.adapters.agy import SESSION_ENV as AGY_SESSION_ENV
@@ -156,7 +157,12 @@ def _context(cfg: Config, state: State) -> Context:
 def _agy_context(cfg: Config, ctx: Context) -> Context:
     """The context of the agy adapter, with the API and the state of
     `ctx`."""
-    return Context(ctx.api, ctx.state, Agy(agy=cfg.agy_bin), ctx.host)
+    return Context(
+        ctx.api,
+        ctx.state,
+        Agy(agy=cfg.agy_bin, state_dir=cfg.state_dir),
+        ctx.host,
+    )
 
 
 def _agy_driver(cfg: Config, ctx: Context, **options: Any) -> agy_driver.AgyDriver:
@@ -217,15 +223,17 @@ def _sync_one(
         log.info("%s: no conversation; not backed up", session.session_id)
         return
     result = Syncer(ctx, session, workspace).run()
+    # Each adapter of the client is a Restorer, so `after_sync` can move a
+    # copy aside.
+    after_sync(
+        ctx,
+        cast(Restorer, ctx.adapter),
+        session,
+        [b["host"] for b in result.session.get("branches", [])]
+        if result.session is not None
+        else None,
+    )
     if isinstance(ctx.adapter, ClaudeCode):
-        after_sync(
-            ctx,
-            ctx.adapter,
-            session,
-            [b["host"] for b in result.session.get("branches", [])]
-            if result.session is not None
-            else None,
-        )
         # The copy of a session in a background job can come after the sync
         # of the session's link to the job, or before it. Thus the syncs of
         # both check.
@@ -246,7 +254,7 @@ def cmd_sync(args: argparse.Namespace, cfg: Config) -> int:
     ctx = _context(cfg, state)
     try:
         client, ways = reach.advertised(cfg.reach)
-        register_host(ctx, client=client, reach=ways)
+        register_host(ctx, client=client, reach=ways, harnesses=new_harnesses(cfg))
         if args.all:
             return _sweep(cfg, ctx, args.if_stale)
         if args.transcript is None:
@@ -338,9 +346,11 @@ def _sweep(cfg: Config, ctx: Context, if_stale: float | None) -> int:
             log.warning("sweep: children: %s: %s", type(exc).__name__, exc)
     count = _sweep_sessions(cfg, ctx)
     # agy has no hooks that sync a session, so a sweep also syncs agy sessions.
-    count += _sweep_sessions(cfg, _agy_context(cfg, ctx))
+    agy = _agy_context(cfg, ctx)
+    count += _sweep_sessions(cfg, agy)
     if isinstance(ctx.adapter, ClaudeCode):
         refresh_states(ctx, ctx.adapter)
+    refresh_states(agy, cast(Agy, agy.adapter))
     log.info("sweep: %d sessions", count)
     return 0
 
@@ -1091,8 +1101,8 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     stalled_after = STALLED_AFTER * 60
     if args.new and args.session:
         raise Exit(1, "--new cannot have a session")
-    if not args.new and (args.host or args.workspace):
-        raise Exit(1, "--host and --workspace need --new")
+    if not args.new and (args.host or args.workspace or args.harness):
+        raise Exit(1, "--host, --workspace and --harness need --new")
     if args.new and args.no_remote and args.host not in (None, cfg.host):
         raise Exit(1, "--no-remote cannot start a session on a different host")
     try:
@@ -1154,14 +1164,17 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             kube_context=cfg.attach_kube_context,
             remotes=remotes,
             agy=agy,
+            harnesses=new_harnesses(cfg),
         )
         actions.launcher.drop_empty_jobs()
+        if agy is not None:
+            agy.settle(launcher.EMPTY_JOB_AGE)
         if args.new:
             if not attach.on_terminal():
                 raise Exit(2, "--new needs a terminal")
             # A workspace with no host is a workspace on this host.
             host = args.host or (cfg.host if args.workspace else None)
-            message, _ = actions.new(load, host, args.workspace)
+            message, _ = actions.new(load, host, args.workspace, args.harness)
             if message:
                 raise Exit(1, message)
             return 0
@@ -1276,6 +1289,7 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
     # A follow-up runs in the harness of its caller (see "Follow-ups from an
     # agy session" in the agy plugin spec).
     harness: str = args.harness or current_harness()
+    args.harness = harness
     try:
         if (
             not args.show
@@ -1511,7 +1525,10 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                 # A runner's main process must not stop when the server is
                 # not available for a short time at its start.
                 if not launcher.connect(
-                    ctx, retry=stay, advertised=reach.advertised(cfg.reach)
+                    ctx,
+                    retry=stay,
+                    advertised=reach.advertised(cfg.reach),
+                    harnesses=new_harnesses(cfg),
                 ):
                     log.warning("launcher: the server does not support liveness")
                     return 0
@@ -1559,6 +1576,23 @@ def _warn_removed(cfg: Config) -> None:
         "them" if len(cfg.removed_options) > 1 else "it",
         hint,
     )
+
+
+def new_harnesses(cfg: Config) -> list[str]:
+    """The harnesses that `attach --new` can start on this host: those that
+    the `harnesses` setting permits and whose program the host has (see the
+    attach new harness spec)."""
+    allowed = cfg.harnesses if cfg.harnesses is not None else list(HARNESSES)
+    out: list[str] = []
+    for h in HARNESSES:
+        if h not in allowed:
+            continue
+        if h == ClaudeCode.harness and shutil.which(cfg.claude_bin) is None:
+            continue
+        if h == AGY and agy_driver.unavailable(cfg.agy_bin) is not None:
+            continue
+        out.append(h)
+    return out
 
 
 def _launcher_harnesses(args: argparse.Namespace, cfg: Config, stay: bool) -> list[str]:
@@ -1654,7 +1688,10 @@ def _run_drivers(
     )
     try:
         if not launcher.connect(
-            ctx, retry=stay, advertised=reach.advertised(cfg.reach)
+            ctx,
+            retry=stay,
+            advertised=reach.advertised(cfg.reach),
+            harnesses=new_harnesses(cfg),
         ):
             log.warning("launcher: the server does not support liveness")
             return 0
@@ -1718,25 +1755,41 @@ def _with_context(cfg: Config, fn: Callable[[Context, ClaudeCode], int]) -> int:
 
 def cmd_teleport(args: argparse.Namespace, cfg: Config) -> int:
     def run(ctx: Context, adapter: ClaudeCode) -> int:
-        print(send(ctx, adapter, args.session, args.to))
+        agy = _agy_context(cfg, ctx)
+        harness = harness_of(ctx.api, args.session)
+        # If the server does not have the session, use the harness that has a
+        # local copy of it.
+        if harness == AGY or (
+            not adapter.find_transcripts(args.session)
+            and cast(Agy, agy.adapter).find_transcripts(args.session)
+        ):
+            ctx = agy
+        print(send(ctx, cast(Restorer, ctx.adapter), args.session, args.to))
         return 0
 
     return _with_context(cfg, run)
 
 
-def _exec_resume(session_id: str, workspace: str) -> None:
+def _exec_resume(argv: list[str], workspace: str) -> None:
     os.chdir(workspace)
-    os.execvp("claude", ["claude", "--resume", session_id])
+    os.execvp(argv[0], argv)
+
+
+def _restorer(cfg: Config, ctx: Context, harness: str) -> Restorer:
+    if harness == AGY:
+        return cast(Agy, _agy_context(cfg, ctx).adapter)
+    return ClaudeCode()
 
 
 def cmd_restore(args: argparse.Namespace, cfg: Config) -> int:
     workspace = str(Path(args.cwd or os.getcwd()).resolve())
 
-    def run(ctx: Context, adapter: ClaudeCode) -> int:
+    def run(ctx: Context, _: ClaudeCode) -> int:
         if args.held:
-            return _restore_held(ctx, adapter, workspace)
+            return _restore_all_held(cfg, ctx, workspace)
         if args.session is None:
             raise Exit(2, "restore needs a session id, or --held")
+        adapter = _restorer(cfg, ctx, harness_of(ctx.api, args.session))
         result = restore(
             ctx,
             adapter,
@@ -1752,16 +1805,32 @@ def cmd_restore(args: argparse.Namespace, cfg: Config) -> int:
         )
         if result.skipped:
             print(f"skipped: {', '.join(result.skipped)}")
+        if result.children:
+            print(f"restored child sessions: {', '.join(result.children)}")
+        for failed in result.failed_children:
+            print(f"child session not restored: {failed}")
+        argv = adapter.resume_argv(result.session_id)
         if args.resume:
-            _exec_resume(result.session_id, workspace)
-        print(f"next: cd {workspace} && claude --resume {result.session_id}")
+            _exec_resume(argv, workspace)
+        print(f"next: cd {workspace} && {shlex.join(argv)}")
         return 0
 
     return _with_context(cfg, run)
 
 
-def _restore_held(ctx: Context, adapter: ClaudeCode, workspace: str) -> int:
-    print(f"restored {restore_held(ctx, adapter, workspace).restored} sessions")
+def _restore_all_held(cfg: Config, ctx: Context, workspace: str) -> int:
+    """Restore the held sessions of each harness that the configuration
+    permits."""
+    allowed = cfg.harnesses if cfg.harnesses is not None else list(HARNESSES)
+    for harness in HARNESSES:
+        if harness in allowed:
+            _restore_held(ctx, _restorer(cfg, ctx, harness), workspace)
+    return 0
+
+
+def _restore_held(ctx: Context, adapter: Restorer, workspace: str) -> int:
+    result = restore_held(ctx, adapter, workspace)
+    print(f"restored {result.restored} {adapter.harness} sessions")
     return 0
 
 
@@ -1771,9 +1840,10 @@ def cmd_fork(args: argparse.Namespace, cfg: Config) -> int:
     def run(ctx: Context, adapter: ClaudeCode) -> int:
         result = fork(ctx, adapter, args.session, workspace, args.branch)
         print(f"forked {result.old_id} ({result.generation}) as {result.new_id}")
+        argv = adapter.resume_argv(result.new_id)
         if args.resume:
-            _exec_resume(result.new_id, workspace)
-        print(f"next: cd {workspace} && claude --resume {result.new_id}")
+            _exec_resume(argv, workspace)
+        print(f"next: cd {workspace} && {shlex.join(argv)}")
         return 0
 
     return _with_context(cfg, run)
@@ -1972,6 +2042,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --new: the absolute path of the session's directory on the "
         "host (default: ask)",
     )
+    p.add_argument(
+        "--harness",
+        choices=HARNESSES,
+        help="with --new: the harness of the session (default: ask if the host "
+        "can start more than one)",
+    )
     p.set_defaults(func=cmd_attach)
 
     p = sub.add_parser("tail", help="print the last turns of a session")
@@ -2035,7 +2111,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("session", nargs="?")
     p.add_argument("--cwd", help="the workspace (default: the current directory)")
-    p.add_argument("--resume", action="store_true", help="then run claude --resume")
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="then resume the session (claude --resume, or agy --conversation)",
+    )
     p.add_argument(
         "--held",
         action="store_true",

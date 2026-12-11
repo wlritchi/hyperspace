@@ -50,7 +50,6 @@ These are parts of the final state. Later specs give them (see "Later parts").
 - An agy plugin for Hyperspace: hooks that set the status, give the brief and
   the notices, and close `done` sessions.
 - Idle stop of agy sessions.
-- A choice of harness in `hyperspace attach --new`.
 
 These are not parts of Hyperspace:
 
@@ -347,8 +346,11 @@ To resume a conversation, the driver:
 
 1. Reads `/proc/locks` again. If a process holds the presence lock, it does
    not start agy (G-9).
-2. If a tmux session `agy-<id>` exists, it does not start a second one. It
-   logs that the session exists with no presence lock.
+2. If a tmux session `agy-<id>` exists, it settles that session (see the
+   [agy clear spec](2026-12-11-agy-clear.md): after `/clear`, its pane holds a
+   different conversation). If the session still has that name, the driver
+   does not start a second one. It logs that the session exists with no
+   presence lock.
 3. With a prompt, checks that agy trusts the workspace (`trustedWorkspaces`,
    the exact path). If it does not, the resume fails: agy would run the turn
    behind the trust prompt (G-7).
@@ -432,10 +434,13 @@ reason `idle` or `asked`) need the agy plugin (see "Later parts").
 The list shows the harness of each session that is not a Claude Code session
 as a tag, for example `[agy]`. Enter on an agy session of this host:
 
-- **Managed and live.** `tmux -L hyperspace attach -t agy-<id>`. The attach
-  command runs with no `TMUX` variable, so that tmux attaches also when the
-  list runs in the user's own tmux. Ctrl+Z (or the tmux detach key) goes back
-  to the list, and agy continues.
+- **Managed and live.** `tmux -L hyperspace attach -t <name>`, where `<name>`
+  is the tmux session of the pane that holds the presence lock (normally
+  `agy-<id>`). The attach command runs with no `TMUX` variable, so that tmux
+  attaches also when the list runs in the user's own tmux. Ctrl+Z (or the tmux
+  detach key) goes back to the list, and agy continues. When the attach ends,
+  the command settles the tmux session (see the
+  [agy clear spec](2026-12-11-agy-clear.md)).
 - **Live in a terminal of the user.** The list tells the user that the session
   runs in a terminal outside Hyperspace, and gives its pid. Attach cannot
   connect to it, as for a Claude Code session in a terminal.
@@ -508,7 +513,10 @@ Each part is a separate spec and session:
    conversation (the `.db`, which changes in place, and `brain/<id>/`), and
    the restore of held agy sessions on a runner (`--resume-held`). This needs
    a spike.
-3. **Harness choice in attach.** `attach --new` with a harness.
+3. **Harness choice in attach.** `attach --new` with a harness: see the
+   [attach new harness spec](2026-12-11-attach-new-harness.md).
+4. **`/clear` in a managed process.** See the
+   [agy clear spec](2026-12-11-agy-clear.md).
 
 ## Open questions
 

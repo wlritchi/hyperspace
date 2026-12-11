@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
-import re
+import secrets
 import shutil
 import subprocess
 import time
@@ -30,11 +30,13 @@ from hyperspace_client.adapters.claude_code import without_option
 from hyperspace_client.api import ApiError
 from hyperspace_client.backfill import child_env
 from hyperspace_client.launcher import (
+    EMPTY_JOB_AGE,
     FOREIGN_LAUNCH,
     IDLE_STOP,
     MAX_RESUMES,
     MAX_SESSIONS,
     RECHECK,
+    RESTORE_RETRY_MAX,
     RESUME_WINDOW,
     DirectLaunch,
     installed_version,
@@ -43,8 +45,10 @@ from hyperspace_client.launcher import (
     save_launch_links,
     source_id,
 )
+from hyperspace_client.notices import after_sync
 from hyperspace_client.status import printable
 from hyperspace_client.sync import Context, Syncer
+from hyperspace_client.teleport import restore_held
 from hyperspace_protocol import (
     CAP_LAUNCH,
     CAP_WAKE,
@@ -75,6 +79,13 @@ _POLL = 0.5
 _TMUX_TIMEOUT = 10.0
 # The text of agy 1.5.22's trust prompt (G-7).
 TRUST_PROMPT = "Do you trust the contents of this project?"
+# The prefix of the tmux session of a managed agy process, with the id of the
+# conversation that it has open.
+AGY_PREFIX = "agy-"
+# The prefix of the tmux session of an agy process with no conversation with a
+# log: a new session from `attach --new`, or a process after `/clear` (see the
+# attach new harness spec and the agy clear spec).
+NEW_PREFIX = "new-"
 # Variables of the client's terminal or Claude Code session that the tmux
 # server and agy must not get, in addition to `SESSION_VARS`.
 _NOT_INHERITED = ("TMUX", "TMUX_PANE", "CLAUDE_CODE_MESSAGING_SOCKET")
@@ -86,25 +97,6 @@ _LOG_LINES = 5
 IDLE_STOP_OPEN = 10 * 60.0
 # The time between two checks of the installed agy plugin.
 PLUGIN_CHECK = 600.0
-# A line of /proc/locks for a held lock:
-# "34: FLOCK  ADVISORY  WRITE 280489 00:26:35226332 0 EOF". A blocked request
-# has "->" after the number, and is not a held lock.
-_LOCK_LINE = re.compile(
-    r"^\d+:\s+FLOCK\s+\S+\s+\S+\s+(\d+)\s+[0-9a-f]+:[0-9a-f]+:(\d+)\s"
-)
-
-
-def parse_locks(text: str) -> dict[int, set[int]]:
-    """The pids that hold a `flock`, by inode. A lock does not give the
-    device of the stat of its file: on btrfs, `/proc/locks` gives the device
-    of the file system and `stat` the device of the subvolume. Thus only the
-    inode identifies a file."""
-    out: dict[int, set[int]] = {}
-    for line in text.splitlines():
-        found = _LOCK_LINE.match(line)
-        if found is not None:
-            out.setdefault(int(found.group(2)), set()).add(int(found.group(1)))
-    return out
 
 
 def unavailable(
@@ -153,6 +145,18 @@ class TmuxError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class Pane:
+    """The first pane of a tmux session: its pid, the creation time of the
+    session (epoch seconds), whether a client is attached to the session, and
+    the start directory of the session."""
+
+    pid: int
+    created: float
+    attached: bool
+    path: str
+
+
 @dataclass
 class Tmux:
     """The driver's tmux server. Each command runs with the launcher's child
@@ -190,14 +194,21 @@ class Tmux:
     def sessions(self) -> dict[str, int]:
         """The pane pid of each session. A server that does not run has no
         sessions."""
-        done = self._run(["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"])
-        out: dict[str, int] = {}
+        return {name: pane.pid for name, pane in self.panes().items()}
+
+    def panes(self) -> dict[str, Pane]:
+        """The pane of each session."""
+        fields = ("session_name", "pane_pid", "session_created", "session_attached")
+        form = "\t".join(f"#{{{f}}}" for f in (*fields, "session_path"))
+        done = self._run(["list-panes", "-a", "-F", form])
+        out: dict[str, Pane] = {}
         if done.returncode != 0:
             return out
         for line in done.stdout.splitlines():
-            name, _, pid = line.rpartition(" ")
-            if name and pid.isdigit():
-                out.setdefault(name, int(pid))
+            name, pid, created, attached, path = (line.split("\t", 4) + [""] * 5)[:5]
+            if name and pid.isdigit() and created.isdigit():
+                pane = Pane(int(pid), float(created), attached not in ("", "0"), path)
+                out.setdefault(name, pane)
         return out
 
     def new(self, name: str, cwd: str, env: Mapping[str, str], argv: list[str]) -> None:
@@ -239,7 +250,7 @@ class Tmux:
 
 
 def session_name(sid: str) -> str:
-    return f"agy-{sid}"
+    return AGY_PREFIX + sid
 
 
 def started_at(pid: int) -> float | None:
@@ -269,6 +280,25 @@ class Started:
     reason: str | None = None
 
 
+@dataclass(frozen=True)
+class NewStart:
+    """A new agy process with no first prompt, in the tmux session `name`."""
+
+    name: str | None = None
+    pid: int | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Settled:
+    """The result of a settle of a tmux session. `session` is the conversation
+    of agy that gives the name of the session. `stopped` is True if the driver
+    killed agy because it had no conversation with a log."""
+
+    session: str | None = None
+    stopped: bool = False
+
+
 @dataclass
 class AgyDriver:
     ctx: Context
@@ -291,19 +321,20 @@ class AgyDriver:
     idle_stop: float = IDLE_STOP_OPEN
     # Install and update the agy plugin in this state directory, or None.
     plugin_dir: Path | None = None
-    locks: Path = Path("/proc/locks")
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     wall: Callable[[], float] = time.time
-    # Session id to (size, mtime) of its log at the last sync.
-    _seen: dict[str, tuple[int, int]] = field(
-        default_factory=dict[str, tuple[int, int]]
+    # Session id to the change stamp of its files at the last sync.
+    _seen: dict[str, tuple[int, ...]] = field(
+        default_factory=dict[str, tuple[int, ...]]
     )
     # The sessions that a process of the driver ran at the last tick.
     _managed: set[str] = field(default_factory=set[str])
     _resumes: dict[str, deque[float]] = field(default_factory=dict[str, deque[float]])
     _limited: set[str] = field(default_factory=set[str])
     _exists_logged: set[str] = field(default_factory=set[str])
+    # The new tmux sessions that keep their name, logged once.
+    _kept_logged: set[str] = field(default_factory=set[str])
     _capped: bool = False
     # Session id to (start of its idle time, time of the last read of the
     # status, idle time before a stop or None), as in `Launcher.stop_idle`.
@@ -314,6 +345,10 @@ class AgyDriver:
     # True if the Hyperspace plugin is installed and enabled: its hooks keep
     # the turn records.
     plugin_active: bool = False
+    # With `resume_held`: the time of the next restore of the held
+    # sessions, or None after a restore with no failure.
+    _restore_at: float | None = float("-inf")
+    _restore_wait: float = 0.0
 
     harness = HARNESS
 
@@ -334,27 +369,7 @@ class AgyDriver:
 
     def _held(self) -> dict[int, set[str]]:
         """The conversations whose presence lock each pid holds."""
-        try:
-            locks = parse_locks(self.locks.read_text())
-        except OSError as exc:
-            log.warning("agy: %s: %s", self.locks, exc)
-            return {}
-        held: dict[int, set[str]] = {}
-        presence = self.adapter.presence_dir
-        try:
-            entries = list(os.scandir(presence))
-        except OSError:
-            return held
-        for entry in entries:
-            if not entry.name.endswith(".lock"):
-                continue
-            try:
-                inode = entry.inode()
-            except OSError:
-                continue
-            for pid in locks.get(inode, ()):
-                held.setdefault(pid, set()).add(entry.name.removesuffix(".lock"))
-        return held
+        return self.adapter.holders()
 
     def live(self) -> dict[str, Live]:
         """The conversations that a process on this host has open."""
@@ -376,16 +391,14 @@ class AgyDriver:
     # --- Sync --------------------------------------------------------------------
 
     def sync_changed(self, also: set[str] | None = None) -> int:
-        """Sync each session whose log changed since its last sync, and the
-        sessions in `also`. Return the number of syncs."""
+        """Sync each session whose log or database changed since its last
+        sync, and the sessions in `also`. Return the number of syncs."""
         count = 0
         for session in self.adapter.discover():
-            try:
-                st = session.transcript.stat()
-            except OSError:
-                continue
-            stamp = (st.st_size, st.st_mtime_ns)
             sid = session.session_id
+            stamp = self.adapter.change_stamp(sid)
+            if stamp[:2] == (-1, -1):
+                continue
             if self._seen.get(sid) == stamp and sid not in (also or ()):
                 continue
             try:
@@ -417,6 +430,8 @@ class AgyDriver:
             except ApiError as exc:
                 log.warning("%s: %s", sid, exc)
                 return False
+            branches = (result.session or {}).get("branches", [])
+            after_sync(ctx, self.adapter, session, [b["host"] for b in branches])
         if result.uploaded:
             log.info("%s: uploaded %d bytes", sid, result.uploaded)
         return True
@@ -462,6 +477,7 @@ class AgyDriver:
         # The server skips a listed session that it does not have.
         live = list(found)
         try:
+            self.settle(EMPTY_JOB_AGE)
             wakes = self.acts_on_wakes()
             acts = self.stay and self.ctx.api.has_capability(CAP_LAUNCH)
             launches = acts and self.launches is True
@@ -469,6 +485,8 @@ class AgyDriver:
             # sync.
             self.heartbeat(live, wakes, launches)
             self.sync_changed(exited)
+            if self.resume_held:
+                self.restore()
             if self.resume_held or wakes:
                 self.resume_needed(found)
             if launches:
@@ -610,6 +628,26 @@ class AgyDriver:
         self._idle_checked.pop(sid, None)
         log.info("%s: stopped the idle agy TUI %s", sid, name)
 
+    def restore(self) -> None:
+        """With `--resume-held`: restore the held agy sessions that have no
+        local conversation, at the first tick. After a failure, try again at
+        later ticks with a doubling wait, as the Claude Code launcher does."""
+        if self._restore_at is None or self.clock() < self._restore_at:
+            return
+        try:
+            result = restore_held(self.context(), self.adapter, self.workspace)
+        except (ApiError, httpx.HTTPError, OSError) as exc:
+            log.warning("agy: restore of held sessions: %s", exc)
+        else:
+            log.info("agy: restored %d held sessions", result.restored)
+            if not result.failed:
+                self._restore_at = None
+                return
+        wait = max(self._restore_wait * 2, self.interval)
+        self._restore_wait = min(wait, RESTORE_RETRY_MAX)
+        self._restore_at = self.clock() + self._restore_wait
+        log.info("agy: restore again in %d s", self._restore_wait)
+
     def resume_needed(self, found: Mapping[str, Live]) -> None:
         filters: dict[str, str | list[str]] = (
             {"open": "1"} if self.resume_held else {"wake": "pending"}
@@ -707,6 +745,10 @@ class AgyDriver:
             log.info("%s: not resumed: a process has it open", sid)
             return False
         name = session_name(sid)
+        panes = self.tmux.panes()
+        if name in panes:
+            # After `/clear`, the pane holds a different conversation (H-4).
+            self._settle(name, panes[name], EMPTY_JOB_AGE, set(panes))
         if name in self.tmux.sessions():
             if sid not in self._exists_logged:
                 self._exists_logged.add(sid)
@@ -814,7 +856,15 @@ class AgyDriver:
         return started
 
     def _running(self) -> int:
-        return len({run.pid for run in self.live().values()})
+        """The number of agy processes: those that hold a presence lock, and
+        those in a pane of the tmux server. A new agy holds no presence lock
+        before its first message."""
+        pids = {run.pid for run in self.live().values()}
+        try:
+            pids |= set(self.tmux.sessions().values())
+        except TmuxError as exc:
+            log.warning("agy: %s", exc)
+        return len(pids)
 
     def launch_pending(self, launch_id: str | None = None) -> bool:
         """Claim pending launches of agy once, or only `launch_id`. Return
@@ -930,8 +980,104 @@ class AgyDriver:
                 continue
             log.info("agy: rejected foreign launch %s", lid)
 
-    def attach_argv(self, sid: str) -> list[str]:
-        return self.tmux.attach_argv(session_name(sid))
+    # --- New sessions from attach, and settles ----------------------------------
+
+    def start_new(self, workspace: str) -> NewStart:
+        """Start agy in `workspace` with no first prompt, for `attach --new`.
+        There is no trust check: agy makes no conversation and runs nothing
+        before the first message, and the user can answer the trust prompt
+        (H-1 and H-2 in the attach new harness spec)."""
+        if not self.launches:
+            return NewStart(reason="launches are off on this host")
+        if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
+            return NewStart(reason="workspace must be an absolute existing directory")
+        if self._running() >= self.max_sessions:
+            return NewStart(
+                reason=f"the host is at its limit of {self.max_sessions} agy processes"
+            )
+        name = NEW_PREFIX + secrets.token_hex(4)
+        try:
+            self.tmux.new(name, workspace, self._env(), [self.agy, *self.agy_args])
+            pid = self.tmux.sessions().get(name)
+        except TmuxError as exc:
+            return NewStart(reason=str(exc))
+        if pid is None:
+            return NewStart(reason="agy exited at its start")
+        log.info("agy: started %s in %s", name, workspace)
+        return NewStart(name, pid)
+
+    def finish(self, pid: int) -> Settled:
+        """Settle the tmux session of the agy process `pid` when its attach
+        ends. If agy exited, sync the logs that changed."""
+        try:
+            panes = self.tmux.panes()
+        except TmuxError as exc:
+            log.warning("agy: %s", exc)
+            return Settled()
+        found = next(((n, p) for n, p in panes.items() if p.pid == pid), None)
+        if found is None:
+            self.sync_changed()
+            return Settled()
+        return self._settle(*found, min_age=0.0, names=set(panes))
+
+    def settle(self, min_age: float) -> None:
+        """Settle each tmux session of a managed agy process. Stop agy with
+        no conversation with a log only in a session at least `min_age`
+        seconds old: `attach --new` can end before it settles its session, for
+        example when an SSH connection breaks."""
+        try:
+            panes = self.tmux.panes()
+        except TmuxError as exc:
+            log.warning("agy: %s", exc)
+            return
+        for name, pane in panes.items():
+            if name.startswith((AGY_PREFIX, NEW_PREFIX)):
+                self._settle(name, pane, min_age, set(panes))
+
+    def _settle(
+        self, name: str, pane: Pane, min_age: float, names: set[str]
+    ) -> Settled:
+        """Give the tmux session the name of the conversation of its pane (see
+        "The settle of the tmux sessions" in the agy clear spec). If the pane
+        holds only conversations with no log (for example after `/clear`,
+        H-4), an `agy-` session gets a `new-` name. Kill a `new-` session with
+        no conversation with a log, if it has no attached client and is at
+        least `min_age` seconds old."""
+        held = self._held().get(pane.pid, set())
+        own = name.removeprefix(AGY_PREFIX) if name.startswith(AGY_PREFIX) else None
+        if own is not None and own in held:
+            # The conversation of a launch or a resume can have no log yet.
+            return Settled(session=own)
+        logged = sorted(s for s in held if self.adapter.log_path(s).is_file())
+        if logged:
+            sid = logged[0]
+            target = session_name(sid)
+            if target not in names and self.tmux.rename(name, target):
+                log.info("%s: tmux session %s is now %s", sid, name, target)
+            elif name not in self._kept_logged:
+                self._kept_logged.add(name)
+                log.warning("%s: tmux session %s keeps its name", sid, name)
+            if os.path.isabs(pane.path) and os.path.isdir(pane.path):
+                self._record_workspace(sid, pane.path)
+            self._sync_new(sid)
+            return Settled(session=sid)
+        if own is not None:
+            if not held:
+                # The pane holds no presence lock: agy starts or exits, or
+                # the pane is not agy. Keep the name.
+                return Settled()
+            # After `/clear`, the conversation of the pane has no message.
+            # The name `agy-<own>` must be free for a resume of `own`.
+            new = NEW_PREFIX + secrets.token_hex(4)
+            if not self.tmux.rename(name, new):
+                return Settled()
+            log.info("%s: tmux session %s is now %s after /clear", own, name, new)
+            name = new
+        if pane.attached or self.wall() - pane.created < min_age:
+            return Settled()
+        self.tmux.kill(name)
+        log.info("agy: stopped %s: agy has no conversation with a message", name)
+        return Settled(stopped=True)
 
 
 def trust_reason(workspace: str) -> str:

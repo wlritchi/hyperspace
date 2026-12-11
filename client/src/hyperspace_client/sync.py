@@ -669,10 +669,12 @@ def register_host(
     *,
     client: str | None = None,
     reach: Sequence[Way] | None = None,
+    harnesses: Sequence[str] | None = None,
 ) -> None:
     """Register this host with the server, at most once a day, and again when
     a value changes. `client` and `reach` are the advertisement for remote
-    attach (`reach.advertised`)."""
+    attach (`reach.advertised`), and `harnesses` the harnesses that
+    `attach --new` can start here."""
     info: dict[str, Any] = {
         "home": str(Path.home()),
         "os": os.uname().sysname.lower(),
@@ -682,6 +684,8 @@ def register_host(
         info["client"] = client
     if reach is not None:
         info["reach"] = [w.entry() for w in reach]
+    if harnesses is not None:
+        info["harnesses"] = list(harnesses)
     stamp = json.dumps(info, sort_keys=True)
     last = ctx.state.get("host_registered")
     if not force and last is not None:

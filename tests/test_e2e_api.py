@@ -420,6 +420,32 @@ def test_hosts_send_their_ways_within_limits(env: Env) -> None:
     assert "client" not in put(client="/" * 4097)
 
 
+def test_hosts_send_the_harnesses_of_a_new_session(env: Env) -> None:
+    def put(**fields: Any) -> dict[str, Any]:
+        r = env.client.put("/v1/hosts/self", headers=env.h("agent"), json=fields)
+        assert r.status_code == 200
+        return r.json()
+
+    assert "harnesses" not in put()
+    # The server keeps names that it does not know; the client ignores them.
+    record = put(harnesses=["claude-code", "agy", "later"])
+    assert record["harnesses"] == ["claude-code", "agy", "later"]
+    hosts = env.client.get("/v1/hosts", headers=env.h("agent")).json()["hosts"]
+    assert hosts[0]["harnesses"] == ["claude-code", "agy", "later"]
+    assert put(harnesses=[])["harnesses"] == []
+    for bad in (
+        "agy",
+        ["agy", "agy"],
+        ["Agy"],
+        ["-x"],
+        [1],
+        [["agy"]],
+        ["a" * 33],
+        [f"h{i}" for i in range(17)],
+    ):
+        assert "harnesses" not in put(harnesses=bad)
+
+
 def test_revocation_takes_effect(env: Env) -> None:
     assert env.client.get("/v1/whoami", headers=env.h("agent")).status_code == 200
     kept = tuple(c for name, c in env.creds.items() if name != "agent")

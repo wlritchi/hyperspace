@@ -570,6 +570,9 @@ class HostInfo(TypedDict):
     # (see the remote attach spec).
     client: NotRequired[str]
     reach: NotRequired[list[dict[str, str | int]]]
+    # The harnesses that `attach --new` can start on the host (see the attach
+    # new harness spec). Absent: `DEFAULT_HARNESSES`.
+    harnesses: NotRequired[list[str]]
 
 
 class HostRecord(HostInfo):
