@@ -13,11 +13,11 @@ import httpx
 import pytest
 
 from _hs import FakeClaude, context, make_server, prompt
-from hyperspace_client.adapters import LocalFile
+from hyperspace_client.adapters import SURRENDERED, LocalFile
 from hyperspace_client.adapters.claude_code import sanitize_path
 from hyperspace_client.api import ApiError
 from hyperspace_client.sync import Syncer
-from hyperspace_client.teleport import SURRENDERED, TeleportError, fork, restore, send
+from hyperspace_client.teleport import TeleportError, fork, restore, send
 from hyperspace_protocol import (
     HEADER_WORKSPACE_UTF8,
     decode_workspace,

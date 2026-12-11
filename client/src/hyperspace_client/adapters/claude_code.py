@@ -21,21 +21,26 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path, PurePath
-from typing import IO, Any, cast
+from typing import IO, TYPE_CHECKING, Any, cast
 
 from hyperspace_client.adapters import (
     LocalFile,
     LocalSession,
+    aside_path,
     decode_segment,
     encode_segment,
 )
 from hyperspace_protocol import MAX_STATUS_EXCERPT, validate_session_id
+
+if TYPE_CHECKING:
+    from hyperspace_client.state import State
 
 HARNESS = "claude-code"
 TRANSCRIPT = "transcript.jsonl"
@@ -1001,6 +1006,25 @@ class ClaudeCode:
     @staticmethod
     def fork_metadata(source: dict[str, Any]) -> dict[str, Any]:
         return {}
+
+    @staticmethod
+    def local_children(session_id: str) -> list[str]:
+        return []
+
+    def backup_workspace(self, session: LocalSession, recorded: str | None) -> str:
+        return recorded or self.first_cwd(session) or str(Path.cwd())
+
+    def prepare_send(self, session_id: str) -> None:
+        pass
+
+    @staticmethod
+    def move_aside(transcript: Path, state: State) -> list[tuple[Path, Path]]:
+        """Rename the transcript. The side files stay: they do not make the
+        session resumable."""
+        target = aside_path(transcript, time.time_ns())
+        os.rename(transcript, target)
+        state.forget_cursor(transcript)
+        return [(transcript, target)]
 
     # --- Files ---------------------------------------------------------------
 

@@ -637,9 +637,10 @@ def test_a_sweep_continues_after_a_local_error_in_one_session(
     side = fake.root / "projects" / sanitize_path(WS) / sids[0] / "tool-results"
     side.mkdir(parents=True)
     (side / os.fsdecode(b"bad\xff.txt")).write_text("x")
-    refreshed: list[int] = []
+    refreshed: list[str] = []
     monkeypatch.setattr(
-        "hyperspace_client.cli.refresh_states", lambda *_: refreshed.append(1)
+        "hyperspace_client.cli.refresh_states",
+        lambda _, adapter: refreshed.append(adapter.harness),
     )
     cfg = Config(host="laptop", state_dir=tmp_path / "state")
     assert _sweep(cfg, ctx, None) == 0
@@ -647,7 +648,8 @@ def test_a_sweep_continues_after_a_local_error_in_one_session(
         s["session_id"] for s in server.store.list_sessions("default", "laptop", "all")
     }
     assert sids[1] in stored
-    assert refreshed == [1]
+    # The sweep refreshes the lease states of each adapter.
+    assert refreshed == ["claude-code", "agy"]
 
 
 # --- Checkpoint scheduling ----------------------------------------------------

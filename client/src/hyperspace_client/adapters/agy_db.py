@@ -311,15 +311,15 @@ class RowLog:
         }
         return _hash({"op": "schema", **snap.schema}), rows
 
-    def update(self) -> bool:
+    def update(self, force: bool = False) -> bool:
         """Append the changes of the database since the last update. Return
-        True if the log changed. Do nothing if the database and its WAL did
-        not change size or mtime."""
+        True if the log changed. Without `force`, do nothing if the database
+        and its WAL did not change size or mtime."""
         stamp = _stamp(self.db)
         if stamp[:2] == [0, 0]:
             return False
         known = self._load()
-        if known is not None and known[0] == stamp:
+        if known is not None and known[0] == stamp and not force:
             return False
         snap = read(self.db)
         if known is None:

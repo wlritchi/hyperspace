@@ -13,7 +13,9 @@ the data directory. `fake-agy.json` there sets a mode:
 
 With no `-i` and no `--conversation`, it makes no conversation until it reads
 the first message from standard input (H-2 in the attach new harness spec).
-The message `/clear` makes a conversation with no log (H-4).
+Then it reads each further line of standard input as a message. The message
+`/clear` releases the presence lock, and takes the lock of a new conversation
+with no log (H-4, K-4 in the agy clear spec).
 """
 
 import fcntl
@@ -24,6 +26,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import IO
 
 
 def main() -> int:
@@ -68,41 +71,61 @@ def main() -> int:
             prompt = None
     if sid is None or mode == "other":
         sid = str(uuid.uuid4())
-    for sub in ("presence", "conversations"):
-        (data / sub).mkdir(parents=True, exist_ok=True)
-    (data / "conversations" / f"{sid}.db").touch()
-    # Open until the process ends, as the lock of agy.
-    lock = open(data / "presence" / f"{sid}.lock", "a")  # noqa: SIM115
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    lock = hold(data, sid)
     if mode == "trust":
         print("Accessing workspace:\n\n" + os.getcwd() + "\n")
         print("Do you trust the contents of this project?", flush=True)
     else:
         print(f"fake agy {sid}", flush=True)
     if prompt is not None:
-        log = data / "brain" / sid / ".system_generated" / "logs"
-        log.mkdir(parents=True, exist_ok=True)
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        steps = [
-            {
-                "step_index": 0,
-                "type": "USER_INPUT",
-                "status": "DONE",
-                "created_at": now,
-                "content": f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>",
-            },
-            {
-                "step_index": 1,
-                "type": "PLANNER_RESPONSE",
-                "status": "DONE",
-                "created_at": now,
-                "content": "ok",
-            },
-        ]
-        with open(log / "transcript_full.jsonl", "a") as f:
-            f.writelines(json.dumps(s) + "\n" for s in steps)
+        write_turn(data, sid, prompt)
+    for line in sys.stdin:
+        message = line.strip()
+        if message == "/clear":
+            lock.close()
+            sid = str(uuid.uuid4())
+            lock = hold(data, sid)
+            print(f"fake agy {sid}", flush=True)
+        elif message:
+            write_turn(data, sid, message)
     while True:
         time.sleep(60)
+
+
+def hold(data: Path, sid: str) -> IO[str]:
+    """Make the conversation, and hold its presence lock until the file
+    closes, as agy does (G-4)."""
+    for sub in ("presence", "conversations"):
+        (data / sub).mkdir(parents=True, exist_ok=True)
+    (data / "conversations" / f"{sid}.db").touch()
+    lock = open(data / "presence" / f"{sid}.lock", "a")  # noqa: SIM115
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return lock
+
+
+def write_turn(data: Path, sid: str, prompt: str) -> None:
+    """Append the steps of one turn to the log of the conversation."""
+    log = data / "brain" / sid / ".system_generated" / "logs"
+    log.mkdir(parents=True, exist_ok=True)
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    steps = [
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": now,
+            "content": f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>",
+        },
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": now,
+            "content": "ok",
+        },
+    ]
+    with open(log / "transcript_full.jsonl", "a") as f:
+        f.writelines(json.dumps(s) + "\n" for s in steps)
 
 
 if __name__ == "__main__":

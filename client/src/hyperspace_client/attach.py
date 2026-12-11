@@ -31,7 +31,7 @@ from hyperspace_client import typeahead
 from hyperspace_client.adapters.agy import HARNESS as AGY
 from hyperspace_client.adapters.claude_code import HARNESS as CLAUDE_CODE
 from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
-from hyperspace_client.agy_driver import AgyDriver
+from hyperspace_client.agy_driver import AgyDriver, session_name
 from hyperspace_client.api import ApiError
 from hyperspace_client.backfill import RunResult, child_env
 from hyperspace_client.launcher import Launcher, launch_job_id, run_bg
@@ -500,12 +500,18 @@ class Actions:
         return self.teleport_steps(row)
 
     def _agy_attach(self, row: Row) -> str | None:
-        """Attach to the tmux session of an agy session. Resume the session
-        first if no process has it open. The resume does not wait for agy:
-        the user sees the pane at once, and can answer a prompt of agy."""
+        """Attach to the tmux session of an agy session, and settle it when
+        the attach ends (see the agy clear spec). Resume the session first if
+        no process has it open. The resume does not wait for agy: the user
+        sees the pane at once, and can answer a prompt of agy."""
         agy = self.agy
         assert agy is not None
         sid = row.session_id
+        name = session_name(sid)
+        if row.action == ATTACH and row.local is not None and row.local.short:
+            # The tmux session of the pane. Before a settle, its name can be
+            # that of the conversation before `/clear`.
+            name = row.local.short
         if row.action == RESUME:
             collect = _Collect(sid)
             log.addHandler(collect)
@@ -516,9 +522,17 @@ class Actions:
             if not resumed:
                 reason = collect.messages[-1] if collect.messages else "not resumed"
                 return f"{sid[:8]}: {reason}"
-        code = self.run(agy.attach_argv(sid), self.cwd)
+        pid = agy.tmux.sessions().get(name)
+        try:
+            code = self.run(agy.tmux.attach_argv(name), self.cwd)
+        finally:
+            settled = agy.finish(pid) if pid is not None else None
         if code != 0:
             return f"tmux attach to {sid[:8]} exited with status {code}"
+        if settled is not None and settled.stopped:
+            self.tell(
+                "The conversation got no message after /clear, so agy is stopped."
+            )
         return None
 
     def way(self, row: Row) -> Way | None:
@@ -774,9 +788,9 @@ class Actions:
         try:
             code = self.run(agy.tmux.attach_argv(started.name), workspace)
         except KeyboardInterrupt:
-            agy.finish_new(started.pid)
+            agy.finish(started.pid)
             raise
-        settled = agy.finish_new(started.pid)
+        settled = agy.finish(started.pid)
         if code != 0:
             note = "; agy is stopped" if settled.stopped else ""
             return (

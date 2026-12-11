@@ -181,6 +181,10 @@ whose log changed. The next tick does the same.
 Thus a new agy session that got a message is a managed agy session, and the
 list shows it after its first sync.
 
+The [agy clear spec](2026-12-11-agy-clear.md) applies these rules also to the
+tmux sessions `agy-<id>`, so that a managed agy process after `/clear` gets
+the name of its new conversation.
+
 ## The start on a different host
 
 The remote command gets the harness:
@@ -259,7 +263,5 @@ The remote command gets the harness:
 
 ## Open questions
 
-- The tmux session `agy-<id>` of a managed agy process keeps its name after
-  `/clear` (H-4), so the list cannot attach to the new conversation of that
-  process. A rename at each tick (as for `new-` sessions) can fix it. This is
-  a separate change to the agy driver.
+None. The open question about `/clear` in a managed agy process (H-4) has its
+answer in the [agy clear spec](2026-12-11-agy-clear.md).

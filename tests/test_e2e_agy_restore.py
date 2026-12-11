@@ -3,8 +3,9 @@
 spec): the backup of the conversation database as a row log, a restore on a
 second host in a different workspace, the child sessions of subagents, the
 refusal of a different local copy, the restore of held sessions after a
-restart of a runner, and the driver's restore with `--resume-held`. No real
-`agy` runs: the databases come from `agy_db_fixture`."""
+restart of a runner, the driver's restore with `--resume-held`, the teleport
+(send) with the children, and the move aside after the loss of a lease. No
+real `agy` runs: the databases come from `agy_db_fixture`."""
 
 from __future__ import annotations
 
@@ -19,16 +20,25 @@ import pytest
 
 from _hs import Server, make_server
 from agy_db_fixture import add_step, make_db
-from hyperspace_client.adapters import agy_db
+from hyperspace_client.adapters import SURRENDERED, agy_db
 from hyperspace_client.adapters.agy import LOG, ROWS, Agy
 from hyperspace_client.agy_driver import AgyDriver, Tmux
 from hyperspace_client.api import ApiError
+from hyperspace_client.notices import refresh_states
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
-from hyperspace_client.teleport import TeleportError, fork, restore, restore_held
+from hyperspace_client.teleport import (
+    TeleportError,
+    fork,
+    restore,
+    restore_held,
+    send,
+)
 
 ROOT = "4444bddc-7a7d-4e46-babf-0af101212e59"
 CHILD = "29d5a2b4-d07d-45ab-9ff9-e8c3db843099"
+# A child that the laptop did not back up yet.
+NEW_CHILD = "f1ab4b11-2868-4837-96a7-0aad23e09f95"
 LAPTOP_WS = "/home/user/project"
 RUNNER_WS = "/workspace/project"
 
@@ -377,3 +387,181 @@ def test_a_backup_with_no_rows(
     with pytest.raises(TeleportError, match="db.jsonl"):
         restore(runner.ctx, runner.agy, ROOT, RUNNER_WS, steal=True)
     assert not runner.agy.log_path(ROOT).exists()
+
+
+# --- Teleport (send) and move aside --------------------------------------------
+
+
+def aside(path: Path) -> list[Path]:
+    return sorted(path.parent.glob(f"{path.name}{SURRENDERED}*"))
+
+
+def moved_aside(host: Host, sid: str) -> bool:
+    agy = host.agy
+    return (
+        not agy.has_conversation(sid)
+        and not agy.brain_dir(sid).exists()
+        and not agy.rows_path(sid).exists()
+        and all(
+            len(aside(path)) == 1
+            for path in (
+                agy.db_path(sid),
+                agy.brain_dir(sid),
+                agy.rows_path(sid).parent,
+            )
+        )
+    )
+
+
+def lease(host: Host, sid: str) -> tuple[str, str | None]:
+    found = host.ctx.api.manifest("agy", sid)["state"]["lease"]
+    return found["state"], found.get("host")
+
+
+def hide_change(agy: Agy, sid: str) -> None:
+    """Record the size and mtime of the database as read, as for a change in
+    the resolution of the mtime."""
+    rows = agy.row_log(sid)
+    body = json.loads(rows.hashes_path.read_text())
+    body["stamp"] = agy_db._stamp(rows.db)  # pyright: ignore[reportPrivateUsage]
+    rows.hashes_path.write_text(json.dumps(body))
+
+
+def hold_lock(host: Host, tmp_path: Path, sid: str) -> None:
+    """A process that holds the presence lock of `sid` (G-4)."""
+    presence = host.agy.presence_dir
+    presence.mkdir(exist_ok=True)
+    lock = presence / f"{sid}.lock"
+    lock.touch()
+    locks = tmp_path / "locks"
+    locks.write_text(
+        f"1: FLOCK  ADVISORY  WRITE 4242 00:26:{lock.stat().st_ino} 0 EOF\n"
+    )
+    host.agy.locks = locks
+
+
+def test_teleport_sends_the_session_and_its_children(
+    backed_up: Host, runner: Host
+) -> None:
+    db = backed_up.agy.db_path(ROOT)
+    add_step(db, ROOT, 2)
+    hide_change(backed_up.agy, ROOT)
+    source = agy_db.read(db)
+    message = send(backed_up.ctx, backed_up.agy, ROOT, "runner-1")
+    assert f"Surrendered the child sessions: {CHILD}" in message
+    assert "Skipped" not in message
+    # The teleport read the database again: the server has the new step.
+    assert agy_db.same(agy_db.replay(server_rows(backed_up, ROOT)), source)
+    for sid in (ROOT, CHILD):
+        assert lease(backed_up, sid) == ("reserved", "runner-1")
+        assert moved_aside(backed_up, sid)
+        assert aside(Path(f"{backed_up.agy.db_path(sid)}-wal"))
+        cursor = backed_up.ctx.state.cursor(
+            backed_up.agy.log_path(sid), backed_up.ctx.api.cache_identity
+        )
+        assert cursor is None
+        assert not backed_up.ctx.state.session("agy", sid).held_lease
+    assert backed_up.agy.discover() == []
+    # The target restores both with no --steal.
+    result = restore(runner.ctx, runner.agy, ROOT, LAPTOP_WS)
+    assert result.children == [CHILD]
+    assert agy_db.same(agy_db.read(runner.agy.db_path(ROOT)), source)
+
+
+def test_teleport_sends_a_child_that_the_server_does_not_have(
+    backed_up: Host,
+) -> None:
+    conversation(backed_up.data, NEW_CHILD, LAPTOP_WS, ROOT)
+    send(backed_up.ctx, backed_up.agy, ROOT, None)
+    for sid in (ROOT, CHILD, NEW_CHILD):
+        assert lease(backed_up, sid) == ("free", None)
+        assert moved_aside(backed_up, sid)
+    entry = backed_up.ctx.api.manifest("agy", NEW_CHILD)
+    assert entry["metadata"]["links"]["parent"] == ROOT
+
+
+def test_teleport_refuses_a_running_child(backed_up: Host, tmp_path: Path) -> None:
+    hold_lock(backed_up, tmp_path, CHILD)
+    with pytest.raises(TeleportError, match=f"child session {CHILD} is running"):
+        send(backed_up.ctx, backed_up.agy, ROOT, "runner-1")
+    for sid in (ROOT, CHILD):
+        assert backed_up.agy.has_conversation(sid)
+        assert lease(backed_up, sid) == ("held", "laptop")
+
+
+def test_teleport_refuses_unsent_bytes(
+    backed_up: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def down(*args: object, **kwargs: object) -> None:
+        raise ApiError(503, "unavailable", "down")
+
+    add_step(backed_up.agy.db_path(CHILD), CHILD, 2)
+    monkeypatch.setattr(backed_up.ctx.api, "append", down)
+    with pytest.raises(ApiError, match="down"):
+        send(backed_up.ctx, backed_up.agy, ROOT, "runner-1")
+    # The root was backed up, but no copy moved and no lease changed.
+    for sid in (ROOT, CHILD):
+        assert backed_up.agy.has_conversation(sid)
+        assert lease(backed_up, sid) == ("held", "laptop")
+
+
+def test_teleport_skips_a_child_of_another_host(backed_up: Host, runner: Host) -> None:
+    restore(runner.ctx, runner.agy, CHILD, RUNNER_WS, steal=True)
+    message = send(backed_up.ctx, backed_up.agy, ROOT, "runner-1")
+    assert f"Skipped the child sessions: {CHILD} (lease held, runner-1)" in message
+    assert moved_aside(backed_up, ROOT)
+    # The copy of the child stays; the loss of its lease moves it.
+    assert backed_up.agy.has_conversation(CHILD)
+    assert lease(backed_up, CHILD) == ("held", "runner-1")
+
+
+def test_a_failed_child_surrender_keeps_its_copy(
+    backed_up: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = backed_up.ctx.api
+    surrender = api.surrender
+
+    def refuse_child(harness: str, sid: str, to_host: str | None) -> object:
+        if sid == CHILD:
+            raise ApiError(503, "unavailable", "down")
+        return surrender(harness, sid, to_host)
+
+    monkeypatch.setattr(api, "surrender", refuse_child)
+    message = send(backed_up.ctx, backed_up.agy, ROOT, None)
+    assert f"Could not surrender the child sessions (teleport each alone): {CHILD}" in (
+        message
+    )
+    assert moved_aside(backed_up, ROOT)
+    assert lease(backed_up, ROOT) == ("free", None)
+    assert backed_up.agy.has_conversation(CHILD)
+    assert not aside(backed_up.agy.db_path(CHILD))
+    assert lease(backed_up, CHILD) == ("held", "laptop")
+
+
+def test_lost_lease_moves_the_copies_aside(backed_up: Host, runner: Host) -> None:
+    restore(runner.ctx, runner.agy, ROOT, RUNNER_WS, steal=True)
+    # A change after the steal that the server does not have keeps the copy
+    # in place, with a notice.
+    add_step(backed_up.agy.db_path(CHILD), CHILD, 2)
+    backed_up.agy.row_log(CHILD).update()
+    refresh_states(backed_up.ctx, backed_up.agy)
+    assert moved_aside(backed_up, ROOT)
+    assert backed_up.agy.has_conversation(CHILD)
+    assert backed_up.ctx.state.has_notice("agy", CHILD, "lease")
+
+
+def test_driver_sync_moves_a_lost_copy_aside(
+    backed_up: Host, runner: Host, tmp_path: Path
+) -> None:
+    restore(runner.ctx, runner.agy, ROOT, RUNNER_WS, steal=True)
+    # The next sync of a change learns of the loss from the server.
+    add_step(backed_up.agy.db_path(ROOT), ROOT, 2)
+    driver = AgyDriver(
+        backed_up.ctx,
+        backed_up.agy,
+        Tmux(tmp_path / "tmux.conf", "hs-test-unused"),
+        60,
+    )
+    [session] = [s for s in backed_up.agy.discover() if s.session_id == ROOT]
+    assert driver.sync(session)
+    assert moved_aside(backed_up, ROOT)

@@ -14,12 +14,11 @@ from typing import cast
 import httpx
 
 from hyperspace_client import status
-from hyperspace_client.adapters import LocalSession
+from hyperspace_client.adapters import Adapter, LocalSession, Restorer
 from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.api import ApiError
 from hyperspace_client.state import LEASE_FIELDS, SessionRecord, State
 from hyperspace_client.sync import Context, _matching_prefix
-from hyperspace_client.teleport import move_aside
 from hyperspace_protocol import StatusEvent
 
 log = logging.getLogger("hyperspace")
@@ -175,15 +174,15 @@ def check_resume(ctx: Context, session: LocalSession) -> dict[str, str] | None:
 
 def after_sync(
     ctx: Context,
-    adapter: ClaudeCode,
+    adapter: Restorer,
     session: LocalSession,
     branch_hosts: list[str] | None = None,
 ) -> None:
     """Act on the lease state that the last sync saw, with the session lock held.
 
     A host that held the lease and lost it (another host now holds it)
-    moves its local copy aside, so that `claude --resume` does not find a
-    stale copy. It does so only if the session does not run here and every
+    moves its local copy aside, so that the harness does not resume a stale
+    copy. It does so only if the session does not run here and every
     local byte is on the server. In all other cases (a host that never held
     the lease, a running session, a conflict, bytes not yet uploaded) it
     only adds a notice: the client never moves a file that it cannot prove
@@ -211,7 +210,7 @@ def after_sync(
         )
         return
     if Path(session.transcript).exists():
-        moved = move_aside(session.transcript, ctx.state)
+        moved = adapter.move_aside(session.transcript, ctx.state)[0][1]
         record.held_lease = False
         record.transcript = None
         ctx.state.save_session(record)
@@ -227,7 +226,7 @@ def _identity(st: os.stat_result) -> tuple[int, ...]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _fully_synced(ctx: Context, adapter: ClaudeCode, session: LocalSession) -> bool:
+def _fully_synced(ctx: Context, adapter: Adapter, session: LocalSession) -> bool:
     """Check every local file against the bytes acknowledged by this server."""
     state, server = ctx.state, ctx.api.cache_identity
     metadata = state.session(session.harness, session.session_id).metadata
@@ -266,7 +265,7 @@ def _fully_synced(ctx: Context, adapter: ClaudeCode, session: LocalSession) -> b
         return False
 
 
-def refresh_states(ctx: Context, adapter: ClaudeCode) -> int:
+def refresh_states(ctx: Context, adapter: Restorer) -> int:
     """Update the saved lease and state of this host's sessions from the
     session list, and act on lost leases (see `after_sync`). A sync with no
     new bytes gets no session state, so the sweep calls this. Return the

@@ -55,6 +55,24 @@ def test_log_follows_the_database(tmp_path: Path) -> None:
     assert agy_db.same(agy_db.replay(rows.log.read_bytes()), agy_db.read(db))
 
 
+def test_forced_read(tmp_path: Path) -> None:
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, None)
+    rows = RowLog(db, tmp_path / "db.jsonl")
+    rows.update()
+    add_step(db, SID, 5)
+    # A change that the size and mtime do not show (for example, in the
+    # resolution of the mtime): only a forced read sees it.
+    body = json.loads(rows.hashes_path.read_text())
+    body["stamp"] = agy_db._stamp(db)  # pyright: ignore[reportPrivateUsage]
+    rows.hashes_path.write_text(json.dumps(body))
+    assert not rows.update()
+    size = rows.log.stat().st_size
+    assert rows.update(force=True)
+    new = [json.loads(line) for line in rows.log.read_bytes()[size:].splitlines()]
+    assert [(r["table"], r["key"]) for r in new] == [("gen_metadata", 0), ("steps", 5)]
+
+
 def test_lost_hashes_come_from_the_log(tmp_path: Path) -> None:
     db = tmp_path / f"{SID}.db"
     make_db(db, SID, None)
