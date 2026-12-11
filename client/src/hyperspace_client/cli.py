@@ -1143,7 +1143,7 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         )
         actions.launcher.drop_empty_jobs()
         if agy is not None:
-            agy.settle_new(launcher.EMPTY_JOB_AGE)
+            agy.settle(launcher.EMPTY_JOB_AGE)
         if args.new:
             if not attach.on_terminal():
                 raise Exit(2, "--new needs a terminal")

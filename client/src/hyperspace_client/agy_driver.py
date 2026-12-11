@@ -73,8 +73,12 @@ _POLL = 0.5
 _TMUX_TIMEOUT = 10.0
 # The text of agy 1.5.22's trust prompt (G-7).
 TRUST_PROMPT = "Do you trust the contents of this project?"
-# The prefix of the tmux session of a new session from `attach --new`, until
-# agy has a conversation (see the attach new harness spec).
+# The prefix of the tmux session of a managed agy process, with the id of the
+# conversation that it has open.
+AGY_PREFIX = "agy-"
+# The prefix of the tmux session of an agy process with no conversation with a
+# log: a new session from `attach --new`, or a process after `/clear` (see the
+# attach new harness spec and the agy clear spec).
 NEW_PREFIX = "new-"
 # Variables of the client's terminal or Claude Code session that the tmux
 # server and agy must not get, in addition to `SESSION_VARS`.
@@ -226,7 +230,7 @@ class Tmux:
 
 
 def session_name(sid: str) -> str:
-    return f"agy-{sid}"
+    return AGY_PREFIX + sid
 
 
 def _last_lines(text: str) -> str:
@@ -254,9 +258,9 @@ class NewStart:
 
 @dataclass(frozen=True)
 class Settled:
-    """The result of a settle of a new session. `session` is the conversation
-    of agy, if it has a log. `stopped` is True if the driver killed agy because
-    it had no conversation."""
+    """The result of a settle of a tmux session. `session` is the conversation
+    of agy that gives the name of the session. `stopped` is True if the driver
+    killed agy because it had no conversation with a log."""
 
     session: str | None = None
     stopped: bool = False
@@ -424,7 +428,7 @@ class AgyDriver:
         # The server skips a listed session that it does not have.
         live = list(found)
         try:
-            self.settle_new(EMPTY_JOB_AGE)
+            self.settle(EMPTY_JOB_AGE)
             wakes = self.acts_on_wakes()
             acts = self.stay and self.ctx.api.has_capability(CAP_LAUNCH)
             launches = acts and self.launches is True
@@ -561,6 +565,10 @@ class AgyDriver:
             log.info("%s: not resumed: a process has it open", sid)
             return False
         name = session_name(sid)
+        panes = self.tmux.panes()
+        if name in panes:
+            # After `/clear`, the pane holds a different conversation (H-4).
+            self._settle(name, panes[name], EMPTY_JOB_AGE, set(panes))
         if name in self.tmux.sessions():
             if sid not in self._exists_logged:
                 self._exists_logged.add(sid)
@@ -792,10 +800,7 @@ class AgyDriver:
                 continue
             log.info("agy: rejected foreign launch %s", lid)
 
-    def attach_argv(self, sid: str) -> list[str]:
-        return self.tmux.attach_argv(session_name(sid))
-
-    # --- New sessions from attach ------------------------------------------------
+    # --- New sessions from attach, and settles ----------------------------------
 
     def start_new(self, workspace: str) -> NewStart:
         """Start agy in `workspace` with no first prompt, for `attach --new`.
@@ -821,8 +826,8 @@ class AgyDriver:
         log.info("agy: started %s in %s", name, workspace)
         return NewStart(name, pid)
 
-    def finish_new(self, pid: int) -> Settled:
-        """Settle the new session of the agy process `pid` when its attach
+    def finish(self, pid: int) -> Settled:
+        """Settle the tmux session of the agy process `pid` when its attach
         ends. If agy exited, sync the logs that changed."""
         try:
             panes = self.tmux.panes()
@@ -835,50 +840,63 @@ class AgyDriver:
             return Settled()
         return self._settle(*found, min_age=0.0, names=set(panes))
 
-    def settle_new(self, min_age: float) -> None:
-        """Settle each tmux session of a new session. Stop agy with no
-        conversation only in a session at least `min_age` seconds old:
-        `attach --new` can end before it settles its session, for example
-        when an SSH connection breaks."""
+    def settle(self, min_age: float) -> None:
+        """Settle each tmux session of a managed agy process. Stop agy with
+        no conversation with a log only in a session at least `min_age`
+        seconds old: `attach --new` can end before it settles its session, for
+        example when an SSH connection breaks."""
         try:
             panes = self.tmux.panes()
         except TmuxError as exc:
             log.warning("agy: %s", exc)
             return
         for name, pane in panes.items():
-            if name.startswith(NEW_PREFIX):
+            if name.startswith((AGY_PREFIX, NEW_PREFIX)):
                 self._settle(name, pane, min_age, set(panes))
 
     def _settle(
         self, name: str, pane: Pane, min_age: float, names: set[str]
     ) -> Settled:
-        """Rename the tmux session after its conversation, if the
-        conversation has a log. Else kill a `new-` session that has no attached
-        client and is at least `min_age` seconds old. A conversation with no
-        log (for example after `/clear`, H-4) has no message."""
+        """Give the tmux session the name of the conversation of its pane (see
+        "The settle of the tmux sessions" in the agy clear spec). If the pane
+        holds only conversations with no log (for example after `/clear`,
+        H-4), an `agy-` session gets a `new-` name. Kill a `new-` session with
+        no conversation with a log, if it has no attached client and is at
+        least `min_age` seconds old."""
         held = self._held().get(pane.pid, set())
+        own = name.removeprefix(AGY_PREFIX) if name.startswith(AGY_PREFIX) else None
+        if own is not None and own in held:
+            # The conversation of a launch or a resume can have no log yet.
+            return Settled(session=own)
         logged = sorted(s for s in held if self.adapter.log_path(s).is_file())
         if logged:
             sid = logged[0]
             target = session_name(sid)
-            if name.startswith(NEW_PREFIX):
-                if target not in names and self.tmux.rename(name, target):
-                    log.info("%s: tmux session %s is now %s", sid, name, target)
-                elif name not in self._kept_logged:
-                    self._kept_logged.add(name)
-                    log.warning("%s: tmux session %s keeps its name", sid, name)
+            if target not in names and self.tmux.rename(name, target):
+                log.info("%s: tmux session %s is now %s", sid, name, target)
+            elif name not in self._kept_logged:
+                self._kept_logged.add(name)
+                log.warning("%s: tmux session %s keeps its name", sid, name)
             if os.path.isabs(pane.path) and os.path.isdir(pane.path):
                 self._record_workspace(sid, pane.path)
             self._sync_new(sid)
             return Settled(session=sid)
-        if (
-            not name.startswith(NEW_PREFIX)
-            or pane.attached
-            or self.wall() - pane.created < min_age
-        ):
+        if own is not None:
+            if not held:
+                # The pane holds no presence lock: agy starts or exits, or
+                # the pane is not agy. Keep the name.
+                return Settled()
+            # After `/clear`, the conversation of the pane has no message.
+            # The name `agy-<own>` must be free for a resume of `own`.
+            new = NEW_PREFIX + secrets.token_hex(4)
+            if not self.tmux.rename(name, new):
+                return Settled()
+            log.info("%s: tmux session %s is now %s after /clear", own, name, new)
+            name = new
+        if pane.attached or self.wall() - pane.created < min_age:
             return Settled()
         self.tmux.kill(name)
-        log.info("agy: stopped %s: the new session got no message", name)
+        log.info("agy: stopped %s: agy has no conversation with a message", name)
         return Settled(stopped=True)
 
 

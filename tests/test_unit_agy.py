@@ -1,11 +1,12 @@
 # vim: filetype=python
 """The agy adapter on fixture files, the /proc/locks parser, the availability
-check of the agy driver, its tmux configuration, the agy settings, and the
-current session in an agy shell."""
+check of the agy driver, its tmux configuration, the settle of its tmux
+sessions, the agy settings, and the current session in an agy shell."""
 
 import json
 import os
 import sqlite3
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +16,18 @@ from agy_db_fixture import add_step, make_db
 from hyperspace_client import cli
 from hyperspace_client.adapters.agy import LOG, Agy, parse_locks
 from hyperspace_client.agy_driver import (
+    NEW_PREFIX,
     TMUX_CONF,
+    AgyDriver,
+    Pane,
+    Settled,
+    Tmux,
     tmux_config,
     unavailable,
 )
 from hyperspace_client.config import ConfigError, check_agy_args, load
+from hyperspace_client.state import State
+from hyperspace_client.sync import Context
 
 SID = "4444bddc-7a7d-4e46-babf-0af101212e59"
 SUB = "29d5a2b4-d07d-45ab-9ff9-e8c3db843099"
@@ -353,3 +361,145 @@ def test_is_running(tmp_path: Path) -> None:
     assert agy.holders() == {4242: {SID}}
     assert agy.is_running(SID)
     assert not agy.is_running(SUB)
+
+
+OTHER = "8d1f6c3e-2b0a-4c55-9e7d-1f2a3b4c5d6e"
+
+
+@dataclass
+class FakeTmux(Tmux):
+    """The sessions of a tmux server, with no tmux."""
+
+    by_name: dict[str, Pane] = field(default_factory=dict[str, Pane])
+    killed: list[str] = field(default_factory=list[str])
+
+    def panes(self) -> dict[str, Pane]:
+        return dict(self.by_name)
+
+    def rename(self, old: str, new: str) -> bool:
+        self.by_name[new] = self.by_name.pop(old)
+        return True
+
+    def kill(self, name: str) -> None:
+        self.killed.append(name)
+        self.by_name.pop(name)
+
+
+def settle_driver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holds: dict[int, list[str]]
+) -> tuple[AgyDriver, FakeTmux, list[str]]:
+    """A driver whose pids hold the presence locks of `holds`, with a fake
+    tmux. It records the syncs."""
+    data = tmp_path / "agy"
+    (data / "presence").mkdir(parents=True)
+    lines: list[str] = []
+    for pid, sids in holds.items():
+        for sid in sids:
+            path = data / "presence" / f"{sid}.lock"
+            path.touch()
+            n = len(lines) + 1
+            ino = path.stat().st_ino
+            lines.append(f"{n}: FLOCK  ADVISORY  WRITE {pid} 00:26:{ino} 0 EOF")
+    locks = tmp_path / "locks"
+    locks.write_text("\n".join(lines) + "\n")
+    adapter = Agy(data, agy="agy", locks=locks)
+    state = State(tmp_path / "state")
+    ctx = Context(None, state, adapter, "laptop")  # type: ignore[arg-type]
+    tmux = FakeTmux(tmp_path / "tmux.conf")
+    driver = AgyDriver(ctx, adapter, tmux, 60, wall=lambda: 1000.0)
+    synced: list[str] = []
+    monkeypatch.setattr(driver, "_sync_new", synced.append)
+    return driver, tmux, synced
+
+
+def pane(pid: int, path: Path, attached: bool = False) -> Pane:
+    return Pane(pid, 0.0, attached, str(path))
+
+
+def test_settle_keeps_the_name_of_the_open_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A launch or a resume can hold a conversation with no log yet.
+    driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [SID]})
+    tmux.by_name = {f"agy-{SID}": pane(10, tmp_path)}
+    driver.settle(0.0)
+    assert list(tmux.by_name) == [f"agy-{SID}"]
+    assert synced == [] and tmux.killed == []
+
+
+def test_settle_names_the_session_after_clear_and_a_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    conversation(tmp_path / "agy", OTHER, [prompt(0, "hello")])
+    tmux.by_name = {f"agy-{SID}": pane(10, tmp_path)}
+    driver.settle(0.0)
+    assert list(tmux.by_name) == [f"agy-{OTHER}"]
+    assert synced == [OTHER]
+    assert driver.ctx.state.session("agy", OTHER).workspace == str(tmp_path)
+
+
+def test_settle_keeps_the_name_if_the_target_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    conversation(tmp_path / "agy", OTHER, [prompt(0, "hello")])
+    tmux.by_name = {
+        f"agy-{SID}": pane(10, tmp_path),
+        f"agy-{OTHER}": pane(11, tmp_path),
+    }
+    driver.settle(0.0)
+    assert set(tmux.by_name) == {f"agy-{SID}", f"agy-{OTHER}"}
+    assert tmux.by_name[f"agy-{SID}"].pid == 10
+    assert synced == [OTHER]
+
+
+def test_settle_keeps_a_session_whose_pane_holds_no_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # agy starts or exits, or the pane is not agy.
+    driver, tmux, _ = settle_driver(tmp_path, monkeypatch, {})
+    tmux.by_name = {f"agy-{SID}": pane(10, tmp_path)}
+    driver.settle(0.0)
+    assert list(tmux.by_name) == [f"agy-{SID}"] and tmux.killed == []
+
+
+@pytest.mark.parametrize("attached", [True, False])
+def test_settle_after_clear_with_no_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attached: bool
+) -> None:
+    driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    tmux.by_name = {f"agy-{SID}": pane(10, tmp_path, attached)}
+    found = tmux.panes()
+    settled = driver._settle(f"agy-{SID}", found[f"agy-{SID}"], 0.0, set(found))  # pyright: ignore[reportPrivateUsage]
+    # The name of the old conversation is free for a resume.
+    assert f"agy-{SID}" not in tmux.by_name
+    assert synced == []
+    if attached:
+        assert settled == Settled()
+        [name] = tmux.by_name
+        assert name.startswith(NEW_PREFIX) and len(name) == len(NEW_PREFIX) + 8
+    else:
+        assert settled == Settled(stopped=True)
+        assert tmux.by_name == {}
+        assert tmux.killed[0].startswith(NEW_PREFIX)
+
+
+def test_settle_after_clear_keeps_a_young_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, tmux, _ = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    tmux.by_name = {f"agy-{SID}": Pane(10, 900.0, False, str(tmp_path))}
+    driver.settle(600.0)
+    [name] = tmux.by_name
+    assert name.startswith(NEW_PREFIX) and tmux.killed == []
+
+
+def test_settle_leaves_the_sessions_of_launches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, tmux, _ = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
+    conversation(tmp_path / "agy", OTHER, [prompt(0, "hello")])
+    tmux.by_name = {"launch-abc": pane(10, tmp_path), "other": pane(11, tmp_path)}
+    driver.settle(0.0)
+    assert set(tmux.by_name) == {"launch-abc", "other"}
