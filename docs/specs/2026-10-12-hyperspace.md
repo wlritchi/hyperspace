@@ -681,7 +681,10 @@ For a conflicted session:
   in the current directory. A conformance test compares the adapter's output
   with the output of `claude --resume <id> --fork-session` on a sample
   session, so that a change in Claude Code's format shows up as a test
-  failure.
+  failure. Each harness adapter writes its own fork format; the
+  [agy restore spec](2026-12-11-agy-restore.md) gives the format of agy, and
+  how a fork selects the branch of a second log. For that selection, each
+  generation in the manifest has `last_host`, the host of its last append.
 - The fork is a new session. The bytes of the original session stay on the
   server without change.
 - A session that was already live on a host when the conflict started

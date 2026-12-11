@@ -3160,7 +3160,10 @@ class Store:
                     {
                         "path": f["path"],
                         "kind": "log",
-                        "generations": [self._gen_info(g) for g in gens],
+                        "generations": [
+                            {**self._gen_info(g), "last_host": self._last_writer(g)}
+                            for g in gens
+                        ],
                         "active": active.id,
                         "versions": [
                             self._blob_version(v)

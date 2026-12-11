@@ -684,9 +684,14 @@ class GenerationInfo(TypedDict):
     cause: GenerationCause
     length: int
     activity: int
+    # The host that created the generation.
     host: str
     created: str
     last_append: str
+    # The host of the last append, in a manifest. After a teleport, a
+    # generation can continue on a host other than `host`. An older server
+    # does not send it.
+    last_host: NotRequired[str]
 
 
 class BlobVersion(TypedDict):
