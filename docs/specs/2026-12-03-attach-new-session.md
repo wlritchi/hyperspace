@@ -84,6 +84,9 @@ Measured with Claude Code 2.1.301 on 2026-12-03, with a temporary
   on this host. With neither, the command asks for both, as the list does (see
   "In the list").
 - `--workspace` is an absolute path on that host.
+- `--harness` selects the harness of the session, and the list asks for the
+  harness after the host (see the
+  [attach new harness spec](2026-12-11-attach-new-harness.md)).
 - `--new` cannot have a session argument. `--host` and `--workspace` need
   `--new`. `--new --no-remote` with a `--host` that is not this host is an
   error. These errors give exit status 1.
