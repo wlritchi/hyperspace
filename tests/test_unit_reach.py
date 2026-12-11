@@ -118,10 +118,14 @@ def test_the_client_path_is_next_to_the_interpreter(tmp_path: Path) -> None:
     assert reach.client_path(str(python)) == str(client)
 
 
-def record(*entries: object, client: object = None) -> dict[str, Any]:
+def record(
+    *entries: object, client: object = None, harnesses: object = None
+) -> dict[str, Any]:
     out: dict[str, Any] = {"name": "h", "kind": "workstation", "reach": list(entries)}
     if client is not None:
         out["client"] = client
+    if harnesses is not None:
+        out["harnesses"] = harnesses
     return out
 
 
@@ -154,6 +158,22 @@ def test_bad_entries_and_a_bad_client_are_ignored() -> None:
     assert found.client == "hyperspace"
     assert reach.remote(record(hostile), None, ["ssh"], present) is None
     assert reach.remote(None, None, ["ssh"], present) is None
+
+
+def test_the_harnesses_come_from_the_record() -> None:
+    def harnesses(value: object) -> tuple[str, ...] | None:
+        found = reach.remote(record(LAPTOP, harnesses=value), None, ["ssh"], present)
+        assert found is not None
+        return found.harnesses
+
+    assert harnesses(["claude-code", "agy"]) == ("claude-code", "agy")
+    assert harnesses([]) == ()
+    # No value, or a bad one: the host did not say.
+    for bad in (None, "agy", ["agy", 1], ["-x"], ["agy; rm"]):
+        assert harnesses(bad) is None
+    override = HostOverride(reach=(Way(SSH, dest="laptop"),))
+    found = reach.remote(record(LAPTOP, harnesses=["agy"]), override, ["ssh"], present)
+    assert found is not None and found.harnesses == ("agy",)
 
 
 def test_the_local_configuration_replaces_each_field() -> None:
@@ -276,6 +296,15 @@ def test_the_command_of_a_new_session_has_the_workspace_as_one_argument() -> Non
     ]
     ssh = reach.new_argv(Way(SSH, dest="laptop"), "hyperspace", "/srv/$(x)", None)
     assert ssh[-1].endswith("""'--workspace=/srv/$(x)'"'"''""")
+
+
+def test_the_command_of_a_new_session_can_name_the_harness() -> None:
+    way = Way(KUBECTL, namespace="agents", pod="agent-1")
+    command = reach.new_argv(way, "hyperspace", "/srv/a", None, harness="agy")
+    assert command[-3:] == ["--new", "--harness=agy", "--workspace=/srv/a"]
+    for bad in ("-x", "agy x", "Agy", ""):
+        with pytest.raises(ValueError):
+            reach.new_argv(way, "hyperspace", "/srv/a", None, harness=bad)
 
 
 @pytest.mark.parametrize(

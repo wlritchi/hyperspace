@@ -50,7 +50,6 @@ These are parts of the final state. Later specs give them (see "Later parts").
 - An agy plugin for Hyperspace: hooks that set the status, give the brief and
   the notices, and close `done` sessions.
 - Idle stop of agy sessions.
-- A choice of harness in `hyperspace attach --new`.
 
 These are not parts of Hyperspace:
 
@@ -508,7 +507,8 @@ Each part is a separate spec and session:
    conversation (the `.db`, which changes in place, and `brain/<id>/`), and
    the restore of held agy sessions on a runner (`--resume-held`). This needs
    a spike.
-3. **Harness choice in attach.** `attach --new` with a harness.
+3. **Harness choice in attach.** `attach --new` with a harness: see the
+   [attach new harness spec](2026-12-11-attach-new-harness.md).
 
 ## Open questions
 

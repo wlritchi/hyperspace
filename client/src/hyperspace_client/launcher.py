@@ -28,7 +28,7 @@ import sys
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -746,16 +746,18 @@ def connect(
     retry: bool,
     sleep: Callable[[float], None] | None = None,
     advertised: tuple[str | None, list[Way]] | None = None,
+    harnesses: Sequence[str] | None = None,
 ) -> bool:
     """Register the host. Return True if the server supports liveness. With
     `retry`, wait and try again after a temporary error, for a host that
     starts before the server is available. `advertised` is the client path
-    and the ways to reach the host (`reach.advertised`)."""
+    and the ways to reach the host (`reach.advertised`), and `harnesses` the
+    harnesses that `attach --new` can start here."""
     client, ways = advertised if advertised is not None else (None, None)
     delay = START_RETRY
     while True:
         try:
-            register_host(ctx, client=client, reach=ways)
+            register_host(ctx, client=client, reach=ways, harnesses=harnesses)
             return ctx.api.has_capability(CAP_LIVENESS)
         except (ApiError, httpx.HTTPError, OSError) as exc:
             if not retry or not temporary(exc):

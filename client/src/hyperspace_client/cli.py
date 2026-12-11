@@ -250,7 +250,7 @@ def cmd_sync(args: argparse.Namespace, cfg: Config) -> int:
     ctx = _context(cfg, state)
     try:
         client, ways = reach.advertised(cfg.reach)
-        register_host(ctx, client=client, reach=ways)
+        register_host(ctx, client=client, reach=ways, harnesses=new_harnesses(cfg))
         if args.all:
             return _sweep(cfg, ctx, args.if_stale)
         if args.transcript is None:
@@ -1076,8 +1076,8 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     stalled_after = STALLED_AFTER * 60
     if args.new and args.session:
         raise Exit(1, "--new cannot have a session")
-    if not args.new and (args.host or args.workspace):
-        raise Exit(1, "--host and --workspace need --new")
+    if not args.new and (args.host or args.workspace or args.harness):
+        raise Exit(1, "--host, --workspace and --harness need --new")
     if args.new and args.no_remote and args.host not in (None, cfg.host):
         raise Exit(1, "--no-remote cannot start a session on a different host")
     try:
@@ -1139,14 +1139,17 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             kube_context=cfg.attach_kube_context,
             remotes=remotes,
             agy=agy,
+            harnesses=new_harnesses(cfg),
         )
         actions.launcher.drop_empty_jobs()
+        if agy is not None:
+            agy.settle_new(launcher.EMPTY_JOB_AGE)
         if args.new:
             if not attach.on_terminal():
                 raise Exit(2, "--new needs a terminal")
             # A workspace with no host is a workspace on this host.
             host = args.host or (cfg.host if args.workspace else None)
-            message, _ = actions.new(load, host, args.workspace)
+            message, _ = actions.new(load, host, args.workspace, args.harness)
             if message:
                 raise Exit(1, message)
             return 0
@@ -1494,7 +1497,10 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                 # A runner's main process must not stop when the server is
                 # not available for a short time at its start.
                 if not launcher.connect(
-                    ctx, retry=stay, advertised=reach.advertised(cfg.reach)
+                    ctx,
+                    retry=stay,
+                    advertised=reach.advertised(cfg.reach),
+                    harnesses=new_harnesses(cfg),
                 ):
                     log.warning("launcher: the server does not support liveness")
                     return 0
@@ -1542,6 +1548,23 @@ def _warn_removed(cfg: Config) -> None:
         "them" if len(cfg.removed_options) > 1 else "it",
         hint,
     )
+
+
+def new_harnesses(cfg: Config) -> list[str]:
+    """The harnesses that `attach --new` can start on this host: those that
+    the `harnesses` setting permits and whose program the host has (see the
+    attach new harness spec)."""
+    allowed = cfg.harnesses if cfg.harnesses is not None else list(HARNESSES)
+    out: list[str] = []
+    for h in HARNESSES:
+        if h not in allowed:
+            continue
+        if h == ClaudeCode.harness and shutil.which(cfg.claude_bin) is None:
+            continue
+        if h == AGY and agy_driver.unavailable(cfg.agy_bin) is not None:
+            continue
+        out.append(h)
+    return out
 
 
 def _launcher_harnesses(args: argparse.Namespace, cfg: Config, stay: bool) -> list[str]:
@@ -1635,7 +1658,10 @@ def _run_drivers(
     )
     try:
         if not launcher.connect(
-            ctx, retry=stay, advertised=reach.advertised(cfg.reach)
+            ctx,
+            retry=stay,
+            advertised=reach.advertised(cfg.reach),
+            harnesses=new_harnesses(cfg),
         ):
             log.warning("launcher: the server does not support liveness")
             return 0
@@ -1976,6 +2002,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--workspace",
         help="with --new: the absolute path of the session's directory on the "
         "host (default: ask)",
+    )
+    p.add_argument(
+        "--harness",
+        choices=HARNESSES,
+        help="with --new: the harness of the session (default: ask if the host "
+        "can start more than one)",
     )
     p.set_defaults(func=cmd_attach)
 
