@@ -335,7 +335,7 @@ def _sweep(cfg: Config, ctx: Context, if_stale: float | None) -> int:
             # The links must not stop the backup.
             log.warning("sweep: children: %s: %s", type(exc).__name__, exc)
     count = _sweep_sessions(cfg, ctx)
-    # This spec gives agy no hooks, so each sweep also syncs agy sessions.
+    # agy has no hooks that sync a session, so a sweep also syncs agy sessions.
     count += _sweep_sessions(cfg, _agy_context(cfg, ctx))
     if isinstance(ctx.adapter, ClaudeCode):
         refresh_states(ctx, ctx.adapter)

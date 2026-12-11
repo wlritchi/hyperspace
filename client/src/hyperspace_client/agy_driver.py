@@ -58,7 +58,8 @@ SOCKET_ENV = "HYPERSPACE_TMUX_SOCKET"
 # `$XDG_CONFIG_HOME/hyperspace/tmux.conf`. Ctrl+Z goes back to the attach
 # list, as from `claude attach` (A-2 in the attach spec).
 TMUX_CONF = "bind -n C-z detach-client\nset -g status off\n"
-# For the tmux fallback of the subspace agy plugin.
+# Read by the subspace agy plugin: with it, the plugin can use its tmux
+# fallback to deliver a message to the agy pane.
 NUDGE_ENV = "SUBSPACE_AGY_TMUX_NUDGE"
 # The longest wait for a new agy process to hold the presence lock.
 START_TIMEOUT = 120.0
@@ -340,7 +341,13 @@ class AgyDriver:
             sid = session.session_id
             if self._seen.get(sid) == stamp and sid not in (also or ()):
                 continue
-            if self.sync(session):
+            try:
+                synced = self.sync(session)
+            except (OSError, ValueError) as exc:
+                # A local error applies to this session only.
+                log.warning("%s: %s: %s", sid, type(exc).__name__, exc)
+                continue
+            if synced:
                 self._seen[sid] = stamp
                 count += 1
         return count
@@ -396,7 +403,7 @@ class AgyDriver:
         self.heartbeat([], wakes=False, launches=False, final=True)
 
     def tick(self) -> list[str]:
-        """Sync the changed sessions, send the heartbeat, resume the sessions
+        """Send the heartbeat, sync the changed sessions, resume the sessions
         that need a process, and act on launches. Return the live
         sessions."""
         found = self.live()
@@ -408,11 +415,13 @@ class AgyDriver:
         # The server skips a listed session that it does not have.
         live = list(found)
         try:
-            self.sync_changed(exited)
             wakes = self.acts_on_wakes()
             acts = self.stay and self.ctx.api.has_capability(CAP_LAUNCH)
             launches = acts and self.launches is True
+            # The heartbeat lists a new session from the tick after its first
+            # sync.
             self.heartbeat(live, wakes, launches)
+            self.sync_changed(exited)
             if self.resume_held or wakes:
                 self.resume_needed(found)
             if launches:
