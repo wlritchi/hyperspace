@@ -782,7 +782,8 @@ def fork(
         )
     event = ctx.api.fork(harness, session_id, branch, length)
     new_id = validate_session_id(event["session_id"])
-    # The sync of the new session uses the adapter of its harness.
+    # `ctx.adapter` can be the adapter of a different harness; the sync of
+    # the fork needs the adapter of the fork's harness.
     ctx = replace(ctx, adapter=adapter)
     # Copy every remote file, not only files discoverable on this host.
     # Upload from a private staging directory so a shared local plan cannot

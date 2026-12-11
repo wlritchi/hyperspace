@@ -407,6 +407,8 @@ def _varint(b: bytes, i: int) -> tuple[int, int]:
 
 
 def _enc_varint(n: int) -> bytes:
+    if n < 0:
+        raise ValueError("a varint cannot be negative")
     out = bytearray()
     while True:
         c = n & 0x7F
@@ -517,12 +519,9 @@ def set_workspace(snap: Snapshot, session_id: str, uri: str) -> bool:
 
 # --- Forks (R-13) ------------------------------------------------------------------
 #
-# agy's `/fork` copies the database under a new id. It gives the copy a new
-# `trajectory_meta` row (a new `trajectory_id`, and the new id as
-# `cascade_id`), writes the new id in field 6, a new time in field 2 and a new
-# UUID in field 3 of `trajectory_metadata_blob`, and adds a
-# `parent_references` row. `/rewind` also adds such a row, which names the
-# conversation itself (measured with agy 1.5.22).
+# agy's `/fork` copies the database under a new id. `fork` below makes the
+# same changes (R-13, measured with agy 1.5.22). `/rewind` also adds a
+# `parent_references` row, but that row names the conversation itself.
 
 _TRAJECTORY_TABLE = "trajectory_meta"
 _PARENTS_TABLE = "parent_references"
@@ -542,13 +541,13 @@ _UUID = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 
 
 def _vfield(num: int, value: int) -> bytes:
-    """A varint field. Proto3 does not write a field that has the value 0."""
+    """A varint field, or no bytes for 0: proto3 does not write a field that
+    has the value 0."""
     return _enc_varint(num << 3) + _enc_varint(value) if value else b""
 
 
 def parent_ids(rows: Iterable[tuple[Value, ...]]) -> list[str]:
-    """The conversation ids (field 6) of `parent_references` rows, given as
-    1-tuples of their `data` value. A row that does not parse is skipped."""
+    """The conversation ids (field 6) in `parent_references` rows."""
     out: list[str] = []
     for (data,) in rows:
         if not isinstance(data, bytes):
@@ -565,7 +564,7 @@ def parent_ids(rows: Iterable[tuple[Value, ...]]) -> list[str]:
 
 def read_parent_ids(path: Path) -> list[str]:
     """The conversation ids of the `parent_references` rows of a database,
-    in the order of their index. Raise `sqlite3.Error` if the database or
+    oldest first. Raise `sqlite3.Error` if the database or
     the table cannot be read."""
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=_TIMEOUT)
     try:
@@ -588,10 +587,12 @@ def forked_from(ids: list[str], session_id: str) -> str | None:
 
 
 def _int_keys(snap: Snapshot, table: str) -> list[int]:
+    """The keys of `table` that are indexes. The keys come from the server,
+    so a key that is not a non-negative integer is ignored."""
     keys: list[int] = []
     for t, key in snap.rows:
         value = json.loads(key) if t == table else None
-        if isinstance(value, int):
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             keys.append(value)
     return keys
 

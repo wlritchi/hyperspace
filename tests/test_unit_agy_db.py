@@ -270,6 +270,24 @@ def test_fork_refuses_an_unknown_layout(tmp_path: Path) -> None:
     assert not agy_db.fork(snap, SID, other)
 
 
+def test_fork_ignores_keys_that_are_not_indexes(tmp_path: Path) -> None:
+    """The row log comes from the server: a negative or boolean key does not
+    go into the protobuf of the new row."""
+    db = tmp_path / f"{SID}.db"
+    make_db(db, SID, None, steps=0)
+    snap = agy_db.read(db)
+    snap.rows[("steps", "-1")] = {"idx": -1}
+    snap.rows[("steps", "true")] = {"idx": 1}
+    snap.rows[("parent_references", "-5")] = {"idx": -5, "data": b""}
+    assert agy_db.fork(snap, SID, "f1ab4b11-2868-4837-96a7-0aad23e09f95")
+    reference = snap.rows[("parent_references", "0")]["data"]
+    assert isinstance(reference, bytes)
+    # No step index (field 2) for a database with no real step.
+    assert set(_fields(reference)) == {1, 3, 4, 5, 6}
+    with pytest.raises(ValueError, match="negative"):
+        agy_db._enc_varint(-1)  # pyright: ignore[reportPrivateUsage]
+
+
 def test_forked_from() -> None:
     other = "f1ab4b11-2868-4837-96a7-0aad23e09f95"
     assert agy_db.forked_from([], SID) is None

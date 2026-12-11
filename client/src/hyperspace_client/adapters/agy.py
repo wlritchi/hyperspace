@@ -536,7 +536,8 @@ class Agy:
         return meta
 
     def forked_from(self, session_id: str) -> str | None:
-        """The conversation that this conversation is a fork of (R-13)."""
+        """The source of a fork (R-13), or None if the conversation is not a
+        fork or its database cannot be read."""
         try:
             ids = agy_db.read_parent_ids(self.db_path(session_id))
         except sqlite3.Error:
@@ -681,7 +682,7 @@ class Agy:
 
     # --- Fork (R-13) ---------------------------------------------------------------
 
-    # The database must have the same branch as the log.
+    # The row log must come from the same branch as the log.
     branch_logs: tuple[str, ...] = (ROWS,)
 
     @staticmethod

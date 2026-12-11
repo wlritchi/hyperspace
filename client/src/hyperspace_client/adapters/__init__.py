@@ -146,8 +146,8 @@ class Restorer(Adapter, Protocol):
         """The command that resumes the session in its workspace."""
         ...
 
-    # The logs other than the main log that a fork takes from the branch of
-    # the main log. A fork takes each other log from its active branch.
+    # The logs that a fork takes from the same branch as the main log. A fork
+    # takes all other logs from their active generation.
     branch_logs: tuple[str, ...]
 
     def fork_log(self, rel_path: str, data: bytes, old_id: str, new_id: str) -> bytes:
