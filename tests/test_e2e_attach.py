@@ -563,15 +563,18 @@ class Screen:
     def __init__(self, *keys: int | str | Exception) -> None:
         self.keys = list(keys)
         self.lines: dict[int, str] = {}
+        # The attribute of each text that the screen got, by line.
+        self.attrs: dict[int, list[tuple[str, int]]] = {}
 
     def getmaxyx(self) -> tuple[int, int]:
         return 24, 120
 
     def erase(self) -> None:
         self.lines = {}
+        self.attrs = {}
 
     def clear(self) -> None:
-        self.lines = {}
+        self.erase()
 
     def refresh(self) -> None:
         pass
@@ -583,7 +586,9 @@ class Screen:
         pass
 
     def addnstr(self, y: int, x: int, text: str, n: int, attr: int = 0) -> None:
-        self.lines[y] = text[:n]
+        line = self.lines.get(y, "").ljust(x)
+        self.lines[y] = line[:x] + text[:n] + line[x + len(text[:n]) :]
+        self.attrs.setdefault(y, []).append((text[:n], attr))
 
     def getch(self) -> int:
         key = self.keys.pop(0)
@@ -708,6 +713,76 @@ def test_s_puts_the_time_of_the_last_message_before_the_status() -> None:
     assert "by last message" in screen.lines[0]
 
 
+PALETTE = {"blue": 1, "yellow": 2, "green": 4, "red": 8, "grey": 16}
+
+
+def test_each_status_has_its_colour() -> None:
+    assert attach.status_color("working") == "blue"
+    assert attach.status_color("waiting:message, wake pending") == "blue"
+    assert attach.status_color("working, unknown since 10:00") == "blue"
+    assert attach.status_color("ready:asked") == "yellow"
+    assert attach.status_color("ready") == "yellow"
+    assert attach.status_color("ready:idle") == "green"
+    assert attach.status_color("interrupted") == "red"
+    assert attach.status_color("stalled") == "red"
+    assert attach.status_color("done, not closed: a task runs") == "grey"
+    assert attach.status_color("-") is None
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_a_row_shows_the_id_status_title_note_tags_and_age() -> None:
+    running = status("working", last=1)
+    stopped = status("ready", "idle", last=2)
+    terminal = status("ready", "asked", last=3)
+    gone = status("working", live="stopped", last=4)
+    remote = summary({"state": "held", "host": "agent-1"})
+    remote["harness"] = "agy"
+    for s, title in (
+        (running, "Run"),
+        (stopped, "Stop"),
+        (terminal, "Term"),
+        (gone, "Gone"),
+        (remote, "Far"),
+    ):
+        s["metadata"]["title"] = title
+    stopped["state"]["status"]["note"] = "Done with the fix"  # pyright: ignore[reportTypedDictNotRequiredAccess]
+    local = {
+        running["session_id"]: LocalRun("running", "aaaa1111", 10),
+        stopped["session_id"]: LocalRun("stopped", "bbbb2222"),
+        terminal["session_id"]: LocalRun("terminal", None, 12),
+    }
+    found = rows([running, stopped, terminal, gone, remote], local, set(), "laptop")
+    p = picker(found, Recorder())
+    p.palette = PALETTE
+    screen = Screen(ord("q"))
+    p._main(screen)  # pyright: ignore[reportPrivateUsage]
+
+    def line(s: SessionSummary) -> tuple[str, list[int]]:
+        """The text of the row of `s`, and the attributes of its session id
+        and its status, with no reverse video."""
+        y = next(y for y, t in screen.lines.items() if s["session_id"][:8] in t)
+        attrs = [a & ~curses.A_REVERSE for _, a in screen.attrs[y]]
+        return screen.lines[y], attrs[1:4:2]
+
+    text, attrs = line(running)
+    assert text.startswith(f"  {running['session_id'][:8]}  working      Run  ")
+    assert len(text) == 119 and text.endswith("  0s")
+    assert attrs == [0, PALETTE["blue"]]
+    text, attrs = line(stopped)
+    assert "ready:idle   Stop  Done with the fix  " in text
+    assert attrs == [PALETTE["grey"], PALETTE["green"]]
+    text, attrs = line(terminal)
+    assert text.endswith("Term" + " " * 70 + " [in terminal]    0s")
+    assert attrs == [0, PALETTE["yellow"]]
+    text, attrs = line(gone)
+    assert "interrupted  Gone" in text
+    assert attrs == [PALETTE["grey"], PALETTE["red"]]
+    text, _ = line(remote)
+    assert text.endswith(" [agy] [agent-1]     -")
+    y = next(y for y, t in screen.lines.items() if "[agent-1]" in t)
+    assert ("[agent-1]", PALETTE["grey"]) in screen.attrs[y]
+
+
 @pytest.mark.usefixtures("no_terminal")
 def test_the_filter_keeps_the_rows_whose_title_matches() -> None:
     found = rows(
@@ -741,6 +816,7 @@ def test_the_filter_matches_the_place_the_note_and_the_id_prefix() -> None:
         return sorted(r.title for r in p.visible())
 
     assert titles("AGENT-1") == ["b"]
+    assert titles("user/project") == ["a", "b", "c"]
     assert titles("no local copy") == ["a", "c"]
     assert titles("ci run") == ["c"]
     assert titles("waiting") == ["c"]
@@ -927,13 +1003,13 @@ def test_a_way_that_the_user_selects_needs_a_new_confirmation(
 
 
 @pytest.mark.usefixtures("no_terminal")
-def test_the_list_shows_the_way_and_has_keys_for_the_steps_and_the_way() -> None:
+def test_the_list_shows_the_host_and_has_keys_for_the_steps_and_the_way() -> None:
     row = remote_row(title="far")
     recorder = Recorder()
     screen = Screen(ord("T"), ord("v"), ord("q"))
     picker([row], recorder)._main(screen)  # pyright: ignore[reportPrivateUsage]
     assert recorder.done == [f"steps {row.session_id}", f"via {row.session_id}"]
-    assert any("via ssh" in line for line in screen.lines.values())
+    assert any(line.endswith("[agent-1]     -") for line in screen.lines.values())
 
 
 def test_a_host_registers_its_ways_and_its_rows_get_them(

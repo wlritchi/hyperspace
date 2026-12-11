@@ -197,8 +197,9 @@ does now.
 
 The changes to the list of the attach spec:
 
-- A row of the group "Other hosts" shows the way, for example
-  `via ssh laptop.example.ts.net`, in place of the teleport steps.
+- A row of the group "Other hosts" shows its host as a tag. The tag is grey if
+  the client has no way to reach the host; Enter then shows the teleport
+  steps.
 - Enter on that row attaches remotely, after the confirmation (see
   "Confirmation").
 - `T` on the row shows the teleport steps and the steal (attach spec,

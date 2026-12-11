@@ -429,8 +429,8 @@ reason `idle` or `asked`) need the agy plugin (see "Later parts").
 
 ## Attach
 
-The list shows the harness of each session. Enter on an agy session of this
-host:
+The list shows the harness of each session that is not a Claude Code session
+as a tag, for example `[agy]`. Enter on an agy session of this host:
 
 - **Managed and live.** `tmux -L hyperspace attach -t agy-<id>`. The attach
   command runs with no `TMUX` variable, so that tmux attaches also when the

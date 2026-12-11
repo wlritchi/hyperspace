@@ -84,6 +84,20 @@ Local = tuple[Mapping[str, LocalRun], Collection[str]]
 _ESCAPES = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])"
 )
+# The colour of each status in the list, by status or by status and reason.
+# Blue: the agent works or waits for an event. Yellow: the agent needs the
+# user. A status that is not here has no colour.
+STATUS_COLORS = {
+    "working": "blue",
+    "waiting": "blue",
+    "ready": "yellow",
+    "ready:idle": "green",
+    "interrupted": "red",
+    "stalled": "red",
+    "done": "grey",
+}
+# The most characters of the status column.
+STATUS_WIDTH = 24
 
 
 @dataclass(frozen=True)
@@ -127,11 +141,6 @@ class Row:
         if self.holder is not None:
             label += f"; stale: {self.holder} holds the lease"
         return label
-
-    def where(self, cell: str) -> str:
-        """The place that the row shows. `cell` is the where cell of
-        `status_row`."""
-        return self.local_label() if self.group == HERE else cell
 
 
 def rows(
@@ -857,6 +866,8 @@ class Picker:
     clock: Callable[[], float] = time.monotonic
     # True while an action has the normal terminal.
     outside: bool = False
+    # The curses attribute of each colour name. None until curses starts.
+    palette: dict[str, int] | None = None
 
     def run(self) -> int:
         # Curses has a SIGTSTP handler only if the signal has none at the
@@ -888,13 +899,14 @@ class Picker:
         return ordered(found, self.cells, self.by_time)
 
     def _matches(self, r: Row, text: str) -> bool:
-        """`text` is the start of the session id, or is in the status, the
-        place, the title or the note. The age changes with time, so the filter
-        does not use it."""
+        """`text` is the start of the session id, or is in the harness, the
+        status, the host and workspace, the local state, the title or the
+        note. The age changes with time, so the filter does not use it."""
         if r.session_id.startswith(text):
             return True
         _, _, cells = self.cells(r.summary)
-        fields = (cells[1], r.where(cells[2]), r.title, cells[5])
+        local = r.local_label() if r.group == HERE else ""
+        fields = (r.harness, cells[1], cells[2], local, r.title, cells[5])
         return any(text in f.lower() for f in fields)
 
     def reload(self) -> None:
@@ -911,6 +923,8 @@ class Picker:
             pass
         curses.set_escdelay(25)
         scr.timeout(1000)
+        if self.palette is None:
+            self.palette = _palette()
         self.reload()
         while True:
             if self.clock() - self.loaded_at >= REFRESH:
@@ -1059,15 +1073,25 @@ class Picker:
     def _draw(self, scr: Any, shown: list[Row], current: Row | None) -> None:
         height, width = scr.getmaxyx()
         scr.erase()
-        lines: list[tuple[str, int, Row | None]] = []
+        lines: list[tuple[list[tuple[str, int]], int, Row | None]] = []
         group = None
+        # The status column has the same width for all rows, also when the
+        # filter hides some of them.
+        status_width = min(
+            STATUS_WIDTH,
+            max(
+                (len(_clean(self.cells(r.summary)[2][1])) for r in self.found),
+                default=0,
+            ),
+        )
         for r in shown:
             if r.group != group:
                 group = r.group
-                lines.append((GROUP_TITLES[group], curses.A_BOLD, None))
-            lines.append((self._line(r), 0, r))
+                lines.append(([(GROUP_TITLES[group], 0)], curses.A_BOLD, None))
+            lines.append((self._line(r, status_width, width), 0, r))
         if not shown:
-            lines.append(("no open sessions" if not self.text else "no match", 0, None))
+            empty = "no open sessions" if not self.text else "no match"
+            lines.append(([(empty, 0)], 0, None))
         body = max(1, height - 3)
         at = next((i for i, (_, _, r) in enumerate(lines) if r is current), 0)
         top = max(0, at - body + 1)
@@ -1076,33 +1100,117 @@ class Picker:
         if self.text:
             head += f" · filter: {self.text}"
         _put(scr, 0, 0, head, curses.A_DIM, width)
-        for y, (line, attr, r) in enumerate(lines[top : top + body], start=1):
+        for y, (segments, attr, r) in enumerate(lines[top : top + body], start=1):
             if r is not None and r is current:
                 attr |= curses.A_REVERSE
-            _put(scr, y, 0, line, attr, width)
+            x = 0
+            for text, color in segments:
+                _put(scr, y, x, text, attr | color, width)
+                x += len(text)
         _put(scr, height - 2, 0, self.status, curses.A_BOLD, width)
         _put(scr, height - 1, 0, FOOTER, curses.A_DIM, width)
         scr.refresh()
 
-    def _line(self, r: Row) -> str:
+    def _color(self, name: str | None) -> int:
+        palette = self.palette if self.palette is not None else {}
+        return palette.get(name, 0) if name is not None else 0
+
+    def _line(self, r: Row, status_width: int, width: int) -> list[tuple[str, int]]:
+        """The segments of a row, with their colours: the session id, the
+        status, the title and the note, then the tags and the age at the right
+        edge. The title and the note get the space that remains."""
         _, _, cells = self.cells(r.summary)
-        where = r.where(cells[2])
-        way = self.actions.way(r)
-        if way is not None:
-            where = f"{where} · via {way.via}"
-        return (
-            f"  {cells[0][:8]}  {r.harness[:11]:<11}  {cells[1][:24]:<24}  "
-            f"{where[:36]:<36}  {cells[3]:>5}  {cells[4]}  {cells[5]}"
-        )
+        # A local session that has no running job cannot attach at once.
+        no_job = r.group == HERE and (r.local is None or r.local.kind == "stopped")
+        label = _clean(cells[1])[:status_width]
+        left = [
+            ("  ", 0),
+            (cells[0][:8], self._color("grey") if no_job else 0),
+            ("  ", 0),
+            (label, self._color(status_color(label))),
+            (" " * (status_width - len(label) + 2), 0),
+        ]
+        right: list[tuple[str, int]] = []
+        for tag, color in self._tags(r):
+            right += [(" ", 0), (f"[{_clean(tag)}]", self._color(color))]
+        right.append((f"  {cells[3]:>4}", 0))
+        room = width - 1 - sum(len(t) for t, _ in left + right)
+        title = _clean(r.title)[: max(0, room)]
+        middle = [(title, 0)]
+        note = _clean(cells[5])
+        if note and room - len(title) > 2:
+            middle.append((f"  {note}"[: room - len(title)], self._color("grey")))
+        used = sum(len(t) for t, _ in middle)
+        middle.append((" " * max(0, room - used), 0))
+        return left + middle + right
+
+    def _tags(self, r: Row) -> list[tuple[str, str | None]]:
+        """The tags of a row, with their colour names."""
+        tags: list[tuple[str, str | None]] = []
+        if r.harness != CLAUDE_CODE:
+            tags.append((r.harness, None))
+        if r.action == CONFLICTED:
+            tags.append(("conflicted", "red"))
+        if r.action == TERMINAL:
+            tags.append(("in terminal", None))
+        if r.holder is not None and r.group == HERE:
+            tags.append((f"stale: {r.holder}", "red"))
+        elif r.holder is not None:
+            # Grey: Enter shows the teleport steps, not a remote attach.
+            reachable = self.actions.way(r) is not None
+            tags.append((r.holder, None if reachable else "grey"))
+        return tags
+
+
+def status_color(label: str) -> str | None:
+    """The colour name of a status label of `status_label`, or None."""
+    word = label.split(",", 1)[0]
+    status, _, rest = word.partition(":")
+    reason = rest.partition(":")[0]
+    return STATUS_COLORS.get(f"{status}:{reason}", STATUS_COLORS.get(status))
+
+
+def _palette() -> dict[str, int]:
+    """The curses attribute of each colour name. With no colours, only grey
+    has an attribute: dim."""
+    palette = {"grey": curses.A_DIM}
+    try:
+        if not curses.has_colors():
+            return palette
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            background = -1
+        except curses.error:
+            background = curses.COLOR_BLACK
+        colors = {
+            "blue": curses.COLOR_BLUE,
+            "yellow": curses.COLOR_YELLOW,
+            "green": curses.COLOR_GREEN,
+            "red": curses.COLOR_RED,
+        }
+        if curses.COLORS >= 16:
+            # Bright black.
+            colors["grey"] = 8
+        for pair, (name, color) in enumerate(colors.items(), start=1):
+            curses.init_pair(pair, color, background)
+            palette[name] = curses.color_pair(pair)
+    except curses.error:
+        pass
+    return palette
+
+
+def _clean(text: str) -> str:
+    """Text from the server on one line, with no escape sequences."""
+    return " ".join(printable(text).split("\n")).replace("\t", " ")
 
 
 def _put(scr: Any, y: int, x: int, text: str, attr: int, width: int) -> None:
     """Write one line of text that fits the screen. Text from the server can
     hold escape sequences and line breaks. Curses raises an error for a write
     to the last cell of the screen, after it writes the text."""
-    text = " ".join(printable(text).split("\n")).replace("\t", " ")
     try:
-        scr.addnstr(y, x, text, max(0, width - x - 1), attr)
+        scr.addnstr(y, x, _clean(text), max(0, width - x - 1), attr)
     except curses.error:
         pass
 
