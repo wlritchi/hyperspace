@@ -1,6 +1,6 @@
 # Hyperspace: Antigravity CLI (agy) sessions
 
-Status: draft. Date: 2026-12-11. This spec uses the terms of the
+Status: accepted. Date: 2026-12-11. This spec uses the terms of the
 [main spec](2026-10-12-hyperspace.md), the
 [status spec](2026-10-15-session-status.md), the
 [wake spec](2026-10-28-wake.md), the [launch spec](2026-11-10-launch.md), the
@@ -125,9 +125,12 @@ from the subspace spike with agy 1.5.28 on 2026-12-10. `<data>` is
   parses files, so the flavor is not in the protocol. Flavors: `claude-code`
   (of the harness `claude-code`) and `agy` (of the harness `agy`).
 
-Each harness has one flavor. Two harnesses can have the same flavor. The
-launcher has a driver for each harness, and the client gets the adapter of a
-session from the flavor of its harness.
+A harness can write more than one flavor, and two harnesses can write the same
+flavor. For example, a harness that gives its sessions to other harnesses can
+have the flavors of each of them. Today `claude-code` and `agy` each write one
+flavor, so the client gets the adapter of a session from its harness. A
+harness with more than one flavor needs a record of the flavor of each
+session; the spec that adds such a harness gives it.
 
 If a later harness writes files of the `claude-code` flavor, a move of a
 session to that harness changes its key. A later spec handles this, if such a
@@ -305,7 +308,8 @@ To resume a conversation, the driver:
    exits, if the pid holds the lock of a different id, or if 120 seconds go
    by, the resume failed. The driver stops the tmux session, logs the last
    lines of the pane, and handles the failure as a failed start of Claude
-   Code.
+   Code. A resume from `attach` does not wait: the user sees the pane at once,
+   and can answer a prompt of agy (for example the trust prompt, G-7).
 
 `<agy options>` comes from a new client setting `launcher_agy_args`
 (`HYPERSPACE_LAUNCHER_AGY_ARGS`), as `launcher_claude_args` gives the options
@@ -325,9 +329,9 @@ hold a presence lock. The inode of that lock gives the new conversation id
 session, and links the launch to it. The link sets the origin, as for Claude
 Code.
 
-If the pane shows the trust prompt (G-7), the driver does not answer it: trust
-is the user's decision. It stops the tmux session and fails the launch with
-the reason
+A launch has no person at the terminal. If the pane shows the trust prompt
+(G-7), the driver does not answer it: trust is the user's decision. It stops
+the tmux session and fails the launch with the reason
 `agy does not trust <workspace>; run agy there once and choose Yes`.
 
 ### Process count
