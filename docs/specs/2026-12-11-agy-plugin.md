@@ -290,9 +290,24 @@ reopen it.
 
 **The default idle time.** `agy_idle_stop_minutes` is 10 by default, and 0
 turns off the stops of `ready` and `waiting` sessions. The Claude Code value
-(65 minutes) comes from the one-hour prompt cache of Claude. The cache of agy
-is not known. The spike session "agy: prompt cache behavior (spike)" measures
-it, and its result sets the default before this spec is accepted.
+(65 minutes) comes from the one-hour prompt cache of Claude, which a new
+process loses. The cache of agy does not depend on the process (spike session
+df1fb029, 2026-12-11, agy 1.5.22 with Gemini 4 Neon):
+
+- Gemini 4 has only implicit caching. It is keyed by the content of the
+  prompt, and has no guaranteed lifetime (Google's documentation).
+- A resume in a new process (`agy --conversation <id>`) read the whole earlier
+  request from the cache, the same as a call in a process that continues
+  (probe).
+- Hits fall with the pause: in reports of Antigravity CLI calls, 98% after a
+  pause of less than a minute, 39% after 5 to 8 minutes, and 0% after 15
+  minutes. The probes agree. agy has no compaction before the context is
+  nearly full.
+
+Thus a stop costs no cache. The idle time only limits the cost of a restart:
+the start time of agy, and one more model call, because the subspace plugin
+asks the agent to run its connect command again. 10 minutes covers a quick
+answer of the user or a wake.
 
 ## Skills
 
@@ -432,6 +447,4 @@ These were not measured. The implementation checks them first.
 
 ## Open questions
 
-- The default of `agy_idle_stop_minutes`. 10 is a placeholder until the spike
-  "agy: prompt cache behavior (spike)" reports. This spec stays a draft until
-  then.
+None.
