@@ -19,16 +19,15 @@ TUI is one agy process. Thus the launcher cannot start agy as it starts
 `claude --bg`. It must give each agy process a terminal that continues when no
 person looks at it.
 
-The words of the main spec mix two things. "Harness" names the format of a
-transcript (the adapter reads it, and it is part of the session key) and the
-program that runs the session (the launcher starts it). For Claude Code they
-are the same. A different program can later run a transcript of the Claude
-Code format, and then they are not the same.
+The client gives one name, `claude-code`, to two things: the program that runs
+a session (the harness), and the format of its files (which the adapter
+parses). A different program can later write files in the Claude Code format,
+and then the two are not the same.
 
 ## Goals
 
-- Separate the format of a session (its flavor) from the program that runs it
-  (its harness). A launcher knows how to run one or more harnesses.
+- Record the format of a harness's files (its flavor) apart from the harness.
+  A launcher knows how to run one or more harnesses.
 - The launcher runs agy sessions as TUIs in a tmux server of its own, on
   workstations and on runners.
 - A wake for an agy session resumes it in tmux, as a wake for a Claude Code
@@ -112,25 +111,27 @@ from the subspace spike with agy 1.5.28 on 2026-12-10. `<data>` is
   sessions of a server can also write over the user's saved state.
 - **G-11. Exit.** `/quit` ends agy. A tmux session whose only pane exits ends.
 
-## Flavor and harness
+## Harness and flavor
 
-- **Flavor.** The format of a session's files, and the namespace of its id.
-  The adapter of a flavor reads the transcript. The session key is
-  `(account, flavor, session id)`. Flavors: `claude-code` and `agy`.
-- **Harness.** The program that runs a session. A harness runs one or more
-  flavors. The launcher has a driver for each harness. Harnesses:
-  `claude-code` runs the flavor `claude-code`, and `agy` runs the flavor
-  `agy`.
+- **Harness.** The program that runs a session. The harness makes the session
+  id, so the session key is `(account, harness, session id)`, as in the main
+  spec. Each value of `harness` in the protocol names a harness: the session
+  routes, the wake route (a wake resumes the session in its harness), the
+  launch routes (a launch starts a harness), and the heartbeat entries.
+  Harnesses: `claude-code` and `agy`.
+- **Flavor.** The format of the files of a harness. Only the client uses it:
+  it selects the adapter that parses the files (metadata, activity, `tail`,
+  the id changes of a fork, the file layout of a restore). The server never
+  parses files, so the flavor is not in the protocol. Flavors: `claude-code`
+  (of the harness `claude-code`) and `agy` (of the harness `agy`).
 
-The protocol keeps its names. The field `harness` and the route segment
-`{harness}` (`/v1/sessions/{harness}/…`, `/v1/wake/{harness}`,
-`/v1/launch/{harness}`) carry the flavor. A change of the name would break
-every client and the subspace webhook URL, and it would change no behavior.
-New code and new spec text use "flavor" for this value.
+Each harness has one flavor. Two harnesses can have the same flavor. The
+launcher has a driver for each harness, and the client gets the adapter of a
+session from the flavor of its harness.
 
-While each harness runs one flavor of the same name, a session does not record
-its harness. A later spec adds the harness to the session metadata when a
-second harness can run a flavor.
+If a later harness writes files of the `claude-code` flavor, a move of a
+session to that harness changes its key. A later spec handles this, if such a
+harness comes.
 
 ## Harness drivers in the launcher
 
@@ -138,7 +139,7 @@ The launcher has a driver for each harness. A driver:
 
 - tells if the host can run the harness (its availability),
 - gives its config directory (the launcher lock and the heartbeat source),
-- lists the live sessions of its flavors on this host,
+- lists the live sessions of its harness on this host,
 - resumes a session with an optional first prompt,
 - starts a launch,
 - gives the attach command for a session.
@@ -179,21 +180,23 @@ On a runner, `<data>` must be on the persistent volume. This spec gives no
 restore of agy sessions. Thus, if `<data>` does not persist, a runner loses
 its agy conversations when the pod restarts.
 
-### The `flavors` heartbeat field
+### The `harnesses` heartbeat field
 
-A heartbeat gets an optional field `flavors`: the flavors that the launcher of
-this source can start. The server keeps it with the source's heartbeat. If it
-is absent (an older client), the value is `["claude-code"]`. A new capability
-`heartbeat-flavors` tells the client that the server uses the field.
+A heartbeat gets an optional field `harnesses`: the harnesses that the
+launcher of this source can start. The server keeps it with the source's
+heartbeat. If it is absent (an older client), the value is `["claude-code"]`.
+A new capability `heartbeat-harnesses` tells the client that the server uses
+the field.
 
 The server uses it for the verdicts:
 
 - A wake gives `waking` only if a source of the lease host acts on wakes and
-  its `flavors` has the flavor of the session. Else `queued`. Today any source
-  that acts on wakes gives `waking`, also for a flavor that it cannot start.
+  its `harnesses` has the harness of the session. Else `queued`. Today any
+  source that acts on wakes gives `waking`, also for a harness that it cannot
+  start.
 - A launch gives `starting` only if a source of the host acts on launches and
-  its `flavors` has the flavor of the launch. Else `queued`.
-- A launcher lists pending launches and wakes only for the flavors of its
+  its `harnesses` has the harness of the launch. Else `queued`.
+- A launcher lists pending launches and wakes only for the harnesses of its
   drivers (the `harness=` filter of the lists).
 
 ## The agy adapter
@@ -311,7 +314,7 @@ of Claude Code.
 ### Launch
 
 `hyperspace launch` gets the option `--harness <name>` (default
-`claude-code`). The request goes to `POST /v1/launch/<flavor>`.
+`claude-code`). The request goes to `POST /v1/launch/<harness>`.
 
 The driver starts the launch in a tmux session `launch-<launch id>`, in the
 launch's workspace, with
@@ -344,7 +347,7 @@ driver cannot tell an idle TUI from a TUI where a person types. The agy plugin
 The status of an agy session changes when:
 
 - the agent runs `hyperspace status` or `hyperspace done`. The CLI finds the
-  current session from `ANTIGRAVITY_CONVERSATION_ID` (G-6), with the flavor
+  current session from `ANTIGRAVITY_CONVERSATION_ID` (G-6), with the harness
   `agy`, when `CLAUDE_CODE_SESSION_ID` is absent;
 - a person runs them for the session;
 - a wake reopens a `done` session, as for Claude Code.
@@ -354,7 +357,7 @@ reason `idle` or `asked`) need the agy plugin (see "Later parts").
 
 ## Attach
 
-The list shows agy sessions with the flavor. Enter on an agy session of this
+The list shows the harness of each session. Enter on an agy session of this
 host:
 
 - **Managed and live.** `tmux -L hyperspace attach -t agy-<id>`. The attach
@@ -367,7 +370,7 @@ host:
 - **Not live.** The driver resumes the session with no prompt, then attaches.
 
 Remote attach does not change: it runs `hyperspace attach --no-remote <sid>`
-on the other host, and that host's client finds the flavor of the session.
+on the other host, and that host's client finds the harness of the session.
 
 ## The wake contract with subspace
 
@@ -392,7 +395,7 @@ Points that subspace must know:
   live (a process holds its presence lock), also for a process in a terminal
   of the user.
 - The verdict is `waking` only if a launcher on the lease host has the `agy`
-  driver (see "The `flavors` heartbeat field").
+  driver (see "The `harnesses` heartbeat field").
 
 ## Security
 
@@ -409,7 +412,7 @@ Points that subspace must know:
 
 - Unit: the agy adapter on fixture logs (metadata, activity, tail, a partial
   last line); `/proc/locks` parsing with fixture text; the availability check;
-  the `flavors` field and the wake and launch verdicts on the server.
+  the `harnesses` field and the wake and launch verdicts on the server.
 - End to end, with a real tmux on a test socket and a fake `agy` script that
   takes the `flock` of a presence file in a temporary `<data>` and writes a
   log: resume for a wake, launch with the id from the lock, the refusal when a
@@ -428,14 +431,10 @@ Each part is a separate spec and session:
    conversation (the `.db`, which changes in place, and `brain/<id>/`), and
    the restore of held agy sessions on a runner (`--resume-held`). This needs
    a spike.
-3. **Harness choice in attach and launch.** `attach --new` with a harness, and
-   the harness in the session metadata when more than one harness runs a
-   flavor.
+3. **Harness choice in attach.** `attach --new` with a harness.
 
 ## Open questions
 
 - Is `hyperspace` a good name for the tmux socket, and `agy-<id>` for the
-  sessions? Names with the flavor let the same server hold the TUIs of a later
-  harness.
-- Should the launcher with `--stay` run the `agy` driver by default, or only
-  when `harnesses` names it?
+  sessions? Names with the harness let the same server hold the TUIs of a
+  later harness.
