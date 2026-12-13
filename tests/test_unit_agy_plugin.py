@@ -167,7 +167,7 @@ def test_hooks_json() -> None:
 
 
 def test_shared_skills_are_links_to_the_claude_code_plugin() -> None:
-    for name in ("followups", "session-overview", "session-status"):
+    for name in ("followups", "projects", "session-overview", "session-status"):
         link = PLUGIN / "skills" / name
         assert link.is_symlink()
         assert link.resolve() == (SHARED / name).resolve()
