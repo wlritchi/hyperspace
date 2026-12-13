@@ -1,0 +1,198 @@
+# vim: filetype=python
+"""The tree of projects in the attach list (see "The attach list" in the
+projects spec): the root row, the indent, the markers, the summary of a
+collapsed row, the keys, the expanded rows in the state, the flat filter,
+and the project question of `n`."""
+
+from __future__ import annotations
+
+import curses
+from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from hyperspace_client import attach
+from hyperspace_client.attach import Picker, rows
+from hyperspace_client.cli import status_row
+from hyperspace_client.state import State
+from hyperspace_protocol import SessionSummary
+from test_e2e_attach import H, Recorder, Screen, summary
+
+
+@pytest.fixture
+def no_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("curs_set", "set_escdelay", "endwin"):
+        monkeypatch.setattr(curses, name, lambda *_: None)
+
+
+@pytest.fixture
+def state(tmp_path: Path) -> Iterator[State]:
+    s = State(tmp_path / "state")
+    yield s
+    s.close()
+
+
+def session(
+    title: str,
+    status: str = "working",
+    reason: str | None = None,
+    under: SessionSummary | None = None,
+    root: bool = False,
+    last: int = 0,
+) -> SessionSummary:
+    s = summary({"state": "held", "host": "laptop"}, title=title)
+    event: dict[str, Any] = {"seq": 1, "status": status}
+    if reason is not None:
+        event["reason"] = reason
+    st: Any = s["state"]
+    st["status"] = event
+    st["liveness"] = {
+        "state": "live",
+        "host": "laptop",
+        "since": "2026-11-29T10:00:00Z",
+    }
+    st["last_append"] = f"2026-11-29T10:{last:02d}:00Z"
+    st["project"] = {"project": "root", "rule": "default", "seq": 0}
+    if root:
+        st["project"]["root"] = True
+    st["shown_under"] = (
+        None
+        if under is None
+        else {
+            "harness": H,
+            "session_id": under["session_id"],
+            "title": under["metadata"]["title"],
+        }
+    )
+    return s
+
+
+def picker(found: list[SessionSummary], state: State) -> tuple[Picker, Recorder]:
+    recorder = Recorder()
+    recorder.ctx = SimpleNamespace(state=state, host="laptop")  # type: ignore[attr-defined]
+    listed = rows(found, {}, set(), "laptop")
+    p = Picker(
+        lambda: listed,
+        recorder,  # pyright: ignore[reportArgumentType]
+        # A fixed time: the rows do not become stalled.
+        lambda s: status_row(s, 1_800_000_000.0, 1e12),
+        lambda sid: sid,
+        tree_mode=True,
+    )
+    p.reload()
+    return p, recorder
+
+
+def tree() -> dict[str, SessionSummary]:
+    root = session("root work", status="done", root=True)
+    p = session("a project", under=root, last=1)
+    t1 = session("task one", status="ready", reason="asked", under=p, last=2)
+    t2 = session("task two", under=p, last=3)
+    t3 = session("deep task", status="ready", under=t2, last=4)
+    alone = session("alone", status="ready", reason="idle", last=5)
+    return {"root": root, "p": p, "t1": t1, "t2": t2, "t3": t3, "alone": alone}
+
+
+def titles(p: Picker) -> list[str]:
+    return [r.title for r in p.visible()]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_rows_are_collapsed_under_the_root_row(state: State) -> None:
+    s = tree()
+    p, _ = picker(list(s.values()), state)
+    assert titles(p) == ["root work", "a project", "alone"]
+    screen = Screen(-1, ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    text = list(screen.lines.values())
+    assert not any("This host" in line for line in text)
+    root_line = next(line for line in text if "root work" in line)
+    project_line = next(line for line in text if "a project" in line)
+    assert "▸" not in root_line
+    # The summary counts all sessions under the row, at each depth, and the
+    # statuses that need the user.
+    assert "▸ a project" in project_line
+    assert " 3 · " in project_line
+    assert project_line.rstrip().split("  ")[-2].strip() == "3 · 2 ready"
+    assert "→ ← expand" in text[-1]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_the_keys_expand_and_collapse(state: State) -> None:
+    s = tree()
+    p, _ = picker(list(s.values()), state)
+    p.selected = s["p"]["session_id"]
+    screen = Screen(curses.KEY_RIGHT, ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    assert titles(p) == ["root work", "a project", "task one", "task two", "alone"]
+    line = next(x for x in screen.lines.values() if "task two" in x)
+    assert "  ▸ task two" in line
+    # The state keeps the expanded rows for the next run.
+    again, _ = picker(list(s.values()), state)
+    assert titles(again) == titles(p)
+    # ← on a row with no sessions under it selects its project's row; ←
+    # on an expanded row collapses it.
+    p.selected = s["t1"]["session_id"]
+    p._toggle(p._current(p.visible()), curses.KEY_LEFT)  # pyright: ignore[reportPrivateUsage]
+    assert p.selected == s["p"]["session_id"]
+    p._toggle(p._current(p.visible()), ord("h"))  # pyright: ignore[reportPrivateUsage]
+    assert titles(p) == ["root work", "a project", "alone"]
+    # ← on a session under the root session selects the root row.
+    p._toggle(p._current(p.visible()), ord("h"))  # pyright: ignore[reportPrivateUsage]
+    assert p.selected == s["root"]["session_id"]
+    p._expand_all()  # pyright: ignore[reportPrivateUsage]
+    assert titles(p) == [
+        "root work",
+        "a project",
+        "task one",
+        "task two",
+        "deep task",
+        "alone",
+    ]
+    p._expand_all()  # pyright: ignore[reportPrivateUsage]
+    assert titles(p) == ["root work", "a project", "alone"]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_the_filter_gives_a_flat_list_with_the_path(state: State) -> None:
+    s = tree()
+    p, _ = picker(list(s.values()), state)
+    p.text = "task"
+    assert titles(p) == ["task one", "task two", "deep task"]
+    screen = Screen(-1, ord("q"))
+    p.text = "deep"
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    line = next(x for x in screen.lines.values() if "deep task" in x)
+    assert "a project › task two › deep task" in line
+    grey = attach.Picker._color(p, "grey")  # pyright: ignore[reportPrivateUsage]
+    attrs = next(a for y, a in screen.attrs.items() if "deep task" in screen.lines[y])
+    assert any(t == "a project › task two › " and attr & grey for t, attr in attrs)
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_n_offers_the_projects(state: State) -> None:
+    s = tree()
+    p, recorder = picker(list(s.values()), state)
+    p.selected = s["p"]["session_id"]
+    screen = Screen(curses.KEY_RIGHT, curses.KEY_DOWN, ord("n"), ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    choices: list[Any] = recorder.project_choices  # type: ignore[attr-defined]
+    assert [(c.value, c.note) for c in choices] == [
+        (s["p"]["session_id"], "a project"),
+        (s["t1"]["session_id"], "task one"),
+        ("root", "the root session"),
+    ]
+    p.selected = s["root"]["session_id"]
+    choices = p._project_choices(p._current(p.visible()))  # pyright: ignore[reportPrivateUsage]
+    assert [c.value for c in choices] == ["root"]
+
+
+def test_a_server_without_projects_keeps_the_groups(state: State) -> None:
+    s = tree()
+    p, _ = picker(list(s.values()), state)
+    p.tree_mode = False
+    assert {r.group for r in p.visible()} == {"here"}
+    assert len(p.visible()) == 6

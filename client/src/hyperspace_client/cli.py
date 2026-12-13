@@ -1276,10 +1276,11 @@ def _print_project(api: Api, harness: str, sid: str, as_json: bool) -> None:
     event = info.get("event")
     if event is not None:
         print(f"          {_project_event_line(event)}")
-    print(f"shown     under {projects.ref_label(state.get('shown_under'))}")
+    shown = projects.ref_label(state.get("shown_under"))
+    print(printable(f"shown     under {shown}"))
     via = state.get("via")
     if via is not None:
-        print(f"via       {projects.ref_label(via)} ({via['session_id']})")
+        print(printable(f"via       {projects.ref_label(via)} ({via['session_id']})"))
     path = _path_up(api, state)
     if path:
         print(printable(f"path      {' > '.join(path)}"))
@@ -1427,7 +1428,7 @@ def cmd_root(args: argparse.Namespace, cfg: Config) -> int:
             by = f"{source['kind']} on {source['host']}"
             if "session_id" in source:
                 by += f" (session {source['session_id']})"
-            print(f"set by {by}, {event['received'][:16]}")
+            print(printable(f"set by {by}, {event['received'][:16]}"))
     return 0
 
 
@@ -1493,8 +1494,8 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     stalled_after = STALLED_AFTER * 60
     if args.new and args.session:
         raise Exit(1, "--new cannot have a session")
-    if not args.new and (args.host or args.workspace or args.harness):
-        raise Exit(1, "--host, --workspace and --harness need --new")
+    if not args.new and (args.host or args.workspace or args.harness or args.project):
+        raise Exit(1, "--host, --workspace, --harness and --project need --new")
     if args.new and args.no_remote and args.host not in (None, cfg.host):
         raise Exit(1, "--no-remote cannot start a session on a different host")
     try:
@@ -1508,8 +1509,18 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         ):
             filters["top_level"] = "1"
 
+        tree_mode = ctx.api.has_capability(CAP_PROJECTS)
+
         def sessions() -> list[SessionSummary]:
-            return list(ctx.api.all_sessions(None, **filters))
+            if not tree_mode:
+                return list(ctx.api.all_sessions(None, **filters))
+            found, root = ctx.api.sessions_and_root(None, **filters)
+            # The root row shows also when the root session is `done`.
+            if root is not None and not any(
+                s["session_id"] == root["session_id"] for s in found
+            ):
+                found.insert(0, root)
+            return found
 
         def remotes() -> dict[str, reach.Remote]:
             if args.no_remote:
@@ -1566,10 +1577,16 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
                 raise Exit(2, "--new needs a terminal")
             # A workspace with no host is a workspace on this host.
             host = args.host or (cfg.host if args.workspace else None)
-            message, _ = actions.new(load, host, args.workspace, args.harness)
+            project = args.project
+            if project is not None and project != ROOT:
+                require_projects(ctx.api)
+                project = resolve_session(ctx.api, project)[1]
+            message, _ = actions.new(load, host, args.workspace, args.harness, project)
             if message:
                 raise Exit(1, message)
             return 0
+        if args.session == ROOT:
+            args.session = resolve_session(ctx.api, ROOT)[1]
         if args.session:
             found = [r for r in load() if r.session_id.startswith(args.session)]
             if not found:
@@ -1590,7 +1607,9 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             except Exit as exc:
                 return exc.message
 
-        return attach.Picker(load, actions, cells, last_turns).run()
+        return attach.Picker(
+            load, actions, cells, last_turns, tree_mode=tree_mode
+        ).run()
     finally:
         ctx.api.close()
         state.close()
@@ -2490,6 +2509,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=HARNESSES,
         help="with --new: the harness of the session (default: ask if the host "
         "can start more than one)",
+    )
+    p.add_argument(
+        "--project",
+        metavar="PROJECT",
+        help="with --new: the project of the session: a session id, a prefix, "
+        "or root (default: root)",
     )
     p.set_defaults(func=cmd_attach)
 

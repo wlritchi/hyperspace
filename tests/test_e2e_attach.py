@@ -633,8 +633,11 @@ class Recorder:
         self.done.append(f"via {row.session_id}")
         return None
 
-    def new(self, found: Callable[[], list[Row]]) -> tuple[str | None, str | None]:
+    def new(
+        self, found: Callable[[], list[Row]], project_choices: object = ()
+    ) -> tuple[str | None, str | None]:
         self.done.append("new")
+        self.project_choices = project_choices
         return None, self.new_sid
 
 
@@ -1619,3 +1622,43 @@ def test_the_host_record_has_the_harnesses(ctx: Context) -> None:
     register_host(ctx, force=True, harnesses=BOTH)
     [record] = [h for h in ctx.api.hosts() if h["name"] == "laptop"]
     assert record.get("harnesses") == list(BOTH)
+
+
+@needs_proc
+def test_a_new_session_gets_the_project_that_the_user_selects(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    term = Terminal()
+    a, bg, _ = new_actions(ctx, fake, term, tmp_path)
+
+    def attach_and_type(argv: list[str], cwd: str) -> int:
+        conversation(fake, bg.sid)
+        return 0
+
+    asked: list[Question] = []
+
+    def pick(question: Question) -> str:
+        asked.append(question)
+        return question.choices[1].value
+
+    a.run = attach_and_type
+    a.choose = pick
+    choices = [attach.Choice("p1", "a project"), attach.Choice("p2", "a task")]
+    assert a.new(list, ctx.host, str(workspace), project_choices=choices) == (
+        None,
+        bg.sid,
+    )
+    assert [q.title for q in asked] == ["project of the new session"]
+    # The sync of the new session writes the project.
+    saved = ctx.state.get(f"launch_project:claude-code:{bg.sid}")
+    assert saved is not None and json.loads(saved)["project"] == "p2"
+
+
+def test_the_command_of_a_new_session_can_name_the_project() -> None:
+    way = Way(SSH, dest="laptop")
+    command = reach.new_argv(way, "hyperspace", "/srv/a", None, project="p1")
+    assert command[-1].endswith("--workspace=/srv/a --project=p1'")
+    with pytest.raises(ValueError):
+        reach.new_argv(way, "hyperspace", "/srv/a", None, project="a b")
