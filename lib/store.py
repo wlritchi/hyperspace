@@ -622,30 +622,37 @@ _WAKE_PENDING = """(
 
 
 # 1 if the `continued-in` link of the session `s` can count (see
-# `Store._graph`): the session has no link, the target does not exist, or the
-# host of the latest metadata of `s` holds the lease of the target, has a
-# placement of it, or wrote metadata of it. Only the sessions with a link run
-# the subqueries.
+# `Store._graph`): the session has no link, or the host of the latest
+# metadata of `s` holds the lease of each session with the target id, has a
+# placement of it, or wrote metadata of it. With no such session, the link
+# counts. Each session with the id must pass, so that a session of a
+# different harness with the same id does not give access. Only the sessions
+# with a link run the subqueries.
 _CONTINUED_OK = """(
     s.continued_in IS NULL
     OR NOT EXISTS (
         SELECT 1 FROM sessions t
         WHERE t.account = s.account AND t.session_id = s.continued_in
-    )
-    OR EXISTS (
-        SELECT 1 FROM sessions t,
-            (SELECT m.host FROM metadata_events m WHERE m.session = s.id
-             ORDER BY m.id DESC LIMIT 1) AS a
-        WHERE t.account = s.account AND t.session_id = s.continued_in
-        AND (
-            (t.lease_state = 'held' AND t.lease_host = a.host)
+        AND NOT (
+            -- `IS`, not `=`: with no lease, `=` gives NULL, and `NOT NULL`
+            -- would not keep the row.
+            (t.lease_state IS 'held' AND t.lease_host IS COALESCE((
+                SELECT m.host FROM metadata_events m
+                WHERE m.session = s.id ORDER BY m.id DESC LIMIT 1
+            ), ''))
             OR EXISTS (
                 SELECT 1 FROM placements p
-                WHERE p.session = t.id AND p.host = a.host
+                WHERE p.session = t.id AND p.host = (
+                    SELECT m.host FROM metadata_events m
+                    WHERE m.session = s.id ORDER BY m.id DESC LIMIT 1
+                )
             )
             OR EXISTS (
                 SELECT 1 FROM metadata_events m2
-                WHERE m2.session = t.id AND m2.host = a.host
+                WHERE m2.session = t.id AND m2.host = (
+                    SELECT m.host FROM metadata_events m
+                    WHERE m.session = s.id ORDER BY m.id DESC LIMIT 1
+                )
             )
         )
     )

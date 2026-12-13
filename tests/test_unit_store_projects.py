@@ -511,3 +511,14 @@ def test_a_continued_in_link_counts_only_from_a_host_that_knows_the_target(
     move(store, "own", "p")
     assert state(store, "victim")["project"]["rule"] == "continued"
     assert shown(store, "victim") == "p"
+
+
+def test_a_continued_in_target_of_two_harnesses_needs_both(store: Store) -> None:
+    make(store, "p")
+    make(store, "victim")
+    # The host makes its own session with the id of the target, in a
+    # different harness.
+    store.add_metadata(SessionKey(ACCOUNT, "agy", "victim"), AGENT, {"title": "x"})
+    make(store, "claim", AGENT, links={"continued_in": "victim"})
+    move(store, "claim", "p", host="laptop")
+    assert state(store, "victim")["project"]["rule"] == "default"
