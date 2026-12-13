@@ -6,7 +6,7 @@ client. See "Plugin" in the spec.
 
 | Event                      | Action                                        |
 | -------------------------- | --------------------------------------------- |
-| SessionStart               | Print the session brief and the notices (no network); start a checkpoint, the launcher if it does not run, and a sweep at most once an hour; at a start or resume, these can read the keyring, and the timer records go away |
+| SessionStart               | Print the session brief and the notices (no network, except one state read with a 2-second limit when the saved project summary is older than 10 minutes); start a checkpoint, the launcher if it does not run, and a sweep at most once an hour; at a start or resume, these can read the keyring, and the timer records go away |
 | UserPromptSubmit           | Start a checkpoint; at the first prompt after a resume, print a block decision if the session lives elsewhere |
 | PostToolUse                | Start a checkpoint; record a cron or a scheduled wakeup that the tool made or removed |
 | Stop                       | Start a checkpoint; remove the records of the timers that are gone |
@@ -38,7 +38,7 @@ from typing import Any
 
 import httpx
 
-from hyperspace_client import backfill, launcher
+from hyperspace_client import backfill, launcher, projects
 from hyperspace_client.adapters import LocalSession
 from hyperspace_client.adapters.claude_code import (
     ClaudeCode,
@@ -222,7 +222,11 @@ def _brief(
     workspace = cwd or state.session(session.harness, session.session_id).workspace
     if workspace and cfg.excludes(workspace):
         return ""
-    return adapter.session_brief(session.session_id)
+    brief = adapter.session_brief(session.session_id)
+    line = projects.project_brief(
+        cfg, state, session.harness, session.session_id, "Load"
+    )
+    return f"{brief}\n{line}" if line else brief
 
 
 def _resolve(

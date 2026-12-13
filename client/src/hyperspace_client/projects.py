@@ -5,11 +5,15 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
+
 from hyperspace_client.api import Api, ApiError, NotFound, ProjectConflict
+from hyperspace_client.config import Config, ConfigError
 from hyperspace_client.state import State
 from hyperspace_protocol import (
     ProjectRef,
@@ -158,8 +162,6 @@ def build(
     level."""
     if root is not None:
         sessions = [s for s in sessions if s["session_id"] != root["session_id"]]
-        # The root row from the list has the same fields as the root entry,
-        # and the root entry also comes for a root that is `done`.
     ids: Collection[str] = {s["session_id"] for s in sessions}
     root_id = root["session_id"] if root is not None else None
     tree = Tree(root)
@@ -172,11 +174,102 @@ def build(
     # A cycle of shown projects cannot come from the server, but a list
     # that two pages read at different times can have one. Its sessions go
     # to the top level.
-    reachable = {sid for _, s in tree.rows() for sid in [s["session_id"]]}
-    for project in list(tree.under):
-        for s in tree.under[project]:
-            if s["session_id"] not in reachable:
-                tree.top.append(s)
-                reachable.add(s["session_id"])
-        tree.under[project] = [s for s in tree.under[project] if s not in tree.top]
+    reachable = {s["session_id"] for _, s in tree.rows()}
+    for project, rows in tree.under.items():
+        lost = [s for s in rows if s["session_id"] not in reachable]
+        tree.top.extend(lost)
+        reachable.update(s["session_id"] for s in lost)
+        tree.under[project] = [s for s in rows if s not in lost]
     return tree
+
+
+# --- The brief ---------------------------------------------------------------------
+
+# The state key of the project summary of a session: the time, the number of
+# open sessions under it, and whether it is the root session.
+_SUMMARY = "project_summary:{}:{}"
+# A saved summary that is older than this is not used for the brief.
+SUMMARY_AGE = 600.0
+# The time limit of the state read for the brief.
+BRIEF_TIMEOUT = 2.0
+
+
+def remember(state: State, harness: str, sid: str, body: SessionStateBody) -> None:
+    """Save the project summary of a state body from a server with
+    `projects`."""
+    if "under" not in body:
+        return
+    saved = {"at": time.time(), "under": body["under"], "root": is_root(body)}
+    state.put(_SUMMARY.format(harness, sid), json.dumps(saved))
+
+
+def summary(
+    state: State,
+    harness: str,
+    sid: str,
+    fetch: Callable[[], SessionStateBody | None],
+) -> tuple[int, bool] | None:
+    """The number of open sessions under a session, and whether it is the
+    root session: from the saved summary if it is newer than
+    `SUMMARY_AGE`, else from one state read (`fetch`). None if neither
+    tells."""
+    saved = state.get(_SUMMARY.format(harness, sid))
+    found: dict[str, Any] | None = None
+    if saved:
+        try:
+            found = json.loads(saved)
+        except ValueError:
+            found = None
+    if found is None or time.time() - float(found.get("at", 0)) > SUMMARY_AGE:
+        body = fetch()
+        if body is None or "under" not in body:
+            return None
+        remember(state, harness, sid, body)
+        return body["under"], is_root(body)
+    return int(found.get("under", 0)), bool(found.get("root"))
+
+
+def brief_line(under: int, root: bool, verb: str = "Load") -> str:
+    """The line of the session brief for the root session or a session with
+    open sessions under it, else "" (see "Agent guidance" in the projects
+    spec). `verb` is the word of the harness for the use of a skill."""
+    if not root and not under:
+        return ""
+    noun = "session" if under == 1 else "sessions"
+    what = f"This session is the project of {under} open {noun}"
+    if root:
+        what += " (the root session: of all sessions with no other project)"
+    return (
+        f"- {what}. {verb} the skill hyperspace:projects before you change, "
+        "report on, or mark done this work."
+    )
+
+
+def fetch_state(
+    url: str, token: str, harness: str, sid: str
+) -> SessionStateBody | None:
+    """One read of the state of a session with a short time limit, for a
+    hook. None if the server cannot be reached or does not answer."""
+    api = Api(url, token, timeout=BRIEF_TIMEOUT, list_timeout=BRIEF_TIMEOUT)
+    try:
+        return api.state(harness, sid)
+    except (ApiError, httpx.HTTPError) as exc:
+        log.info("%s: no project summary: %s", sid, exc)
+        return None
+    finally:
+        api.close()
+
+
+def project_brief(cfg: Config, state: State, harness: str, sid: str, verb: str) -> str:
+    """The project line of the brief of a session, or "" (`brief_line`)."""
+
+    def fetch() -> SessionStateBody | None:
+        try:
+            url, token = cfg.require_server()
+        except ConfigError as exc:
+            log.info("%s: no project summary: %s", sid, exc)
+            return None
+        return fetch_state(url, token, harness, sid)
+
+    found = summary(state, harness, sid, fetch)
+    return brief_line(*found, verb=verb) if found is not None else ""
