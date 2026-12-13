@@ -18,10 +18,11 @@ import signal
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -66,8 +67,19 @@ BRING_HERE = "bring"
 REMOTE = "remote"
 CONFLICTED = "conflicted"
 
-# Seconds between two reads of the server's list.
+# Seconds between the starts of two reads of the list.
 REFRESH = 10.0
+# A read of the list that takes longer than this many seconds shows
+# `REFRESHING` in the status line.
+SLOW_LOAD = 1.0
+# The wait for a key, in milliseconds. While a read of the list runs, the
+# wait is short, so that its rows show soon after the read ends.
+TICK = 1000
+LOADING_TICK = 100
+REFRESHING = "refreshing…"
+# The state key of the last list from the server, for each server identity
+# and filter: a JSON object with `sessions` and `hosts`.
+SAVED_LIST = "attach_list:{}:{}"
 # The longest wait for the job of a resume to show in the registry.
 JOB_WAIT = 10.0
 # The sort key and the cells of a row: session, status, where, age, title,
@@ -999,6 +1011,10 @@ TREE_FOOTER = (
 )
 
 
+def _in_thread(work: Callable[[], None]) -> None:
+    threading.Thread(target=work, name="attach-load", daemon=True).start()
+
+
 @dataclass
 class Picker:
     """The list (see "The list" in the attach spec)."""
@@ -1013,8 +1029,19 @@ class Picker:
     status: str = ""
     # Sort by the time of the last message before the status.
     by_time: bool = False
+    # The rows of the saved list, to show until the first read ends.
+    saved: Callable[[], list[Row]] | None = None
+    # Runs a read of the list. The default runs it in a thread, so that the
+    # list does not wait for the server or for a subprocess.
+    run_load: Callable[[Callable[[], None]], None] = _in_thread
+    # The start of the last read.
     loaded_at: float = float("-inf")
     clock: Callable[[], float] = time.monotonic
+    # The rows can be older than the last action or `r`, or come from the
+    # saved list.
+    stale: bool = False
+    # The session to select when the rows have it (a new session).
+    wanted: str | None = None
     # True while an action has the normal terminal.
     outside: bool = False
     # The curses attribute of each colour name. None until curses starts.
@@ -1026,6 +1053,13 @@ class Picker:
     tree: projects.Tree | None = None
     depth: dict[str, int] = field(default_factory=dict[str, int])
     expanded: set[str] | None = None
+    # The state of the read of the list, which `_lock` protects: a read
+    # runs, a read was asked while one ran, and the result of the last read
+    # (its rows, or its exception).
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _loading: bool = False
+    _again: bool = False
+    _result: list[Row] | Exception | None = None
 
     def run(self) -> int:
         # Curses has a SIGTSTP handler only if the signal has none at the
@@ -1143,12 +1177,73 @@ class Picker:
         fields = (r.harness, cells[1], cells[2], local, r.title, cells[5])
         return any(text in f.lower() for f in fields)
 
-    def reload(self) -> None:
-        try:
-            self.found = self.load()
-        except (ApiError, httpx.HTTPError, OSError) as exc:
-            self.status = f"cannot read the list: {exc}"
+    def refresh(self, stale: bool = False) -> None:
+        """Start a read of the list. If a read runs, start one more when it
+        ends, because the running read can be older than the request. With
+        `stale`, the rows are older than the request (after an action) until
+        that read ends."""
+        self.stale = self.stale or stale
+        with self._lock:
+            if self._loading:
+                self._again = True
+                return
+            self._loading = True
         self.loaded_at = self.clock()
+        self.run_load(self._load)
+        self._take()
+
+    def _load(self) -> None:
+        """Read the list, in the thread of `run_load`."""
+        try:
+            result: list[Row] | Exception = self.load()
+        except Exception as exc:  # noqa: BLE001 - `_take` raises it again
+            result = exc
+        with self._lock:
+            self._result = result
+            self._loading = False
+
+    def _take(self) -> None:
+        """Show the result of the read that ended, if there is one."""
+        with self._lock:
+            result, self._result = self._result, None
+            again = self._again and not self._loading
+            if again:
+                self._again = False
+        if isinstance(result, ApiError | httpx.HTTPError | OSError):
+            self.status = f"cannot read the list: {result}"
+        elif isinstance(result, Exception):
+            raise result
+        elif result is not None:
+            self.found = result
+            self.stale = self.stale and again
+            if self.wanted is not None and any(
+                r.session_id == self.wanted for r in result
+            ):
+                self.selected, self.wanted = self.wanted, None
+        if again:
+            self.refresh()
+
+    def loading(self) -> bool:
+        """True while a read of the list runs."""
+        with self._lock:
+            return self._loading
+
+    def _refreshing(self) -> bool:
+        """True if the status line shows `REFRESHING`: a read runs, and the
+        rows are stale or the read is slow."""
+        return self.loading() and (
+            self.stale or self.clock() - self.loaded_at >= SLOW_LOAD
+        )
+
+    def _show_saved(self) -> None:
+        """Show the saved list until the first read ends."""
+        if self.saved is None or self.found:
+            return
+        try:
+            self.found = self.saved()
+        except OSError:
+            return
+        self.stale = bool(self.found)
 
     def _main(self, scr: Any) -> int:
         try:
@@ -1156,16 +1251,18 @@ class Picker:
         except curses.error:
             pass
         curses.set_escdelay(25)
-        scr.timeout(1000)
         if self.palette is None:
             self.palette = _palette()
-        self.reload()
+        self._show_saved()
+        self.refresh()
         while True:
-            if self.clock() - self.loaded_at >= REFRESH:
-                self.reload()
+            self._take()
+            if not self.loading() and self.clock() - self.loaded_at >= REFRESH:
+                self.refresh()
             shown = self.visible()
             current = self._current(shown)
             self._draw(scr, shown, current)
+            scr.timeout(LOADING_TICK if self.loading() else TICK)
             key = scr.getch()
             if key == -1:
                 continue
@@ -1211,7 +1308,7 @@ class Picker:
                 self.by_time = not self.by_time
             elif key == ord("r"):
                 self.status = ""
-                self.reload()
+                self.refresh(stale=True)
             elif key == ord("/"):
                 self.text = self._read_line(scr, "/")
 
@@ -1250,7 +1347,7 @@ class Picker:
         if shown is None:
             with self._outside(scr):
                 shown = self.actions.do(row)
-            self.reload()
+            self.refresh(stale=True)
         self.status = shown or ""
 
     def _outside_action(
@@ -1261,7 +1358,7 @@ class Picker:
                 shown = action(row)
             except (EOFError, KeyboardInterrupt):
                 shown = "cancelled"
-        self.reload()
+        self.refresh(stale=True)
         self.status = shown or ""
 
     def _new(self, scr: Any, current: Row | None = None) -> None:
@@ -1269,9 +1366,8 @@ class Picker:
         choices = self._project_choices(current)
         with self._outside(scr):
             shown, sid = self.actions.new(lambda: self.found, project_choices=choices)
-        self.reload()
-        if sid is not None and any(r.session_id == sid for r in self.found):
-            self.selected = sid
+        self.wanted = sid
+        self.refresh(stale=True)
         self.status = shown or ""
 
     def _project_choices(self, current: Row | None) -> list[Choice]:
@@ -1369,7 +1465,10 @@ class Picker:
             for text, color in segments:
                 _put(scr, y, x, text, attr | color, width)
                 x += len(text)
-        _put(scr, height - 2, 0, self.status, curses.A_BOLD, width)
+        note = self.status
+        if self._refreshing():
+            note = f"{note} · {REFRESHING}" if note else REFRESHING
+        _put(scr, height - 2, 0, note, curses.A_BOLD, width)
         footer = TREE_FOOTER if self.tree_mode else FOOTER
         _put(scr, height - 1, 0, footer, curses.A_DIM, width)
         scr.refresh()
@@ -1572,3 +1671,58 @@ def load_rows(
         remotes() if remotes is not None else None,
         others,
     )
+
+
+@dataclass
+class Source:
+    """The rows of the list: from the server and this host (`load`), or
+    from the saved server list and this host (`saved`)."""
+
+    # The state of the main thread, for `saved`.
+    state: State
+    adapter: ClaudeCode
+    host: str
+    # The state key of the saved list (`SAVED_LIST`).
+    key: str
+    sessions: Callable[[], list[SessionSummary]]
+    # `GET /hosts`.
+    hosts: Callable[[], list[dict[str, Any]]]
+    remotes: Callable[[Sequence[Mapping[str, Any]]], Mapping[str, Remote]]
+    agy: AgyDriver | None = None
+
+    def load(self) -> list[Row]:
+        """Read the server first, then this host, so that the local state is
+        not older than the server's list. Then save the server's list. This
+        can run in a thread, and a connection to the state database works
+        only in the thread that opened it."""
+        found = self.sessions()
+        records = self.hosts()
+        with closing(State(self.state.directory)) as own:
+            own.put(self.key, json.dumps({"sessions": found, "hosts": records}))
+            return self._rows(own, found, records)
+
+    def saved(self) -> list[Row]:
+        """The saved server list, with the state of this host now. No rows if
+        no list is saved."""
+        try:
+            body = json.loads(self.state.get(self.key) or "{}")
+            found = list(body["sessions"])
+            records = list(body["hosts"])
+        except (ValueError, KeyError, TypeError):
+            return []
+        return self._rows(self.state, found, records)
+
+    def _rows(
+        self,
+        state: State,
+        found: list[SessionSummary],
+        records: Sequence[Mapping[str, Any]],
+    ) -> list[Row]:
+        return load_rows(
+            state,
+            self.adapter,
+            self.host,
+            lambda: found,
+            lambda: self.remotes(records),
+            self.agy,
+        )

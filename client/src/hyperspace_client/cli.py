@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -1522,11 +1522,16 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
                 found.insert(0, root)
             return found
 
-        def remotes() -> dict[str, reach.Remote]:
+        def hosts() -> list[dict[str, Any]]:
+            return [] if args.no_remote else ctx.api.hosts()
+
+        def remotes_of(
+            records: Sequence[Mapping[str, Any]],
+        ) -> dict[str, reach.Remote]:
             if args.no_remote:
                 return {}
             return reach.remotes(
-                ctx.api.hosts(),
+                records,
                 cfg.attach_hosts,
                 cfg.attach_via,
                 cfg.host,
@@ -1534,14 +1539,27 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
                 cfg.attach_ssh,
             )
 
+        def remotes() -> dict[str, reach.Remote]:
+            return remotes_of(hosts())
+
         agy = (
             _agy_driver(cfg, ctx, workspace=cwd)
             if agy_driver.unavailable(cfg.agy_bin) is None
             else None
         )
-
-        def load() -> list[attach.Row]:
-            return attach.load_rows(state, adapter, cfg.host, sessions, remotes, agy)
+        source = attach.Source(
+            state,
+            adapter,
+            cfg.host,
+            attach.SAVED_LIST.format(
+                ctx.api.cache_identity, json.dumps(filters, sort_keys=True)
+            ),
+            sessions,
+            hosts,
+            remotes_of,
+            agy,
+        )
+        load = source.load
 
         def cells(s: SessionSummary) -> attach.Cells:
             return status_row(s, time.time(), stalled_after)
@@ -1608,7 +1626,7 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
                 return exc.message
 
         return attach.Picker(
-            load, actions, cells, last_turns, tree_mode=tree_mode
+            load, actions, cells, last_turns, tree_mode=tree_mode, saved=source.saved
         ).run()
     finally:
         ctx.api.close()

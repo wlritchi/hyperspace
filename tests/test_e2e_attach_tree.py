@@ -19,7 +19,7 @@ from hyperspace_client.attach import Picker, rows
 from hyperspace_client.cli import status_row
 from hyperspace_client.state import State
 from hyperspace_protocol import SessionSummary
-from test_e2e_attach import H, Recorder, Screen, summary
+from test_e2e_attach import H, Recorder, Screen, run_now, summary
 
 
 @pytest.fixture
@@ -81,8 +81,9 @@ def picker(found: list[SessionSummary], state: State) -> tuple[Picker, Recorder]
         lambda s: status_row(s, 1_800_000_000.0, 1e12),
         lambda sid: sid,
         tree_mode=True,
+        run_load=run_now,
     )
-    p.reload()
+    p.refresh()
     return p, recorder
 
 

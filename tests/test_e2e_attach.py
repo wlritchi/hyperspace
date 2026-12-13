@@ -13,6 +13,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -648,12 +649,18 @@ def no_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(curses, name, lambda *_: None)
 
 
+def run_now(work: Callable[[], None]) -> None:
+    """Run a read of the list at once, so that a test sees its rows."""
+    work()
+
+
 def picker(found: list[Row], recorder: Recorder) -> Picker:
     return Picker(
         lambda: found,
         recorder,  # pyright: ignore[reportArgumentType]
         lambda s: status_row(s, 0.0, 1800),
         lambda sid: sid,
+        run_load=run_now,
     )
 
 
@@ -706,7 +713,7 @@ def test_s_puts_the_time_of_the_last_message_before_the_status() -> None:
         [idle, interrupted, waiting, working, plain, asked], {}, set(), "laptop"
     )
     p = picker(found, Recorder())
-    p.reload()
+    p.refresh()
     by_status = [asked, plain, working, waiting, interrupted, idle]
     assert [r.summary for r in p.visible()] == by_status
     screen = Screen(ord("s"), -1, ord("q"))
@@ -806,6 +813,203 @@ def test_the_filter_keeps_the_rows_whose_title_matches() -> None:
     assert recorder.done == [next(r for r in found if r.title == "Review").session_id]
 
 
+class Steps(Screen):
+    """A screen that calls a step for each key. A step returns the key."""
+
+    def __init__(self, *steps: Callable[[], int]) -> None:
+        super().__init__()
+        self.steps = list(steps)
+
+    def getch(self) -> int:
+        return self.steps.pop(0)()
+
+    def text(self) -> str:
+        return "\n".join(self.lines[y] for y in sorted(self.lines))
+
+
+def until(check: Callable[[], bool]) -> int:
+    """No key until `check` is true, for at most 5 s."""
+    deadline = time.monotonic() + 5
+    while not check():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    return -1
+
+
+def here(title: str) -> SessionSummary:
+    return summary({"state": "held", "host": "laptop"}, title=title)
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_the_list_shows_the_saved_rows_and_moves_while_a_read_waits() -> None:
+    """A slow server does not stop the list: the saved rows show at once,
+    the keys move, and the rows of the read show when it ends."""
+    old = rows([here("old a"), here("old b")], {}, set(), "laptop")
+    new = rows([here("new")], {}, set(), "laptop")
+    release = threading.Event()
+
+    def load() -> list[Row]:
+        assert release.wait(5)
+        return new
+
+    p = Picker(
+        load,
+        Recorder(),  # pyright: ignore[reportArgumentType]
+        lambda s: status_row(s, 0.0, 1800),
+        lambda sid: sid,
+        saved=lambda: old,
+    )
+    first = attach.ordered(old, p.cells)
+
+    def saved_rows() -> int:
+        assert "old a" in screen.text() and "old b" in screen.text()
+        assert screen.lines[22] == attach.REFRESHING
+        assert p.selected == first[0].session_id
+        return curses.KEY_DOWN
+
+    def moved() -> int:
+        assert p.selected == first[1].session_id
+        assert p.loading()
+        release.set()
+        return until(lambda: not p.loading())
+
+    def fresh() -> int:
+        assert "new" in screen.text() and "old" not in screen.text()
+        assert screen.lines.get(22, "") == ""
+        return ord("q")
+
+    screen = Steps(saved_rows, moved, fresh)
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_the_list_shows_again_at_once_after_an_action() -> None:
+    """After an action (for example a detach), the list shows the rows that
+    it has, and reads the list again in the background."""
+    found = rows([here("a")], {}, set(), "laptop")
+    reads: list[threading.Event] = []
+
+    def load() -> list[Row]:
+        reads.append(threading.Event())
+        assert reads[-1].wait(5)
+        return found
+
+    recorder = Recorder()
+    p = Picker(
+        load,
+        recorder,  # pyright: ignore[reportArgumentType]
+        lambda s: status_row(s, 0.0, 1800),
+        lambda sid: sid,
+        saved=lambda: found,
+    )
+
+    def first_read() -> int:
+        until(lambda: len(reads) == 1)
+        reads[0].set()
+        return until(lambda: not p.loading())
+
+    def after_action() -> int:
+        # The first read ended before Enter, so this is the read of the
+        # action, and it waits.
+        assert recorder.done == [found[0].session_id]
+        assert screen.lines[22] == f"done · {attach.REFRESHING}"
+        until(lambda: len(reads) == 2)
+        reads[1].set()
+        return until(lambda: not p.loading())
+
+    def end() -> int:
+        assert screen.lines[22] == "done"
+        return ord("q")
+
+    screen = Steps(first_read, lambda: 10, after_action, end)
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_a_failed_read_keeps_the_rows_and_shows_the_error() -> None:
+    found = rows([here("a")], {}, set(), "laptop")
+    p = picker(found, Recorder())
+    p.refresh()
+    p.load = lambda: (_ for _ in ()).throw(OSError("network is down"))
+    screen = Screen(ord("r"), ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    assert p.found == found
+    assert p.status == "cannot read the list: network is down"
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_a_bug_in_a_read_ends_the_list() -> None:
+    """An error that is not a read error is a bug: the list raises it as
+    before, and does not hide it in its thread."""
+
+    def load() -> list[Row]:
+        raise RuntimeError("bug")
+
+    p = Picker(
+        load,
+        Recorder(),  # pyright: ignore[reportArgumentType]
+        lambda s: status_row(s, 0.0, 1800),
+        lambda sid: sid,
+    )
+    screen = Steps(lambda: until(lambda: not p.loading()))
+    with pytest.raises(RuntimeError, match="bug"):
+        p._main(screen)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_a_new_session_is_selected_when_a_read_has_it() -> None:
+    sessions = [here("a")]
+    recorder = Recorder()
+    p = Picker(
+        lambda: rows(sessions, {}, set(), "laptop"),
+        recorder,  # pyright: ignore[reportArgumentType]
+        lambda s: status_row(s, 0.0, 1800),
+        lambda sid: sid,
+        run_load=run_now,
+    )
+    new = here("new")
+    recorder.new_sid = new["session_id"]
+
+    def start_new() -> int:
+        sessions.append(new)
+        return ord("n")
+
+    screen = Screen(ord("q"))
+    assert p._main(Steps(start_new, lambda: screen.getch())) == 0  # pyright: ignore[reportPrivateUsage]
+    assert p.selected == new["session_id"]
+
+
+def test_the_source_saves_the_list_for_the_next_start(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    """A read in a thread saves the server's list. The saved rows have the
+    state of this host at the time of `saved`."""
+    sid = synced(ctx, fake, tmp_path)
+    source = attach.Source(
+        ctx.state,
+        fake.adapter,
+        ctx.host,
+        attach.SAVED_LIST.format(ctx.api.cache_identity, "open"),
+        lambda: list(ctx.api.all_sessions(None, open="1")),
+        ctx.api.hosts,
+        lambda records: reach.remotes(records, {}, ["ssh"], ctx.host, lambda _: "/x"),
+    )
+    assert source.saved() == []
+    loaded: list[list[Row]] = []
+    thread = threading.Thread(target=lambda: loaded.append(source.load()))
+    thread.start()
+    thread.join()
+    (fresh,) = [r for r in loaded[0] if r.session_id == sid]
+    (old,) = [r for r in source.saved() if r.session_id == sid]
+    assert old == fresh
+    assert old.action == RESUME
+    # The local copy is gone: the saved row shows it at once.
+    for path in fake.adapter.transcript_index()[sid]:
+        path.unlink()
+    (old,) = [r for r in source.saved() if r.session_id == sid]
+    assert old.action == attach.RESTORE
+
+
 def test_the_filter_matches_the_place_the_note_and_the_id_prefix() -> None:
     here = summary({"state": "held", "host": "laptop"}, title="a")
     remote = summary({"state": "held", "host": "agent-1"}, title="b")
@@ -813,7 +1017,7 @@ def test_the_filter_matches_the_place_the_note_and_the_id_prefix() -> None:
     noted["state"]["status"] = {"status": "waiting", "note": "Waits for the CI run"}  # pyright: ignore[reportGeneralTypeIssues]
     found = rows([here, remote, noted], {}, set(), "laptop")
     p = picker(found, Recorder())
-    p.reload()
+    p.refresh()
 
     def titles(text: str) -> list[str]:
         p.text = text
