@@ -33,6 +33,10 @@ from hyperspace_protocol import (
     LaunchRequest,
     LaunchResponse,
     Manifest,
+    ProjectEvent,
+    ProjectRequest,
+    RootBody,
+    RootRequest,
     SessionList,
     SessionMetadata,
     SessionStateBody,
@@ -88,6 +92,15 @@ class StatusConflict(ApiError):
         self.current = current
 
 
+class ProjectConflict(ApiError):
+    """`409 stale_project`: the base of a project write is not the latest
+    event. `current` is the latest event, or None if there is none."""
+
+    def __init__(self, detail: str, current: ProjectEvent | None) -> None:
+        super().__init__(409, "stale_project", detail)
+        self.current = current
+
+
 class Api:
     def __init__(
         self,
@@ -140,6 +153,8 @@ class Api:
             raise AppendConflict(int(body.get("length", 0)), body.get("session"))
         if response.status_code == 409 and code == "stale_status":
             raise StatusConflict(detail, body.get("status"))
+        if response.status_code == 409 and code == "stale_project":
+            raise ProjectConflict(detail, body.get("project"))
         if response.status_code == 404:
             raise NotFound(404, code, detail)
         raise ApiError(response.status_code, code, detail)
@@ -280,8 +295,27 @@ class Api:
         request for `MAX_PAGE` sessions, the most that such a server gives.
         The pass also stops at a page with no `next`, or with a `next` that
         an earlier page gave, and after `MAX_PAGES` pages with a warning."""
+        for page in self._pages(page_size, filters):
+            yield from page["sessions"]
+
+    def sessions_and_root(
+        self, page_size: int | None = None, **filters: str | list[str]
+    ) -> tuple[list[SessionSummary], SessionSummary | None]:
+        """`all_sessions`, and the root entry of the first page: with
+        `open=1`, a server with `projects` gives the root session."""
+        sessions: list[SessionSummary] = []
+        root: SessionSummary | None = None
+        for i, page in enumerate(self._pages(page_size, filters)):
+            if i == 0:
+                root = page.get("root")
+            sessions.extend(page["sessions"])
+        return sessions, root
+
+    def _pages(
+        self, page_size: int | None, filters: dict[str, str | list[str]]
+    ) -> Iterator[SessionList]:
         if not self.has_capability(CAP_LIST_CURSOR):
-            yield from self.sessions(**filters, limit=str(MAX_PAGE))
+            yield self.session_page(**filters, limit=str(MAX_PAGE))
             return
         params: dict[str, str | list[str]] = {
             **filters,
@@ -290,7 +324,7 @@ class Api:
         seen: set[str] = set()
         for _ in range(MAX_PAGES):
             page = self.session_page(**params)
-            yield from page["sessions"]
+            yield page
             cursor = page.get("next")
             if cursor is None or cursor in seen:
                 return
@@ -305,6 +339,18 @@ class Api:
         return cast(
             SessionStateBody, self._json("GET", self._s(harness, sid) + "/state")
         )
+
+    def add_project(
+        self, harness: str, sid: str, request: ProjectRequest
+    ) -> ProjectEvent:
+        body = self._json("POST", self._s(harness, sid) + "/project", json=request)
+        return cast(ProjectEvent, body["project"])
+
+    def root(self) -> RootBody:
+        return cast(RootBody, self._json("GET", "/root"))
+
+    def set_root(self, request: RootRequest) -> RootBody:
+        return cast(RootBody, self._json("PUT", "/root", json=request))
 
     def add_status(self, harness: str, sid: str, request: StatusRequest) -> StatusEvent:
         body = self._json("POST", self._s(harness, sid) + "/status", json=request)

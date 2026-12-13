@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from hyperspace_client import status
+from hyperspace_client import projects, status
 from hyperspace_client.adapters import Adapter, LocalFile, LocalSession
 from hyperspace_client.api import Api, ApiError, AppendConflict
 from hyperspace_client.reach import Way
@@ -639,6 +639,8 @@ class Syncer:
         # lock can save a newer lease state during the sync.
         state.save_session(record, fields)
         status.send_wanted(self.ctx, self.session)
+        if self.result.files:
+            projects.send_project(self.ctx.api, state, self._h, self._sid)
         return self.result
 
 
