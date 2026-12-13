@@ -42,6 +42,10 @@ CAP_SESSION_ORIGIN = "session-origin"
 # `harnesses` in a heartbeat: the wake and launch verdicts count only a
 # launcher that can start the harness (see the agy sessions spec).
 CAP_HEARTBEAT_HARNESSES = "heartbeat-harnesses"
+# Project events, the root pointer, the project fields of the session state,
+# `project=` and `root` for `GET /sessions`, and `project` in a launch (see
+# the projects spec).
+CAP_PROJECTS = "projects"
 CAPABILITIES = [
     CAP_WORKSPACE_UTF8,
     CAP_RESTORE_PRECONDITION,
@@ -53,7 +57,14 @@ CAPABILITIES = [
     CAP_LAUNCH,
     CAP_SESSION_ORIGIN,
     CAP_HEARTBEAT_HARNESSES,
+    CAP_PROJECTS,
 ]
+
+# The project that means "the root session of the account". Session ids are
+# UUIDs, so this token is not the prefix of a session id.
+ROOT = "root"
+# The path of a session up to its shown project stops after this many steps.
+MAX_PROJECT_STEPS = 64
 
 # One request carries at most this much uncompressed file data. The client
 # splits larger appends.
@@ -101,6 +112,10 @@ Status = Literal["working", "waiting", "ready", "done"]
 ReadyReason = Literal["asked", "idle"]
 WakeKind = Literal["local", "message"]
 StatusSourceKind = Literal["user", "agent", "hook"]
+ProjectSourceKind = Literal["user", "agent"]
+# The rule that gave the stored project (see "The project link" in the
+# projects spec).
+ProjectRule = Literal["event", "continued", "origin", "default"]
 LivenessState = Literal["live", "stopped", "unknown"]
 WakeVerdict = Literal["live", "waking", "queued"]
 LaunchState = Literal["pending", "claimed", "started", "failed", "cancelled"]
@@ -115,6 +130,7 @@ STATUSES: tuple[Status, ...] = ("working", "waiting", "ready", "done")
 READY_REASONS: tuple[ReadyReason, ...] = ("asked", "idle")
 WAKE_KINDS: tuple[WakeKind, ...] = ("local", "message")
 STATUS_SOURCE_KINDS: tuple[StatusSourceKind, ...] = ("user", "agent", "hook")
+PROJECT_SOURCE_KINDS: tuple[ProjectSourceKind, ...] = ("user", "agent")
 LIVENESS_STATES: tuple[LivenessState, ...] = ("live", "stopped", "unknown")
 LAUNCH_STATES: tuple[LaunchState, ...] = (
     "pending",
@@ -323,6 +339,49 @@ def validate_status_request(value: dict[str, Any]) -> StatusRequest:
     return cast(StatusRequest, request)
 
 
+def validate_project_target(value: object) -> str:
+    """Return `value` if it is a project: a session id or `root`."""
+    if not isinstance(value, str):
+        raise ValidationError("project must be a string")
+    return validate_session_id(value)
+
+
+def _project_source(value: dict[str, Any], request: dict[str, Any]) -> None:
+    source_kind = value.get("source_kind")
+    if source_kind not in PROJECT_SOURCE_KINDS:
+        raise ValidationError(
+            f"source_kind must be one of {list(PROJECT_SOURCE_KINDS)}"
+        )
+    request["source_kind"] = source_kind
+    source_session = value.get("source_session")
+    if source_session is not None:
+        if not isinstance(source_session, str):
+            raise ValidationError("source_session must be a string")
+        request["source_session"] = validate_session_id(source_session)
+    request["base_seq"] = _nonnegative_int(value.get("base_seq"), "base_seq")
+
+
+def validate_project_request(value: dict[str, Any]) -> ProjectRequest:
+    """Check a project write, and return it with only the known fields."""
+    request: dict[str, Any] = {"project": validate_project_target(value.get("project"))}
+    if value.get("note") is not None:
+        request["note"] = _note(value["note"], "note")
+    _project_source(value, request)
+    return cast(ProjectRequest, request)
+
+
+def validate_root_request(value: dict[str, Any]) -> RootRequest:
+    """Check a write of the root pointer."""
+    session = value.get("session_id")
+    if not isinstance(session, str):
+        raise ValidationError("session_id must be a string")
+    if session == ROOT:
+        raise ValidationError("session_id must be a session id, not root")
+    request: dict[str, Any] = {"session_id": validate_session_id(session)}
+    _project_source(value, request)
+    return cast(RootRequest, request)
+
+
 def _session_ref(value: object) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValidationError("each session must be an object")
@@ -511,6 +570,9 @@ def validate_launch_request(value: dict[str, Any]) -> LaunchRequest:
             if not isinstance(sid, str):
                 raise ValidationError(f"{link} must be a string")
             request[link] = validate_session_id(sid)
+    project = value.get("project")
+    if project is not None:
+        request["project"] = validate_project_target(project)
     return cast(LaunchRequest, request)
 
 
@@ -643,6 +705,39 @@ class WakeRequest(TypedDict):
     count: int
 
 
+class ProjectEvent(TypedDict):
+    seq: int
+    # A session id, or `root`.
+    project: str
+    source: StatusSource
+    note: NotRequired[str]
+    received: str
+
+
+class ProjectInfo(TypedDict):
+    """The stored project of a session."""
+
+    # A session id, or `root`.
+    project: str
+    rule: ProjectRule
+    # The seq of the latest project event, or 0. A write sends it as
+    # `base_seq`.
+    seq: int
+    # The latest project event, if the session has one.
+    event: NotRequired[ProjectEvent]
+    # True for the root session. The server ignores its stored project.
+    root: NotRequired[bool]
+
+
+class ProjectRef(TypedDict):
+    """A session on the path of projects."""
+
+    harness: str
+    session_id: str
+    # Only if the caller can read the session.
+    title: NotRequired[str]
+
+
 class SessionStateBody(TypedDict):
     state: SessionState
     lease: Lease
@@ -655,6 +750,19 @@ class SessionStateBody(TypedDict):
     last_append: NotRequired[str]
     # Present only while the wake request is pending.
     wake_request: NotRequired[WakeRequest]
+    # The project fields: only in the session list and in the session state
+    # route of a server with `projects`.
+    project: NotRequired[ProjectInfo]
+    # The shown project. None: the session shows at the top level.
+    shown_under: NotRequired[ProjectRef | None]
+    # The stored project, if the path to the shown project went past it.
+    via: NotRequired[ProjectRef]
+    # The number of open top-level sessions that show directly under this
+    # session.
+    under: NotRequired[int]
+    # Only for a `done` session: where the sessions that showed under it
+    # show now. None: at the top level.
+    heir: NotRequired[ProjectRef | None]
 
 
 class AppendResponse(TypedDict):
@@ -780,6 +888,9 @@ class SessionList(TypedDict):
     # same filters. Absent at the end of the list. Servers without the
     # `list-cursor` capability never send it.
     next: NotRequired[str]
+    # Only on the first page of a list with `open=1`, from a server with
+    # `projects`: the root session, with no filter, also if it is `done`.
+    root: NotRequired[SessionSummary]
 
 
 class SurrenderRequest(TypedDict):
@@ -826,6 +937,61 @@ class StatusRequest(TypedDict):
 
 class StatusResponse(TypedDict):
     status: StatusEvent
+
+
+class ProjectRequest(TypedDict):
+    """The body of `POST /sessions/{harness}/{sid}/project`."""
+
+    # A session id, or `root`.
+    project: str
+    note: NotRequired[str]
+    source_kind: ProjectSourceKind
+    source_session: NotRequired[str]
+    # The seq of the latest project event that the writer saw, or 0.
+    base_seq: int
+
+
+class ProjectResponse(TypedDict):
+    project: ProjectEvent
+
+
+class StaleProject(TypedDict):
+    """The body of `409 stale_project`."""
+
+    error: Literal["stale_project"]
+    detail: str
+    # The current event, if the session has one.
+    project: NotRequired[ProjectEvent]
+
+
+class RootEvent(TypedDict):
+    seq: int
+    # None after a purge of the session that the event named.
+    session_id: str | None
+    source: StatusSource
+    received: str
+
+
+class RootRequest(TypedDict):
+    """The body of `PUT /root`."""
+
+    session_id: str
+    source_kind: ProjectSourceKind
+    source_session: NotRequired[str]
+    # The seq of the latest root event that the writer saw, or 0.
+    base_seq: int
+
+
+class RootBody(TypedDict):
+    """The body of `GET /root`, of `PUT /root`, and of `409 stale_root`
+    (with `error` and `detail`)."""
+
+    # The root session, after the `continued-in` steps. None: no root
+    # session.
+    root: ProjectRef | None
+    # The seq of the latest root event, or 0.
+    seq: int
+    event: NotRequired[RootEvent]
 
 
 class StaleStatus(TypedDict):
@@ -921,6 +1087,10 @@ class LaunchRequest(TypedDict):
     parent: NotRequired[str]
     # A session of the account. The new session gets it as `links.origin`.
     origin: NotRequired[str]
+    # A session of the account, or `root`. The server writes it as the first
+    # project event of the new session. A server without `projects`
+    # ignores it.
+    project: NotRequired[str]
 
 
 class LaunchResponse(TypedDict):
@@ -947,6 +1117,7 @@ class Launch(TypedDict):
     name: NotRequired[str]
     parent: NotRequired[str]
     origin: NotRequired[str]
+    project: NotRequired[str]
     # Only in the launcher's routes, and only while the launch is `pending`
     # or `claimed`.
     prompt: NotRequired[str]

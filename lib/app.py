@@ -52,7 +52,9 @@ from hyperspace_protocol import (
     STATUSES,
     Launch,
     LaunchList,
+    ProjectResponse,
     SessionList,
+    SessionSummary,
     StatusResponse,
     ValidationError,
     WakeResponse,
@@ -65,6 +67,9 @@ from hyperspace_protocol import (
     validate_launch_failure,
     validate_launch_request,
     validate_launch_session,
+    validate_project_request,
+    validate_project_target,
+    validate_root_request,
     validate_session_id,
     validate_sha256,
     validate_status_request,
@@ -78,6 +83,8 @@ from store import (
     ListPosition,
     SessionDone,
     SessionKey,
+    StaleProject,
+    StaleRoot,
     StaleStatus,
     Store,
     StoreError,
@@ -104,6 +111,10 @@ _STATUS = {
     "not_holder": 409,
     "stale_snapshot": 409,
     "stale_status": 409,
+    "stale_project": 409,
+    "stale_root": 409,
+    "cycle": 409,
+    "root": 409,
     "teleport_committed_conflict": 409,
     "teleport_committed_moved": 409,
     "session_done": 409,
@@ -603,6 +614,12 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
                 except StaleStatus as exc:
                     body = {"status": exc.current} if exc.current is not None else None
                     return error(exc.code, exc.detail, body)
+                except StaleProject as exc:
+                    current = exc.current
+                    body = {"project": current} if current is not None else None
+                    return error(exc.code, exc.detail, body)
+                except StaleRoot as exc:
+                    return error(exc.code, exc.detail, dict(exc.current))
                 except SessionDone as exc:
                     # A field, so that a sender can bounce the message without
                     # parsing the detail.
@@ -792,9 +809,15 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
         if origin is not None:
             validate_session_id(origin)
         wake = choices(q.getlist("wake"), ("pending",), "wake")
-        sessions, position = await run_in_threadpool(
-            store.snapshot,
-            lambda: store.list_sessions_page(
+        project = q.get("project")
+        if project is not None:
+            validate_project_target(project)
+        open_only = q.get("open") == "1"
+
+        def page() -> tuple[
+            list[SessionSummary], ListPosition | None, SessionSummary | None
+        ]:
+            found, at = store.list_sessions_page(
                 principal.account,
                 principal.host,
                 principal.read,  # type: ignore[arg-type]
@@ -804,7 +827,7 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
                 since=q.get("since"),
                 title=q.get("title"),
                 statuses=statuses,
-                open_only=q.get("open") == "1",
+                open_only=open_only,
                 lease_host=lease_host,
                 liveness=liveness,
                 limit=min(limit, 1000),
@@ -813,11 +836,26 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
                 parent=parent,
                 origin=origin,
                 wake_pending=wake is not None,
-            ),
-        )
+                project=project,
+                projects=True,
+            )
+            root = (
+                store.root_summary(
+                    principal.account,
+                    principal.host,
+                    principal.read,  # type: ignore[arg-type]
+                )
+                if open_only and before is None
+                else None
+            )
+            return found, at, root
+
+        sessions, position, root = await run_in_threadpool(store.snapshot, page)
         body: SessionList = {"sessions": sessions}
         if position is not None:
             body["next"] = encode_cursor(position)
+        if root is not None:
+            body["root"] = root
         return JSONResponse(body)
 
     @authed("read")
@@ -842,9 +880,73 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
                 key,
                 principal.host,
                 principal.read,
-                lambda: store.session_state(key),
+                lambda: store.session_state_with_projects(
+                    key,
+                    principal.host,
+                    principal.read,  # type: ignore[arg-type]
+                ),
             )
         )
+
+    @authed("append")
+    async def post_project(request: Request, principal: Principal) -> Response:
+        key = session_key(request, principal)
+        project = validate_project_request(await read_json(request))
+        event = await run_in_threadpool(
+            store.existing_authorized,
+            key,
+            principal.host,
+            principal.read,
+            lambda: store.add_project(
+                key,
+                principal.host,
+                principal.read,  # type: ignore[arg-type]
+                project,
+            ),
+        )
+        log.info(
+            "project %s/%s/%s seq=%d project=%s by=%s",
+            principal.account,
+            key.harness,
+            key.session_id,
+            event["seq"],
+            event["project"],
+            principal.host,
+        )
+        response: ProjectResponse = {"project": event}
+        return JSONResponse(response)
+
+    @authed("read")
+    async def get_root(request: Request, principal: Principal) -> Response:
+        body = await run_in_threadpool(
+            store.get_root,
+            principal.account,
+            principal.host,
+            principal.read,  # type: ignore[arg-type]
+        )
+        return JSONResponse(body)
+
+    @authed("append")
+    async def put_root(request: Request, principal: Principal) -> Response:
+        # The root pointer changes what each list of the account shows.
+        if principal.read != "all":
+            return error("forbidden", "setting the root needs the read scope all")
+        root = validate_root_request(await read_json(request))
+        body = await run_in_threadpool(
+            store.set_root,
+            principal.account,
+            principal.host,
+            principal.read,  # type: ignore[arg-type]
+            root,
+        )
+        log.info(
+            "root %s seq=%d session=%s by=%s",
+            principal.account,
+            body["seq"],
+            root["session_id"],
+            principal.host,
+        )
+        return JSONResponse(body)
 
     @authed("append")
     async def post_meta(request: Request, principal: Principal) -> Response:
@@ -1136,7 +1238,8 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
 
         def log_request(result: str, launch: str = "-") -> None:
             log.info(
-                "launch %s/%s/%s request host=%s by=%s parent=%s origin=%s result=%s",
+                "launch %s/%s/%s request host=%s by=%s parent=%s origin=%s "
+                "project=%s result=%s",
                 principal.account,
                 harness,
                 launch,
@@ -1144,6 +1247,7 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
                 principal.host,
                 body.get("parent", "-"),
                 body.get("origin", "-"),
+                body.get("project", "-"),
                 result,
             )
 
@@ -1242,6 +1346,8 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
         Route(f"{API_PREFIX}/hosts", get_hosts, methods=["GET"]),
         Route(f"{API_PREFIX}/workspaces", get_workspaces, methods=["GET"]),
         Route(f"{API_PREFIX}/sessions", list_sessions, methods=["GET"]),
+        Route(f"{API_PREFIX}/root", get_root, methods=["GET"]),
+        Route(f"{API_PREFIX}/root", put_root, methods=["PUT"]),
         Route(f"{API_PREFIX}/wake/{{harness}}", post_wake, methods=["POST"]),
         Route(launches, post_launch, methods=["POST"]),
         Route(launches, get_launches, methods=["GET"]),
@@ -1254,6 +1360,7 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
         Route(f"{s}/state", get_state, methods=["GET"]),
         Route(f"{s}/meta", post_meta, methods=["POST"]),
         Route(f"{s}/status", post_status, methods=["POST"]),
+        Route(f"{s}/project", post_project, methods=["POST"]),
         Route(f"{s}/lease/surrender", post_surrender, methods=["POST"]),
         Route(f"{s}/teleports", post_teleport, methods=["POST"]),
         Route(f"{s}/forks", post_fork, methods=["POST"]),

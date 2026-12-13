@@ -36,6 +36,7 @@ from hyperspace_protocol import (
     DEFAULT_HARNESSES,
     MAX_BODY,
     REOPEN_NOTE_PREFIX,
+    ROOT,
     BlobManifest,
     BlobVersion,
     Branch,
@@ -56,7 +57,14 @@ from hyperspace_protocol import (
     Manifest,
     Placement,
     PlacementCause,
+    ProjectEvent,
+    ProjectInfo,
+    ProjectRef,
+    ProjectRequest,
     ReadScope,
+    RootBody,
+    RootEvent,
+    RootRequest,
     SessionMetadata,
     SessionStateBody,
     SessionSummary,
@@ -71,6 +79,7 @@ from hyperspace_protocol import (
     validate_metadata,
 )
 from objects import ObjectStore
+from projects import Graph, Node
 
 # One activity record after the branch point makes a branch meaningful.
 MEANINGFUL_ACTIVITY = 1
@@ -437,6 +446,51 @@ _MIGRATIONS: list[str] = [
     """
     ALTER TABLE host_heartbeats ADD COLUMN harnesses TEXT;
     """,
+    # Projects (see the projects spec). The event tables have no foreign
+    # keys, so that a purge by an older server does not fail on their rows.
+    # They name the session by its key, not by its row id, so that a session
+    # that gets the row id of a purged session gets no events. `project` is
+    # the project of the latest project event of the session, and
+    # `continued_in` a copy of `links.continued_in` of the latest metadata.
+    # `sessions_projects` holds all columns that the rules of projects read,
+    # so that the read of the rows of an account does not read the table.
+    """
+    CREATE TABLE project_events (
+        account TEXT NOT NULL,
+        harness TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        project TEXT NOT NULL,
+        note TEXT,
+        source_kind TEXT NOT NULL,
+        source_host TEXT NOT NULL,
+        source_session TEXT,
+        received TEXT NOT NULL,
+        PRIMARY KEY (account, harness, session_id, seq)
+    );
+    CREATE TABLE root_events (
+        account TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        session_id TEXT,
+        source_kind TEXT NOT NULL,
+        source_host TEXT NOT NULL,
+        source_session TEXT,
+        received TEXT NOT NULL,
+        PRIMARY KEY (account, seq)
+    );
+    ALTER TABLE sessions ADD COLUMN project TEXT;
+    ALTER TABLE sessions ADD COLUMN continued_in TEXT;
+    UPDATE sessions SET continued_in = json_extract(metadata, '$.links.continued_in')
+    WHERE json_valid(metadata)
+        AND json_type(metadata, '$.links.continued_in') = 'text'
+        AND NOT EXISTS (
+            SELECT 1 FROM json_each(metadata, '$.links') WHERE type != 'text'
+        );
+    CREATE INDEX sessions_projects ON sessions (
+        account, session_id, harness, status, top_level, project, origin,
+        continued_in
+    );
+    """,
 ]
 
 # `recheck_conflict` compares two branches in pieces of this size.
@@ -491,6 +545,17 @@ _FILL_COPIES = {
                     WHERE type != 'text'
                 )
             THEN json_extract(metadata, '$.links.origin')
+        END WHERE {where}
+        """,
+        """
+        UPDATE sessions SET continued_in = CASE
+            WHEN json_valid(metadata)
+                AND json_type(metadata, '$.links.continued_in') = 'text'
+                AND NOT EXISTS (
+                    SELECT 1 FROM json_each(metadata, '$.links')
+                    WHERE type != 'text'
+                )
+            THEN json_extract(metadata, '$.links.continued_in')
         END WHERE {where}
         """,
         """
@@ -667,6 +732,24 @@ class StaleStatus(StoreError):
     def __init__(self, current: StatusEvent | None) -> None:
         seq = current["seq"] if current is not None else 0
         super().__init__("stale_status", f"the latest status event is {seq}")
+        self.current = current
+
+
+class StaleProject(StoreError):
+    """A project write whose base is not the latest project event."""
+
+    def __init__(self, current: ProjectEvent | None) -> None:
+        seq = current["seq"] if current is not None else 0
+        super().__init__("stale_project", f"the latest project event is {seq}")
+        self.current = current
+
+
+class StaleRoot(StoreError):
+    """A write of the root pointer whose base is not the latest root
+    event."""
+
+    def __init__(self, current: RootBody) -> None:
+        super().__init__("stale_root", f"the latest root event is {current['seq']}")
         self.current = current
 
 
@@ -917,6 +1000,28 @@ class Store:
         with self._tx():
             for table in _COPY_MARKS:
                 self._advance_copies(table)
+            self._repair_projects()
+
+    def _repair_projects(self) -> None:
+        """Remove the project events of sessions that do not exist, and make
+        the copies of the latest project current. An older server does not
+        write project events, but its purge keeps them and its writes do not
+        set the copies."""
+        self._db.execute(
+            "DELETE FROM project_events WHERE NOT EXISTS (SELECT 1 FROM sessions s "
+            "WHERE s.account = project_events.account "
+            "AND s.harness = project_events.harness "
+            "AND s.session_id = project_events.session_id)"
+        )
+        latest = (
+            "(SELECT e.project FROM project_events e WHERE e.account = s.account "
+            "AND e.harness = s.harness AND e.session_id = s.session_id "
+            "ORDER BY e.seq DESC LIMIT 1)"
+        )
+        self._db.execute(
+            f"UPDATE sessions AS s SET project = {latest} "
+            f"WHERE s.project IS NOT {latest}"
+        )
 
     def _advance_copies(self, table: str, written: int | None = None) -> None:
         """Make the copies of every event of `table` above its mark current,
@@ -1107,14 +1212,15 @@ class Store:
         # because it matches four terms of the query, and reads all of them.
         # This query fails if launches_by_session is dropped.
         launches = self._db.execute(
-            "SELECT caller FROM launches INDEXED BY launches_by_session "
+            "SELECT * FROM launches INDEXED BY launches_by_session "
             "WHERE account = ? AND harness = ? AND session = ? "
             "AND state = 'started' AND host = ?",
             (key.account, key.harness, key.session_id, host),
         ).fetchall()
         for launch in launches:
             self._grant_to_caller(row["id"], launch["caller"], host)
-        return row
+            self._launch_project(launch, row)
+        return self._session_row(key) or row
 
     @_reading
     def session_exists(self, key: SessionKey) -> bool:
@@ -1534,8 +1640,15 @@ class Store:
             ).lastrowid
             self._db.execute(
                 "UPDATE sessions SET metadata = ?, parent = ?, origin = ?, "
-                "top_level = ? WHERE id = ?",
-                (body, parent, links.get("origin"), int(top_level), session["id"]),
+                "continued_in = ?, top_level = ? WHERE id = ?",
+                (
+                    body,
+                    parent,
+                    links.get("origin"),
+                    links.get("continued_in"),
+                    int(top_level),
+                    session["id"],
+                ),
             )
             self._advance_copies("metadata_events", written)
 
@@ -2148,6 +2261,321 @@ class Store:
     def session_state(self, key: SessionKey) -> SessionStateBody:
         return self._session_state(self._require_session(key)["id"])
 
+    # --- Projects -------------------------------------------------------
+
+    def _graph(self, account: str) -> Graph:
+        """The projects of the account, from one read of the columns in the
+        index `sessions_projects`."""
+        rows = self._db.execute(
+            "SELECT session_id, harness, status, top_level, project, origin, "
+            "continued_in FROM sessions INDEXED BY sessions_projects "
+            "WHERE account = ?",
+            (account,),
+        ).fetchall()
+        latest = self._latest_root(account)
+        return Graph(
+            (
+                Node(
+                    r["harness"],
+                    r["session_id"],
+                    r["status"],
+                    bool(r["top_level"]),
+                    r["project"],
+                    r["origin"],
+                    r["continued_in"],
+                )
+                for r in rows
+            ),
+            latest["session_id"] if latest is not None else None,
+        )
+
+    def _session_by_id(self, account: str, sid: str) -> sqlite3.Row | None:
+        """The session of the account with the id `sid`, of any harness."""
+        return self._db.execute(
+            "SELECT * FROM sessions WHERE account = ? AND session_id = ? "
+            "ORDER BY harness LIMIT 1",
+            (account, sid),
+        ).fetchone()
+
+    def _ref(
+        self,
+        account: str,
+        sid: str | None,
+        host: str,
+        scope: ReadScope,
+        refs: dict[str, ProjectRef | None],
+    ) -> ProjectRef | None:
+        """The reference to the session `sid`, with its title if `host` can
+        read it. None if `sid` is None or not a session of the account."""
+        if sid is None:
+            return None
+        if sid in refs:
+            return refs[sid]
+        row = self._session_by_id(account, sid)
+        ref: ProjectRef | None = None
+        if row is not None:
+            ref = {"harness": row["harness"], "session_id": sid}
+            title = self._clean_metadata(row["metadata"]).get("title")
+            if title and self._can_read_row(row, host, scope):
+                ref["title"] = title
+        refs[sid] = ref
+        return ref
+
+    def _latest_project(self, key: SessionKey) -> ProjectEvent | None:
+        row = self._db.execute(
+            "SELECT * FROM project_events WHERE account = ? AND harness = ? "
+            "AND session_id = ? ORDER BY seq DESC LIMIT 1",
+            (key.account, key.harness, key.session_id),
+        ).fetchone()
+        if row is None:
+            return None
+        event: ProjectEvent = {
+            "seq": row["seq"],
+            "project": row["project"],
+            "source": {"kind": row["source_kind"], "host": row["source_host"]},
+            "received": row["received"],
+        }
+        if row["note"] is not None:
+            event["note"] = row["note"]
+        if row["source_session"] is not None:
+            event["source"]["session_id"] = row["source_session"]
+        return event
+
+    def _project_fields(
+        self,
+        row: sqlite3.Row,
+        graph: Graph,
+        host: str,
+        scope: ReadScope,
+        refs: dict[str, ProjectRef | None],
+    ) -> dict[str, Any]:
+        """The project fields of the state body of the session `row`."""
+        account = row["account"]
+        sid = row["session_id"]
+        project, rule = graph.stored(sid)
+        info: ProjectInfo = {"project": project, "rule": rule, "seq": 0}
+        if row["project"] is not None:
+            latest = self._latest_project(SessionKey(account, row["harness"], sid))
+            if latest is not None:
+                info["seq"] = latest["seq"]
+                info["event"] = latest
+        if sid == graph.root:
+            info["root"] = True
+        shown, via = graph.shown(sid)
+        fields: dict[str, Any] = {
+            "project": info,
+            "shown_under": self._ref(account, shown, host, scope, refs),
+            "under": graph.under(sid),
+        }
+        via_ref = self._ref(account, via, host, scope, refs)
+        if via_ref is not None:
+            fields["via"] = via_ref
+        if row["status"] == "done":
+            fields["heir"] = self._ref(account, graph.heir(sid), host, scope, refs)
+        return fields
+
+    @_reading
+    def session_state_with_projects(
+        self, key: SessionKey, host: str, scope: ReadScope
+    ) -> SessionStateBody:
+        """The state body with the project fields (the session state
+        route)."""
+        row = self._require_session(key)
+        body = self._session_state_and_excerpt(row)[0]
+        body.update(  # type: ignore[typeddict-item]
+            self._project_fields(row, self._graph(key.account), host, scope, {})
+        )
+        return body
+
+    def add_project(
+        self, key: SessionKey, host: str, scope: ReadScope, request: ProjectRequest
+    ) -> ProjectEvent:
+        """Add a project event if `base_seq` is the latest seq (a move).
+
+        The caller checks read access to the session. `host` must be able to
+        read the new project. Raise `NotFound` if it cannot, `StaleProject`,
+        and `StoreError` with `root` for the root session or with `cycle` if
+        the move makes a cycle. The checks and the write are in one
+        transaction.
+        """
+        with self._tx():
+            self._require_session(key)
+            latest = self._latest_project(key)
+            current = latest["seq"] if latest is not None else 0
+            if request["base_seq"] != current:
+                raise StaleProject(latest)
+            project = request["project"]
+            if project != ROOT:
+                target = self._session_by_id(key.account, project)
+                if target is None or not self._can_read_row(target, host, scope):
+                    raise NotFound("project")
+            graph = self._graph(key.account)
+            if graph.is_root(key.session_id):
+                raise StoreError("root", "the root session has no project")
+            if graph.makes_cycle(key.session_id, project):
+                raise StoreError(
+                    "cycle", "the session is on the path up from the new project"
+                )
+            return self._insert_project(
+                key,
+                current + 1,
+                project,
+                request["source_kind"],
+                host,
+                request.get("source_session"),
+                request.get("note"),
+            )
+
+    def _insert_project(
+        self,
+        key: SessionKey,
+        seq: int,
+        project: str,
+        source_kind: str,
+        host: str,
+        source_session: str | None,
+        note: str | None,
+    ) -> ProjectEvent:
+        """Add project event `seq` of a session. The caller holds the
+        transaction and checked that `seq` comes next."""
+        self._db.execute(
+            """
+            INSERT INTO project_events
+            (account, harness, session_id, seq, project, note, source_kind,
+             source_host, source_session, received)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                key.account,
+                key.harness,
+                key.session_id,
+                seq,
+                project,
+                note,
+                source_kind,
+                host,
+                source_session,
+                self.now(),
+            ),
+        )
+        self._db.execute(
+            "UPDATE sessions SET project = ? "
+            "WHERE account = ? AND harness = ? AND session_id = ?",
+            (project, key.account, key.harness, key.session_id),
+        )
+        added = self._latest_project(key)
+        assert added is not None
+        return added
+
+    def _latest_root(self, account: str) -> RootEvent | None:
+        row = self._db.execute(
+            "SELECT * FROM root_events WHERE account = ? ORDER BY seq DESC LIMIT 1",
+            (account,),
+        ).fetchone()
+        if row is None:
+            return None
+        event: RootEvent = {
+            "seq": row["seq"],
+            "session_id": row["session_id"],
+            "source": {"kind": row["source_kind"], "host": row["source_host"]},
+            "received": row["received"],
+        }
+        if row["source_session"] is not None:
+            event["source"]["session_id"] = row["source_session"]
+        return event
+
+    def _root_body(
+        self, account: str, host: str, scope: ReadScope, graph: Graph
+    ) -> RootBody:
+        latest = self._latest_root(account)
+        body: RootBody = {
+            "root": self._ref(account, graph.root, host, scope, {}),
+            "seq": latest["seq"] if latest is not None else 0,
+        }
+        if latest is not None:
+            body["event"] = latest
+        return body
+
+    @_reading
+    def get_root(self, account: str, host: str, scope: ReadScope) -> RootBody:
+        return self._root_body(account, host, scope, self._graph(account))
+
+    def set_root(
+        self, account: str, host: str, scope: ReadScope, request: RootRequest
+    ) -> RootBody:
+        """Set the root pointer if `base_seq` is the latest seq. If the root
+        session changes and the old root session is not `done`, also write
+        `root` as its project, so that it shows under the new root session.
+        Raise `NotFound` if `host` cannot read the session, and
+        `StaleRoot`."""
+        with self._tx():
+            graph = self._graph(account)
+            body = self._root_body(account, host, scope, graph)
+            if request["base_seq"] != body["seq"]:
+                raise StaleRoot(body)
+            sid = request["session_id"]
+            target = self._session_by_id(account, sid)
+            if target is None or not self._can_read_row(target, host, scope):
+                raise NotFound("session")
+            source_session = request.get("source_session")
+            self._db.execute(
+                "INSERT INTO root_events (account, seq, session_id, source_kind, "
+                "source_host, source_session, received) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    account,
+                    body["seq"] + 1,
+                    sid,
+                    request["source_kind"],
+                    host,
+                    source_session,
+                    self.now(),
+                ),
+            )
+            old = graph.root
+            new = self._graph(account).root
+            node = graph.nodes.get(old) if old is not None else None
+            if old is not None and old != new and node is not None and node.open:
+                key = SessionKey(account, node.harness, old)
+                latest = self._latest_project(key)
+                self._insert_project(
+                    key,
+                    (latest["seq"] if latest is not None else 0) + 1,
+                    ROOT,
+                    request["source_kind"],
+                    host,
+                    source_session,
+                    f"the root session is now {sid}",
+                )
+            return self._root_body(account, host, scope, self._graph(account))
+
+    def _launch_project(self, launch: sqlite3.Row, session: sqlite3.Row) -> None:
+        """Write the project of a launch as the first project event of the
+        session that it started, with the caller of the launch as the
+        source. Do nothing if the launch has no project, if the session has
+        a project event, or if the project makes a cycle."""
+        fields = json.loads(launch["fields"])
+        project = fields.get("project")
+        if not isinstance(project, str) or session["project"] is not None:
+            return
+        key = SessionKey(session["account"], session["harness"], session["session_id"])
+        if self._latest_project(key) is not None:
+            return
+        graph = self._graph(key.account)
+        if graph.is_root(key.session_id) or graph.makes_cycle(key.session_id, project):
+            log.warning("%s: launch project %s not written", key.session_id, project)
+            return
+        origin = fields.get("origin")
+        self._insert_project(
+            key,
+            1,
+            project,
+            "agent" if origin else "user",
+            launch["caller"],
+            origin,
+            None,
+        )
+
     # --- Status and liveness --------------------------------------------
 
     def _latest_status(self, session: int) -> tuple[StatusEvent, str | None] | None:
@@ -2642,10 +3070,11 @@ class Store:
         A request id that the store keeps gives the first response again if
         the harness and all fields are the same, and records nothing. Raise
         `StoreError` with `request_used` if they differ, with `bad_request`
-        if the parent or the origin is not a session of the account, and
-        `NotFound` if the host is not registered. This method does not check
-        read access: the caller can name each session of its account as the
-        parent or the origin.
+        if the parent, the origin or the project is not a session of the
+        account, and `NotFound` if the host is not registered. This method
+        does not check read access: the caller can name each session of its
+        account as the parent, the origin or the project. The origin already
+        gives the new session a project with no check.
         """
         known = {k: v for k, v in request.items() if k != "request"}
         digest = hashlib.sha256(
@@ -2677,6 +3106,15 @@ class Store:
                     raise StoreError(
                         "bad_request", f"{link} is not a session in the account"
                     )
+            project = request.get("project")
+            if (
+                project is not None
+                and project != ROOT
+                and not self._has_session_id(account, project)
+            ):
+                raise StoreError(
+                    "bad_request", "project is not a session in the account"
+                )
             host = request["host"]
             if self.get_host(account, host) is None:
                 raise NotFound("no such host")
@@ -2823,12 +3261,13 @@ class Store:
         """Grant `session` to the caller of `launch`. The launch's host must
         be able to read the session by the `own` rules, so that a link
         cannot give the caller a session of a different host."""
-        if launch["caller"] == launch["host"]:
-            return
         row = self._session_row(
             SessionKey(launch["account"], launch["harness"], session)
         )
         if row is None or not self._can_read_row(row, launch["host"], "own"):
+            return
+        self._launch_project(launch, row)
+        if launch["caller"] == launch["host"]:
             return
         self._grant_to_caller(row["id"], launch["caller"], launch["host"])
 
@@ -3061,6 +3500,19 @@ class Store:
                 "DELETE FROM session_liveness WHERE session = ?", (sid,)
             ).rowcount
             self._db.execute("DELETE FROM wake_requests WHERE session = ?", (sid,))
+            self._db.execute(
+                "DELETE FROM project_events "
+                "WHERE account = ? AND harness = ? AND session_id = ?",
+                (key.account, key.harness, key.session_id),
+            )
+            # A delete of the root events would make an older root session
+            # the root again. With no session in the latest root event,
+            # there is no root session.
+            self._db.execute(
+                "UPDATE root_events SET session_id = NULL "
+                "WHERE account = ? AND session_id = ?",
+                (key.account, key.session_id),
+            )
             self._db.execute("DELETE FROM files WHERE session = ?", (sid,))
             self._db.execute("DELETE FROM sessions WHERE id = ?", (sid,))
             # `_advance_copies` ran at the start of this transaction, and a
@@ -3253,6 +3705,8 @@ class Store:
         parent: str | None = None,
         origin: str | None = None,
         wake_pending: bool = False,
+        project: str | None = None,
+        projects: bool = False,
     ) -> list[SessionSummary]:
         """List readable sessions, newest first. See `list_sessions_page`."""
         return self.list_sessions_page(
@@ -3274,6 +3728,8 @@ class Store:
             parent=parent,
             origin=origin,
             wake_pending=wake_pending,
+            project=project,
+            projects=projects,
         )[0]
 
     @_reading
@@ -3297,6 +3753,8 @@ class Store:
         parent: str | None = None,
         origin: str | None = None,
         wake_pending: bool = False,
+        project: str | None = None,
+        projects: bool = False,
     ) -> tuple[list[SessionSummary], ListPosition | None]:
         """List readable sessions, newest first, after the position `before`.
 
@@ -3313,6 +3771,8 @@ class Store:
         metadata. `parent` keeps the children of the session with that id,
         and `origin` the sessions that it started.
         `wake_pending` keeps the sessions with a pending wake request.
+        `project` keeps the sessions with that stored project (a session id
+        or `root`), and `projects` adds the project fields to each state.
 
         SQL applies all filters except `title` and `liveness`, and sorts with
         the index `sessions_recent`. Without these two filters, SQL also
@@ -3342,6 +3802,13 @@ class Store:
         if origin is not None:
             where.append("s.origin = :origin")
             params["origin"] = origin
+        graph = self._graph(account) if project is not None or projects else None
+        if project is not None:
+            assert graph is not None
+            where.append("s.session_id IN (SELECT value FROM json_each(:project_ids))")
+            params["project_ids"] = json.dumps(
+                [sid for sid in graph.nodes if graph.stored(sid)[0] == project]
+            )
         if since is not None:
             where.append(f"{_SORT_KEY} >= :since")
             params["since"] = since
@@ -3399,6 +3866,7 @@ class Store:
 
         out: list[SessionSummary] = []
         last: sqlite3.Row | None = None
+        refs: dict[str, ProjectRef | None] = {}
         try:
             rows = candidates()
             for row in rows:
@@ -3414,18 +3882,11 @@ class Store:
                 live_name = live["state"] if live is not None else "none"
                 if liveness is not None and live_name not in liveness:
                     continue
-                summary: SessionSummary = {
-                    "harness": row["harness"],
-                    "session_id": row["session_id"],
-                    "metadata": metadata,
-                    "state": state,
-                }
-                placement = self._last_placement(row["id"])
-                if placement is not None:
-                    summary["last_placement"] = placement
-                if excerpt is not None:
-                    summary["excerpt"] = excerpt
-                out.append(summary)
+                out.append(
+                    self._summary(
+                        row, metadata, state, excerpt, graph, host, scope, refs
+                    )
+                )
                 last = row
             else:
                 # The rows ended before the list was full.
@@ -3435,6 +3896,52 @@ class Store:
         if last is None:
             return out, None
         return out, ListPosition(last["sort_key"], last["harness"], last["session_id"])
+
+    def _summary(
+        self,
+        row: sqlite3.Row,
+        metadata: SessionMetadata,
+        state: SessionStateBody,
+        excerpt: str | None,
+        graph: Graph | None,
+        host: str,
+        scope: ReadScope,
+        refs: dict[str, ProjectRef | None],
+    ) -> SessionSummary:
+        """The list entry of the session `row`. With `graph`, the state has
+        the project fields."""
+        if graph is not None:
+            state.update(  # type: ignore[typeddict-item]
+                self._project_fields(row, graph, host, scope, refs)
+            )
+        summary: SessionSummary = {
+            "harness": row["harness"],
+            "session_id": row["session_id"],
+            "metadata": metadata,
+            "state": state,
+        }
+        placement = self._last_placement(row["id"])
+        if placement is not None:
+            summary["last_placement"] = placement
+        if excerpt is not None:
+            summary["excerpt"] = excerpt
+        return summary
+
+    @_reading
+    def root_summary(
+        self, account: str, host: str, scope: ReadScope
+    ) -> SessionSummary | None:
+        """The list entry of the root session, with the project fields. None
+        if there is no root session or `host` cannot read it."""
+        graph = self._graph(account)
+        if graph.root is None:
+            return None
+        row = self._session_by_id(account, graph.root)
+        if row is None or not self._can_read_row(row, host, scope):
+            return None
+        state, excerpt = self._session_state_and_excerpt(row)
+        metadata = self._clean_metadata(row["metadata"])
+        return self._summary(row, metadata, state, excerpt, graph, host, scope, {})
 
     @_reading
     def list_workspaces(
