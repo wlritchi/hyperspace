@@ -476,3 +476,12 @@ def test_the_requests_are_checked() -> None:
         ]
         == ROOT
     )
+
+
+def test_an_id_of_two_harnesses_needs_read_access_to_both(store: Store) -> None:
+    make(store, "s", AGENT)
+    store.add_metadata(SessionKey(ACCOUNT, "agy", "dup"), AGENT, {"title": "mine"})
+    make(store, "dup")
+    with pytest.raises(NotFound):
+        move(store, "s", "dup", host="agent-1", scope="own")
+    move(store, "s", "dup", host="laptop", scope="all")

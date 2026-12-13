@@ -2297,6 +2297,17 @@ class Store:
             (account, sid),
         ).fetchone()
 
+    def _readable_id(self, account: str, sid: str, host: str, scope: ReadScope) -> bool:
+        """True if the account has a session with the id `sid` and `host`
+        can read each session with that id. The rules of projects name a
+        session by its id only, so a session of a different harness with
+        the same id must not give access to the other one."""
+        rows = self._db.execute(
+            "SELECT * FROM sessions WHERE account = ? AND session_id = ?",
+            (account, sid),
+        ).fetchall()
+        return bool(rows) and all(self._can_read_row(r, host, scope) for r in rows)
+
     def _ref(
         self,
         account: str,
@@ -2405,10 +2416,10 @@ class Store:
             if request["base_seq"] != current:
                 raise StaleProject(latest)
             project = request["project"]
-            if project != ROOT:
-                target = self._session_by_id(key.account, project)
-                if target is None or not self._can_read_row(target, host, scope):
-                    raise NotFound("project")
+            if project != ROOT and not self._readable_id(
+                key.account, project, host, scope
+            ):
+                raise NotFound("project")
             graph = self._graph(key.account)
             if graph.is_root(key.session_id):
                 raise StoreError("root", "the root session has no project")
@@ -2514,8 +2525,7 @@ class Store:
             if request["base_seq"] != body["seq"]:
                 raise StaleRoot(body)
             sid = request["session_id"]
-            target = self._session_by_id(account, sid)
-            if target is None or not self._can_read_row(target, host, scope):
+            if not self._readable_id(account, sid, host, scope):
                 raise NotFound("session")
             source_session = request.get("source_session")
             self._db.execute(
