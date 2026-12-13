@@ -181,6 +181,7 @@ def test_done_skill_is_only_for_the_user() -> None:
     assert "disable-model-invocation: true\n" in front
     assert "hyperspace done --by-user" in body
     assert "/hyperspace:done" in body
+    assert "BypassSandbox: true" in body
 
 
 def test_the_agy_brief_names_skills_of_the_plugin() -> None:
@@ -188,9 +189,16 @@ def test_the_agy_brief_names_skills_of_the_plugin() -> None:
     assert SID in brief
     assert "ask_question" in brief
     assert "AskUserQuestion" not in brief
+    assert "BypassSandbox: true" in brief
     for name in ("followups", "session-status"):
         assert f"hyperspace:{name}" in brief
         assert (PLUGIN / "skills" / name / "SKILL.md").is_file()
+    for name in ("followups", "session-overview", "session-status"):
+        text = (PLUGIN / "skills" / name / "SKILL.md").read_text()
+        assert "BypassSandbox: true" in text
+    followups = (PLUGIN / "skills" / "followups" / "SKILL.md").read_text()
+    assert "--stdin" in followups
+    assert "$(cat" not in followups
 
 
 # --- Install ---------------------------------------------------------------------------

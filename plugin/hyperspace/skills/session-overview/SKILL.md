@@ -47,3 +47,7 @@ description:
 4. Change nothing on your own. When the user approves, mark sessions done with
    `hyperspace done <session id> ... --by-user --note '<why>'`, or reopen one
    with `hyperspace reopen <session id>`.
+
+In agy, run `hyperspace` commands with `BypassSandbox: true`: the CLI needs
+the Hyperspace configuration, local state, and network access, which agy's
+terminal sandbox blocks.

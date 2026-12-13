@@ -254,7 +254,10 @@ of a process (P-1).
 
 The setting `brief`, `exclude_cwd` and the backfill rule apply as for Claude
 Code. The brief of an agy session names `ask_question` and background tasks
-where the Claude Code brief names AskUserQuestion, crons and Monitors.
+where the Claude Code brief names AskUserQuestion, crons and Monitors. It also
+tells the agent to run `hyperspace` commands with `BypassSandbox: true`,
+because agy's terminal sandbox hides `~/.config/hyperspace` and
+`~/.local/state/hyperspace` and blocks network access.
 
 Injected steps stay in the transcript (P-6). Thus each brief and each notice
 is in the history once, as with Claude Code.
@@ -360,8 +363,8 @@ The `done` skill is only in the agy plugin. Its front matter has
 `disable-model-invocation: true` (P-15), and its description says that only
 the user calls it. The user types `/hyperspace:done <note>`. The skill tells
 the agent to take the note from the text after `/hyperspace:done` in the
-user's request, and to run `hyperspace done --by-user --note '<note>'`, as the
-Claude Code command does.
+user's request, and to run `hyperspace done --by-user --note '<note>'` with
+`BypassSandbox: true`, as the Claude Code command does.
 
 ## Follow-ups from an agy session
 
@@ -371,7 +374,9 @@ harness: `agy` when the CLI finds the current session from
 `CLAUDE_CODE_SESSION_ID`, and `claude-code` when there is no current session.
 The CLI uses the rule that it uses to find the current session. `--harness`
 still selects a harness. The followups skill says that a follow-up runs in the
-harness of this session unless the brief needs a different one.
+harness of this session unless the brief needs a different one, and uses
+`hyperspace launch --stdin <<'EOF'` instead of `$(...)` command substitution
+so that agy's `command(hyperspace ...)` prefix rules still match.
 
 ## Install and update
 

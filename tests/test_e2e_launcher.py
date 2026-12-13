@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import io
 import json
 import logging
 import os
@@ -4344,6 +4345,8 @@ def test_launch_cli_show(
         (["--show", "l_missing"], "hyperspace: 404 not_found: launch"),
         (["--show", "l_1", "--cancel", "l_1"], "--show cannot have --cancel"),
         (["--show", "l_1", "hi"], "--show cannot have a prompt"),
+        (["--show", "l_1", "--stdin"], "--show cannot have a prompt"),
+        (["--cancel", "l_1", "--stdin"], "--cancel cannot have a prompt"),
     ],
 )
 def test_launch_cli_show_errors(
@@ -4357,6 +4360,55 @@ def test_launch_cli_show_errors(
     assert main(["launch", *argv]) == 1
     captured = capsys.readouterr()
     assert message in captured.err and captured.out == ""
+
+
+def test_direct_launch_cli_stdin(
+    server: Server,
+    fake: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls = _direct_cli(server, fake, tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin", io.StringIO("line one\n'quoted'\n"))
+    assert main(["launch", "--json", "--stdin"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "started"
+    assert calls[0][0][-3:] == ["--bg", "--", "line one\n'quoted'"]
+
+
+def test_server_launch_cli_stdin(
+    server: Server,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "client.toml").write_text("")
+    for key, value in {
+        "XDG_STATE_HOME": str(tmp_path / "xdg"),
+        "HYPERSPACE_CONFIG": str(tmp_path / "client.toml"),
+        "HYPERSPACE_URL": "http://127.0.0.1:9",
+        "HYPERSPACE_TOKEN": "unused",
+        "HYPERSPACE_HOST": "laptop",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        "hyperspace_client.cli._context",
+        lambda cfg, state: Context(
+            api=server.api("laptop"), state=state, adapter=ClaudeCode(), host=cfg.host
+        ),
+    )
+    with server.api("agent") as api:
+        api.register_host({})
+    monkeypatch.setattr("sys.stdin", io.StringIO('line one\n"quoted"\n'))
+    assert main(["launch", "--host", "agent-1", "--stdin"]) == 0
+    lid = capsys.readouterr().out.strip()
+    with server.api("agent") as api:
+        pending = api.pending_launches(HARNESS)
+    matched = [item for item in pending if item["launch"] == lid]
+    assert len(matched) == 1
+    assert matched[0]["prompt"] == 'line one\n"quoted"'
 
 
 @pytest.mark.parametrize("named", [False, True])

@@ -1283,6 +1283,21 @@ def _print_launch(item: Launch, as_json: bool) -> None:
             print(f"{field + ':':<9} {printable(str(record[field]))}")
 
 
+def _launch_prompt(args: argparse.Namespace) -> str:
+    """The first message of a launch: the positional argument, or stdin
+    with `--stdin`."""
+    if args.stdin:
+        if args.prompt is not None:
+            raise Exit(1, "give a prompt or --stdin, not both")
+        prompt = sys.stdin.read().rstrip("\r\n")
+        if not prompt.strip():
+            raise Exit(1, "a prompt is required")
+        return prompt
+    if args.prompt is None:
+        raise Exit(1, "a prompt is required")
+    return str(args.prompt)
+
+
 def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
     state = State(cfg.state_dir)
     ctx = _context(cfg, state)
@@ -1302,21 +1317,20 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
         if args.show and args.cancel:
             raise Exit(1, "--show cannot have --cancel")
         if args.show:
-            if args.prompt is not None:
+            if args.prompt is not None or args.stdin:
                 raise Exit(1, "--show cannot have a prompt")
             shown = ctx.api.get_launch(harness, args.show)
             _print_launch(shown, args.json)
             return 0
         if args.cancel:
-            if args.prompt is not None:
+            if args.prompt is not None or args.stdin:
                 raise Exit(1, "--cancel cannot have a prompt")
             item = ctx.api.cancel_launch(harness, args.cancel)
         else:
-            if args.prompt is None:
-                raise Exit(1, "a prompt is required")
+            prompt = _launch_prompt(args)
             body: LaunchRequest = {
                 "host": args.host or cfg.host,
-                "prompt": args.prompt,
+                "prompt": prompt,
                 "request": uuid.uuid4().hex,
             }
             for key in ("workspace", "model", "effort", "name"):
@@ -1422,9 +1436,8 @@ def _local_limit(cfg: Config, config_dir: Path) -> tuple[int, str]:
 def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
     """Start the session in this process, with no launch record. See the
     direct launch spec."""
-    if args.prompt is None:
-        raise Exit(1, "a prompt is required")
-    item: LaunchRequest = {"host": cfg.host, "prompt": args.prompt}
+    prompt = _launch_prompt(args)
+    item: LaunchRequest = {"host": cfg.host, "prompt": prompt}
     for key in ("workspace", "model", "effort", "name"):
         value = getattr(args, key)
         if value is not None:
@@ -1897,6 +1910,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="start a new session on a host, or show or cancel a launch",
     )
     p.add_argument("prompt", nargs="?", help="the first message of the session")
+    p.add_argument(
+        "--stdin",
+        action="store_true",
+        help="read the prompt from stdin",
+    )
     p.add_argument(
         "--host", help="the host to start the session on (default: this host)"
     )

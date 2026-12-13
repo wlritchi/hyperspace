@@ -392,6 +392,16 @@ Claude Code login is. To keep the launcher away from agy, set
 `hyperspace launcher --harness <name>` limits one launcher. The launcher that
 the SessionStart hook starts runs only Claude Code sessions.
 
+agy's terminal sandbox hides `~/.config/hyperspace` and
+`~/.local/state/hyperspace` and blocks network access, so agy agents run
+`hyperspace` commands with `BypassSandbox: true`. To avoid repeated approval
+prompts, add `command(hyperspace)` (or subcommand rules such as
+`command(hyperspace status)`, `command(hyperspace done)`,
+`command(hyperspace ls)`, `command(hyperspace show)`,
+`command(hyperspace tail)`, and `command(hyperspace launch)`) to
+`permissions.allow` in `~/.gemini/antigravity-cli/settings.json` (on business
+and enterprise accounts, use `unsandboxed(...)` rules instead).
+
 The backup of an agy session also holds its conversation database, as a log of
 its rows (`db.jsonl`, kept in the client state directory), and its side files.
 Thus `hyperspace restore <sid>` restores an agy session on a different host or
@@ -607,13 +617,14 @@ A launcher with `"own"` or `false` does not advertise launch support in its
 heartbeat.
 
 Use `hyperspace launch --host runner-1 --wait "Review the changes"` to start a
-session. Use `--workspace` for an absolute directory on the destination, and
-`--model`, `--effort`, or `--name` to set the job options. `--json` gives the
-launch record. `hyperspace launch --show l_ID` prints a launch: its state,
-host, caller, and session or reason. `hyperspace launch --cancel l_ID` cancels
-a pending request. The caller of a launch can read the session that it starts,
-also with `read: granted`. Without `--host`, the command uses this host. If
-the request is queued here, the command runs one launcher pass for only that
-request, unless launches are off. Host `launcher_claude_args` can set model
-and effort defaults. A launch request that sets either option replaces that
-default.
+session (or pass `--stdin` to read the prompt from stdin, for example with a
+quoted heredoc). Use `--workspace` for an absolute directory on the
+destination, and `--model`, `--effort`, or `--name` to set the job options.
+`--json` gives the launch record. `hyperspace launch --show l_ID` prints a
+launch: its state, host, caller, and session or reason.
+`hyperspace launch --cancel l_ID` cancels a pending request. The caller of a
+launch can read the session that it starts, also with `read: granted`. Without
+`--host`, the command uses this host. If the request is queued here, the
+command runs one launcher pass for only that request, unless launches are off.
+Host `launcher_claude_args` can set model and effort defaults. A launch
+request that sets either option replaces that default.

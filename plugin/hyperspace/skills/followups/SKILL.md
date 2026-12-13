@@ -76,14 +76,19 @@ follow-up can do its work with no other context.
 ## How to start it
 
 ```
-hyperspace launch --wait --name '<short task name>' --workspace <repository root> "$(cat <<'EOF'
+hyperspace launch --wait --name '<short task name>' --workspace <repository root> --stdin <<'EOF'
 <brief>
 EOF
-)"
 ```
 
-Put the brief in a quoted heredoc, as shown, so that quotes in the brief do
-not break the command.
+Pass the brief on stdin with `--stdin` and a quoted heredoc, as shown, so that
+quotes in the brief do not break the command and `$(...)` command substitution
+is not necessary (in agy, `$(...)` disables prefix matching for
+`command(hyperspace ...)` allow rules).
+
+In agy, run `hyperspace` commands (`hyperspace ls`, `hyperspace launch`) with
+`BypassSandbox: true`: the CLI needs the Hyperspace configuration, local
+state, and network access, which agy's terminal sandbox blocks.
 
 - `--name` is the name in the list. Use the task, not a sequence number.
 - The follow-up runs in the harness of this session (Claude Code or agy). Add

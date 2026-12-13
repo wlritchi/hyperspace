@@ -885,7 +885,10 @@ class Agy:
             "(a message, a PR notification). While you wait, do not use "
             "ask_question: it holds the turn open, so wakes and messages "
             "cannot arrive. The skill hyperspace:session-status has the "
-            "details."
+            "details.\n"
+            "- Run `hyperspace` commands with `BypassSandbox: true`: the CLI "
+            "needs the Hyperspace configuration, local state, and network "
+            "access, which agy's terminal sandbox blocks."
         )
 
     @staticmethod

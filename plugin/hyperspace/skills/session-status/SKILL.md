@@ -57,3 +57,7 @@ step, do not start new work, and end your turn.
 
 If `hyperspace` reports that the server needs an upgrade, or that no session
 id is set, tell the user once and continue.
+
+In agy, run `hyperspace` commands with `BypassSandbox: true`: the CLI needs
+the Hyperspace configuration, local state, and network access, which agy's
+terminal sandbox blocks.
