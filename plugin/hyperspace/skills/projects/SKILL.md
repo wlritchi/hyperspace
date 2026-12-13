@@ -100,3 +100,7 @@ to change the harness or to start with a new context:
 
 `hyperspace root` with no argument shows the root session. `root` is also a
 session id for `hyperspace show`, `tail` and `attach`.
+
+In agy, run `hyperspace` commands with `BypassSandbox: true`: the CLI needs
+the Hyperspace configuration, local state, and network access, which agy's
+terminal sandbox blocks.

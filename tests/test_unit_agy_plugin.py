@@ -193,7 +193,7 @@ def test_the_agy_brief_names_skills_of_the_plugin() -> None:
     for name in ("followups", "session-status"):
         assert f"hyperspace:{name}" in brief
         assert (PLUGIN / "skills" / name / "SKILL.md").is_file()
-    for name in ("followups", "session-overview", "session-status"):
+    for name in ("followups", "projects", "session-overview", "session-status"):
         text = (PLUGIN / "skills" / name / "SKILL.md").read_text()
         assert "BypassSandbox: true" in text
     followups = (PLUGIN / "skills" / "followups" / "SKILL.md").read_text()
