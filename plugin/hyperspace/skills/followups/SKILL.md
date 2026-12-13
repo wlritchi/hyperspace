@@ -73,6 +73,21 @@ follow-up can do its work with no other context.
 - Do not refer to files that only this session has (your scratchpad, your
   worktree). The follow-up starts in a new workspace state.
 
+## The project of a follow-up
+
+Each session has a project: the session that coordinates its work (see the
+skill hyperspace:projects). Select the project of the follow-up:
+
+- A follow-up that is part of the work of this session: add no option. The
+  follow-up shows under this session.
+- A successor that continues the task of this session: add `--sibling`. The
+  successor gets the project of this session. If the successor also
+  coordinates the open sessions under this session, move them to it before you
+  run `hyperspace done`:
+  `hyperspace project <successor id> --session <session id> ...`.
+- Work that is not part of the initiative of this session, for example a bug
+  in a different repository: add `--project root`.
+
 ## How to start it
 
 ```

@@ -28,7 +28,7 @@ from typing import Any
 
 import httpx
 
-from hyperspace_client import agy_turns, backfill, launcher
+from hyperspace_client import agy_turns, backfill, launcher, projects
 from hyperspace_client.adapters import LocalSession
 from hyperspace_client.adapters.agy import ASK_TOOL, HARNESS, Agy, process_start
 from hyperspace_client.api import Api, ApiError
@@ -270,7 +270,9 @@ class _Hook:
         )
         if workspace and self.cfg.excludes(workspace):
             return ""
-        return self.adapter.session_brief(self.sid)
+        brief = self.adapter.session_brief(self.sid)
+        line = projects.project_brief(self.cfg, state, HARNESS, self.sid, "Read")
+        return f"{brief}\n{line}" if line else brief
 
     def _resume_check(self, state: State) -> str | None:
         """The reason to block the first turn of a resumed process, if

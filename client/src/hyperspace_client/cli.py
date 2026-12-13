@@ -7,6 +7,7 @@ import getpass
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -30,6 +31,7 @@ from hyperspace_client import (
     credentials,
     drivers,
     launcher,
+    projects,
     reach,
 )
 from hyperspace_client import config as config_mod
@@ -39,7 +41,7 @@ from hyperspace_client.adapters.agy import LOG as AGY_LOG
 from hyperspace_client.adapters.agy import SESSION_ENV as AGY_SESSION_ENV
 from hyperspace_client.adapters.agy import Agy
 from hyperspace_client.adapters.claude_code import TRANSCRIPT, ClaudeCode
-from hyperspace_client.api import MAX_PAGE, Api, ApiError, NotFound
+from hyperspace_client.api import MAX_PAGE, Api, ApiError, NotFound, ProjectConflict
 from hyperspace_client.checkpoint import checkpoint
 from hyperspace_client.children import link_children
 from hyperspace_client.config import HARNESSES, Config, ConfigError
@@ -69,15 +71,20 @@ from hyperspace_protocol import (
     CAP_LAUNCH,
     CAP_LIST_CURSOR,
     CAP_LIVENESS,
+    CAP_PROJECTS,
     CAP_SESSION_ORIGIN,
     CAP_SESSION_STATUS,
+    ROOT,
     STATUSES,
     Launch,
     LaunchRequest,
+    ProjectEvent,
     SessionStateBody,
     SessionSummary,
     StatusEvent,
     ValidationError,
+    validate_project_request,
+    validate_root_request,
     validate_session_id,
     validate_status_request,
 )
@@ -117,6 +124,9 @@ _LS_STATUSES = (*STATUSES, "none")
 STALLED_AFTER = 30
 # The page size of `ls` with no `--limit`.
 LS_LIMIT = 50
+# A full session id of Claude Code or agy, which `resolve_session` does not
+# look up as a prefix.
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # The CLI's message for a timeout of a request.
 TIMEOUT_MESSAGE = (
     "the server did not answer in time; it may be busy or its storage slow"
@@ -582,6 +592,8 @@ def _print_status_table(sessions: list[SessionSummary], stalled_after: float) ->
 
 def cmd_ls(args: argparse.Namespace, cfg: Config) -> int:
     url, token = cfg.require_server()
+    if args.tree and not args.open:
+        raise Exit(2, "--tree needs --open")
     with_status = args.open or bool(args.status)
     filters: dict[str, str | list[str]] = {
         "harness": args.harness or "",
@@ -598,6 +610,18 @@ def cmd_ls(args: argparse.Namespace, cfg: Config) -> int:
             api.require_capability(CAP_SESSION_STATUS)
         if not args.all and api.has_capability(CAP_CHILD_SESSIONS):
             filters["top_level"] = "1"
+        if args.tree:
+            require_projects(api)
+            sessions, root = api.sessions_and_root(args.limit, **filters)
+            if args.json:
+                if root is not None and not any(
+                    s["session_id"] == root["session_id"] for s in sessions
+                ):
+                    sessions.insert(0, root)
+                print(json.dumps(sessions, indent=2))
+            else:
+                _print_tree(sessions, root, args.stalled_after * 60)
+            return 0
         if args.all_pages:
             sessions = list(api.all_sessions(args.limit, **filters))
             if len(sessions) >= MAX_PAGE and not api.has_capability(CAP_LIST_CURSOR):
@@ -635,8 +659,13 @@ def cmd_ls(args: argparse.Namespace, cfg: Config) -> int:
 def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
     url, token = cfg.require_server()
     with Api(url, token) as api:
+        if args.session == ROOT:
+            args.session = resolve_session(api, ROOT)[1]
         harness = harness_of(api, args.session)
         manifest = api.manifest(harness, args.session)
+        with_projects = not args.json and api.has_capability(CAP_PROJECTS)
+        project_state = api.state(harness, args.session) if with_projects else None
+        under = _sessions_under(api, args.session) if with_projects else []
         children = (
             list(api.all_sessions(harness=harness, parent=args.session))
             if not args.json and api.has_capability(CAP_CHILD_SESSIONS)
@@ -660,6 +689,19 @@ def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
         linked = meta.get("links", {}).get(link)
         if linked:
             print(f"{link:<9} {printable(linked)}")
+    info = project_state.get("project") if project_state is not None else None
+    if project_state is not None and info is not None:
+        if info.get("root"):
+            print("project   none: this is the root session")
+        else:
+            print(f"project   {_project_label(info['project'])} [{info['rule']}]")
+        shown = projects.ref_label(project_state.get("shown_under"))
+        print(printable(f"shown     under {shown}"))
+        via = project_state.get("via")
+        if via is not None:
+            print(
+                printable(f"via       {projects.ref_label(via)} ({via['session_id']})")
+            )
     automation = meta.get("automation")
     if automation:
         print(f"automation {printable(automation)}")
@@ -706,6 +748,9 @@ def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
                 f"{(meta.get('title') or '')[:50]}"
             )
             print(printable(line.rstrip()))
+    if under:
+        print("sessions under it:")
+        _print_short(under)
     if started:
         print("started sessions:")
         for s in started:
@@ -941,8 +986,10 @@ def _write_all(
         ctx.api.require_capability(CAP_SESSION_STATUS)
         failed = 0
         current = _current(ctx.state)
+        done = request["status"] == "done" and ctx.api.has_capability(CAP_PROJECTS)
         for sid in sids:
             harness = harness_of(ctx.api, sid, current)
+            under = _under_count(ctx.api, harness, sid) if done else 0
             event = set_status(ctx, sid, request, harness)
             if event is None and ctx.state.wanted_status(harness, sid):
                 print(f"{sid}: queued {request['status']} until the next sync")
@@ -958,9 +1005,33 @@ def _write_all(
                 print(json.dumps(event))
             else:
                 print(f"{sid}: {_status_line(event)}")
+            if event is not None and under:
+                _print_heir(ctx.api, harness, sid, under)
         return 1 if failed else 0
 
     return _with_context(cfg, run)
+
+
+def _under_count(api: Api, harness: str, sid: str) -> int:
+    """The number of open sessions that show under a session, or 0 if the
+    server cannot tell."""
+    try:
+        return api.state(harness, sid).get("under", 0)
+    except (ApiError, httpx.HTTPError):
+        return 0
+
+
+def _print_heir(api: Api, harness: str, sid: str, count: int) -> None:
+    """After `done`: tell the agent where the sessions under the session
+    show now (see "Commands" in the projects spec)."""
+    try:
+        heir = api.state(harness, sid).get("heir")
+    except (ApiError, httpx.HTTPError):
+        return
+    sessions = (
+        "1 open session now shows" if count == 1 else f"{count} open sessions now show"
+    )
+    print(printable(f"{sessions} under {projects.ref_label(heir)}"))
 
 
 def cmd_status(args: argparse.Namespace, cfg: Config) -> int:
@@ -1086,11 +1157,333 @@ def tail(api: Api, sid: str, turns: int, harness: str = ClaudeCode.harness) -> s
 
 def cmd_tail(args: argparse.Namespace, cfg: Config) -> int:
     current = _current_for(cfg)
-    sid = _target(args.session) if args.session else _target(None, current)
     url, token = cfg.require_server()
     with Api(url, token) as api:
-        print(printable(tail(api, sid, args.n, harness_of(api, sid, current))))
+        if args.session == ROOT:
+            harness, sid = resolve_session(api, ROOT)
+        else:
+            sid = _target(args.session) if args.session else _target(None, current)
+            harness = harness_of(api, sid, current)
+        print(printable(tail(api, sid, args.n, harness)))
     return 0
+
+
+# --- Projects ------------------------------------------------------------------------------
+
+
+def require_projects(api: Api) -> None:
+    """Refuse a command of the projects spec on a server without
+    `projects`."""
+    if not api.has_capability(CAP_PROJECTS):
+        raise Exit(
+            1,
+            f"the server does not support projects (capability {CAP_PROJECTS}); "
+            "upgrade the server",
+        )
+
+
+def resolve_session(
+    api: Api, value: str, current: str | None = None
+) -> tuple[str, str]:
+    """The harness and the id of a session that the user names: `root` (the
+    root session), a session id, or the start of the id of an open
+    session."""
+    if value == ROOT:
+        require_projects(api)
+        root = api.root()["root"]
+        if root is None:
+            raise Exit(
+                1, "the account has no root session; set one with `hyperspace root SID`"
+            )
+        return root["harness"], root["session_id"]
+    try:
+        validate_session_id(value)
+    except ValidationError as exc:
+        raise Exit(2, str(exc)) from None
+    if current is not None and value == current:
+        return current_harness(), value
+    if not _UUID.fullmatch(value):
+        found = {
+            s["session_id"]: s["harness"]
+            for s in api.all_sessions(None, open="1")
+            if s["session_id"].startswith(value)
+        }
+        if value in found:
+            return found[value], value
+        if len(found) == 1:
+            sid, harness = next(iter(found.items()))
+            return harness, sid
+        if len(found) > 1:
+            raise Exit(2, f"more than one open session matches {value}")
+    harness = harness_of(api, value)
+    try:
+        api.state(harness, value)
+    except NotFound:
+        raise Exit(1, f"no session matches {value}") from None
+    return harness, value
+
+
+def _source(by_user: bool) -> str:
+    """The source kind of a write from the CLI: the agent when the command
+    runs in a harness session, unless `by_user` is set."""
+    return "agent" if _in_session() and not by_user else "user"
+
+
+def _project_label(project: str) -> str:
+    return "root (the root session)" if project == ROOT else project
+
+
+def _path_up(api: Api, state: SessionStateBody) -> list[str]:
+    """The labels of the shown projects up from a session, to the top
+    level."""
+    out: list[str] = []
+    seen: set[str] = set()
+    ref = state.get("shown_under")
+    while ref is not None and ref["session_id"] not in seen and len(out) < 64:
+        seen.add(ref["session_id"])
+        out.append(f"{projects.ref_label(ref)} ({ref['session_id'][:8]})")
+        try:
+            ref = api.state(ref["harness"], ref["session_id"]).get("shown_under")
+        except NotFound:
+            break
+    return out
+
+
+def _sessions_under(api: Api, sid: str) -> list[SessionSummary]:
+    """The open sessions that show directly under `sid`."""
+    return [
+        s
+        for s in api.all_sessions(None, open="1", top_level="1")
+        if projects.shown_under(s) == sid
+    ]
+
+
+def _print_project(api: Api, harness: str, sid: str, as_json: bool) -> None:
+    state = api.state(harness, sid)
+    if as_json:
+        fields = ("project", "shown_under", "via", "under", "heir")
+        body: dict[str, Any] = dict(state)
+        print(json.dumps({k: body[k] for k in fields if k in body}, indent=2))
+        return
+    info = state.get("project")
+    if info is None:
+        raise Exit(1, "the server gave no project fields")
+    print(f"session   {sid}")
+    if info.get("root"):
+        print("project   none: this is the root session")
+    else:
+        print(f"project   {_project_label(info['project'])} [{info['rule']}]")
+    event = info.get("event")
+    if event is not None:
+        print(f"          {_project_event_line(event)}")
+    shown = projects.ref_label(state.get("shown_under"))
+    print(printable(f"shown     under {shown}"))
+    via = state.get("via")
+    if via is not None:
+        print(printable(f"via       {projects.ref_label(via)} ({via['session_id']})"))
+    path = _path_up(api, state)
+    if path:
+        print(printable(f"path      {' > '.join(path)}"))
+    under = _sessions_under(api, sid)
+    if under:
+        print(f"under it  {len(under)} open sessions:")
+        _print_short(under)
+
+
+def _project_event_line(event: ProjectEvent) -> str:
+    source = event["source"]
+    by = f"{source['kind']} on {source['host']}"
+    if "session_id" in source:
+        by += f" (session {source['session_id']})"
+    note = event.get("note")
+    note = f": {note}" if note else ""
+    return printable(f"set by {by}, {event['received'][:16]}{note}")
+
+
+def _print_short(sessions: list[SessionSummary]) -> None:
+    for s in sessions:
+        status = s["state"].get("status")
+        line = (
+            f"  {s['session_id']}  {status['status'] if status else '-'}  "
+            f"{(s['metadata'].get('title') or '')[:50]}"
+        )
+        print(printable(line.rstrip()))
+
+
+def _move(
+    api: Api,
+    targets: list[tuple[str, str]],
+    project: str,
+    note: str | None,
+    by_user: bool,
+    current: str | None,
+) -> int:
+    """Write `project` as the project of each target. Return the exit
+    code."""
+    failed = 0
+    for harness, sid in targets:
+        base = api.state(harness, sid).get("project", {}).get("seq", 0)
+        body: dict[str, Any] = {
+            "project": project,
+            "source_kind": _source(by_user),
+            "base_seq": base,
+        }
+        cleaned = clean_note(note)
+        if cleaned is not None:
+            body["note"] = cleaned
+        if current and current != sid:
+            body["source_session"] = current
+        try:
+            request = validate_project_request(body)
+        except ValidationError as exc:
+            raise Exit(2, str(exc)) from None
+        try:
+            api.add_project(harness, sid, request)
+        except ProjectConflict:
+            print(f"{sid}: not moved: another writer moved it first", file=sys.stderr)
+            failed += 1
+            continue
+        except ApiError as exc:
+            if exc.code not in ("cycle", "root", "not_found"):
+                raise
+            why = "the project is not a session that this host can read"
+            if exc.code != "not_found":
+                why = exc.detail or exc.code
+            print(f"{sid}: not moved: {why}", file=sys.stderr)
+            failed += 1
+            continue
+        after = api.state(harness, sid)
+        print(
+            printable(
+                f"{sid}: project {_project_label(project)}; shows under "
+                f"{projects.ref_label(after.get('shown_under'))}"
+            )
+        )
+    return 1 if failed else 0
+
+
+def cmd_project(args: argparse.Namespace, cfg: Config) -> int:
+    current = _current_for(cfg)
+    url, token = cfg.require_server()
+    with Api(url, token) as api:
+        require_projects(api)
+        targets = [resolve_session(api, s, current) for s in args.session or []]
+        if not targets:
+            sid = _target(None, current)
+            targets = [(harness_of(api, sid, current), sid)]
+        if args.project is None:
+            for harness, sid in targets:
+                _print_project(api, harness, sid, args.json)
+            return 0
+        project = (
+            ROOT
+            if args.project == ROOT
+            else resolve_session(api, args.project, current)[1]
+        )
+        return _move(api, targets, project, args.note, args.by_user, current)
+
+
+def cmd_adopt(args: argparse.Namespace, cfg: Config) -> int:
+    current = _current_for(cfg)
+    project = _target(None, current)
+    url, token = cfg.require_server()
+    with Api(url, token) as api:
+        require_projects(api)
+        targets = [resolve_session(api, s, current) for s in args.sessions]
+        return _move(api, targets, project, args.note, args.by_user, current)
+
+
+def cmd_root(args: argparse.Namespace, cfg: Config) -> int:
+    current = _current_for(cfg)
+    url, token = cfg.require_server()
+    with Api(url, token) as api:
+        require_projects(api)
+        body = api.root()
+        if args.session is not None:
+            sid = resolve_session(api, args.session, current)[1]
+            request: dict[str, Any] = {
+                "session_id": sid,
+                "source_kind": _source(args.by_user),
+                "base_seq": body["seq"],
+            }
+            if current and current != sid:
+                request["source_session"] = current
+            try:
+                body = api.set_root(validate_root_request(request))
+            except ApiError as exc:
+                if exc.code != "stale_root":
+                    raise
+                raise Exit(1, "another writer set the root first; try again") from None
+        if args.json:
+            print(json.dumps(body, indent=2))
+            return 0
+        root = body["root"]
+        if root is None:
+            print("no root session")
+            return 0
+        print(printable(f"{root['session_id']}  {root.get('title') or ''}".rstrip()))
+        event = body.get("event")
+        if event is not None:
+            source = event["source"]
+            by = f"{source['kind']} on {source['host']}"
+            if "session_id" in source:
+                by += f" (session {source['session_id']})"
+            print(printable(f"set by {by}, {event['received'][:16]}"))
+    return 0
+
+
+def _launch_project(
+    api: Api, args: argparse.Namespace, origin: str | None
+) -> str | None:
+    """The project of a launch with `--project` or `--sibling`, or None."""
+    if args.project is None and not args.sibling:
+        return None
+    if args.project is not None and args.sibling:
+        raise Exit(1, "--project cannot have --sibling")
+    if not api.has_capability(CAP_PROJECTS):
+        print(
+            f"hyperspace: the server does not support projects (capability "
+            f"{CAP_PROJECTS}); the new session gets the default project",
+            file=sys.stderr,
+        )
+        return None
+    if args.sibling:
+        if origin is None:
+            raise Exit(1, "--sibling needs a current session")
+        info = api.state(current_harness(), origin).get("project", {})
+        return ROOT if info.get("root") else info.get("project", ROOT)
+    if args.project == ROOT:
+        return ROOT
+    return resolve_session(api, args.project, origin)[1]
+
+
+def _print_tree(
+    sessions: list[SessionSummary],
+    root: SessionSummary | None,
+    stalled_after: float,
+) -> None:
+    """`ls --open --tree`: the status table, with each session under its
+    shown project."""
+    now = time.time()
+    cells = {
+        s["session_id"]: status_row(s, now, stalled_after)
+        for s in [*sessions, *([root] if root else [])]
+    }
+    tree = projects.build(sessions, root, lambda s: cells[s["session_id"]][:2])
+    header = ["SESSION", "STATUS", "WHERE", "AGE", "TITLE", "NOTE"]
+    rows = [header]
+    for depth, s in tree.rows():
+        row = list(cells[s["session_id"]][2])
+        row[0] = "  " * depth + row[0]
+        if root is not None and s["session_id"] == root["session_id"]:
+            row[4] = "[root] " + row[4]
+        via = s["state"].get("via")
+        if via is not None:
+            row[5] = f"via {projects.ref_label(via)[:30]}" + (
+                f" · {row[5]}" if row[5] else ""
+            )
+        rows.append(row)
+    _print_table(rows)
 
 
 def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
@@ -1101,8 +1494,8 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     stalled_after = STALLED_AFTER * 60
     if args.new and args.session:
         raise Exit(1, "--new cannot have a session")
-    if not args.new and (args.host or args.workspace or args.harness):
-        raise Exit(1, "--host, --workspace and --harness need --new")
+    if not args.new and (args.host or args.workspace or args.harness or args.project):
+        raise Exit(1, "--host, --workspace, --harness and --project need --new")
     if args.new and args.no_remote and args.host not in (None, cfg.host):
         raise Exit(1, "--no-remote cannot start a session on a different host")
     try:
@@ -1116,8 +1509,18 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         ):
             filters["top_level"] = "1"
 
+        tree_mode = ctx.api.has_capability(CAP_PROJECTS)
+
         def sessions() -> list[SessionSummary]:
-            return list(ctx.api.all_sessions(None, **filters))
+            if not tree_mode:
+                return list(ctx.api.all_sessions(None, **filters))
+            found, root = ctx.api.sessions_and_root(None, **filters)
+            # The root row shows also when the root session is `done`.
+            if root is not None and not any(
+                s["session_id"] == root["session_id"] for s in found
+            ):
+                found.insert(0, root)
+            return found
 
         def remotes() -> dict[str, reach.Remote]:
             if args.no_remote:
@@ -1174,10 +1577,16 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
                 raise Exit(2, "--new needs a terminal")
             # A workspace with no host is a workspace on this host.
             host = args.host or (cfg.host if args.workspace else None)
-            message, _ = actions.new(load, host, args.workspace, args.harness)
+            project = args.project
+            if project is not None and project != ROOT:
+                require_projects(ctx.api)
+                project = resolve_session(ctx.api, project)[1]
+            message, _ = actions.new(load, host, args.workspace, args.harness, project)
             if message:
                 raise Exit(1, message)
             return 0
+        if args.session == ROOT:
+            args.session = resolve_session(ctx.api, ROOT)[1]
         if args.session:
             found = [r for r in load() if r.session_id.startswith(args.session)]
             if not found:
@@ -1198,7 +1607,9 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             except Exit as exc:
                 return exc.message
 
-        return attach.Picker(load, actions, cells, last_turns).run()
+        return attach.Picker(
+            load, actions, cells, last_turns, tree_mode=tree_mode
+        ).run()
     finally:
         ctx.api.close()
         state.close()
@@ -1338,6 +1749,9 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
                 if value is not None:
                     body[key] = value
             origin = _origin(state)
+            project = _launch_project(ctx.api, args, origin)
+            if project is not None:
+                body["project"] = project
             if origin:
                 # A server without `session-origin` ignores `origin`.
                 link = (
@@ -1445,6 +1859,7 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
     origin = _origin(ctx.state)
     if origin:
         item["origin"] = origin
+    project = _launch_project(ctx.api, args, origin)
     print("direct launch: no launch record", file=sys.stderr)
     adapter = cast(ClaudeCode, ctx.adapter)
     cwd = str(Path.cwd().resolve())
@@ -1473,6 +1888,15 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
         value = getattr(result, key)
         if value is not None:
             record[key] = value
+    if result.session and project is not None:
+        projects.save_project(
+            ctx.state,
+            args.harness,
+            result.session,
+            project,
+            _source(False),
+            origin,
+        )
     if args.json:
         print(json.dumps(record))
     elif result.session:
@@ -1933,6 +2357,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--effort", help="the effort of the session")
     p.add_argument("--name", help="the display name of the job")
     p.add_argument(
+        "--project",
+        metavar="PROJECT",
+        help="the project of the new session: a session id, a prefix, or root "
+        "(default: the current session)",
+    )
+    p.add_argument(
+        "--sibling",
+        action="store_true",
+        help="give the new session the project of the current session",
+    )
+    p.add_argument(
         "--wait",
         action="store_true",
         help="wait until the launch starts or fails, then print the session id "
@@ -2013,6 +2448,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--open", action="store_true", help="only sessions that are not done"
     )
     p.add_argument(
+        "--tree",
+        action="store_true",
+        help="with --open: each session under its shown project, all pages",
+    )
+    p.add_argument(
         "--status",
         action="extend",
         type=_status_values,
@@ -2088,6 +2528,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --new: the harness of the session (default: ask if the host "
         "can start more than one)",
     )
+    p.add_argument(
+        "--project",
+        metavar="PROJECT",
+        help="with --new: the project of the session: a session id, a prefix, "
+        "or root (default: root)",
+    )
     p.set_defaults(func=cmd_attach)
 
     p = sub.add_parser("tail", help="print the last turns of a session")
@@ -2133,6 +2579,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("session")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_show)
+
+    p = sub.add_parser(
+        "project",
+        help="show the project of a session, or move sessions to a project",
+    )
+    p.add_argument(
+        "project",
+        nargs="?",
+        metavar="PROJECT",
+        help="the new project: a session id, a prefix, or root",
+    )
+    p.add_argument(
+        "--session",
+        action="append",
+        metavar="SID",
+        help=f"a session to show or move (repeatable; default: ${SESSION_ENV})",
+    )
+    p.add_argument("--note", help="one line: why the session moves")
+    p.add_argument("--by-user", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_project)
+
+    p = sub.add_parser("adopt", help="move sessions under the current session")
+    p.add_argument("sessions", nargs="+", metavar="SID")
+    p.add_argument("--note", help="one line: why the sessions move")
+    p.add_argument("--by-user", action="store_true")
+    p.set_defaults(func=cmd_adopt)
+
+    p = sub.add_parser("root", help="show or set the root session of the account")
+    p.add_argument("session", nargs="?", metavar="SID")
+    p.add_argument("--by-user", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_root)
 
     p = sub.add_parser("grant", help="let another host read a session")
     p.add_argument("session")

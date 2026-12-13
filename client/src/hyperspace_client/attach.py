@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import curses
 import fcntl
+import json
 import logging
 import os
 import pty
@@ -27,7 +28,7 @@ from typing import Any
 
 import httpx
 
-from hyperspace_client import typeahead
+from hyperspace_client import projects, typeahead
 from hyperspace_client.adapters.agy import HARNESS as AGY
 from hyperspace_client.adapters.claude_code import HARNESS as CLAUDE_CODE
 from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
@@ -41,7 +42,7 @@ from hyperspace_client.status import printable
 from hyperspace_client.sync import Context
 from hyperspace_client.teleport import TeleportError, restore
 from hyperspace_client.typeahead import Choice, Question, directories
-from hyperspace_protocol import SessionSummary
+from hyperspace_protocol import ROOT, SessionSummary
 
 log = logging.getLogger("hyperspace")
 
@@ -104,6 +105,12 @@ STATUS_COLORS = {
 }
 # The most characters of the status column.
 STATUS_WIDTH = 24
+# The state key of the expanded rows of the tree, for each host: a JSON list
+# of session ids.
+EXPANDED = "attach_expanded:{}"
+# The statuses that a collapsed row counts in its summary: those whose
+# colour tells the user to act.
+ACT_COLORS = ("yellow", "red")
 
 
 @dataclass(frozen=True)
@@ -606,14 +613,18 @@ class Actions:
         host: str | None = None,
         workspace: str | None = None,
         harness: str | None = None,
+        project: str | None = None,
+        project_choices: Sequence[Choice] = (),
     ) -> tuple[str | None, str | None]:
         """Start a new session of `harness` on `host`, in `workspace`, and
         attach to it (see the attach new session spec and the attach new
         harness spec). Ask for the host, the harness and the workspace if they
-        are None. `found` gives the rows of the list. Return a message for the
-        list or None, and the new session id if it is known."""
+        are None. Ask for the project if it is None and `project_choices`
+        has choices (see "The attach list" in the projects spec). `found` gives
+        the rows of the list. Return a message for the list or None, and the
+        new session id if it is known."""
         try:
-            return self._new(found, host, workspace, harness)
+            return self._new(found, host, workspace, harness, project, project_choices)
         except (EOFError, KeyboardInterrupt):
             self.tell("")
             return "cancelled", None
@@ -626,6 +637,8 @@ class Actions:
         host: str | None,
         workspace: str | None,
         harness: str | None,
+        project: str | None = None,
+        project_choices: Sequence[Choice] = (),
     ) -> tuple[str | None, str | None]:
         remotes = {} if self.no_remote else dict(self.remotes())
         if harness is not None:
@@ -653,11 +666,26 @@ class Actions:
             workspace = self._choose_workspace(found(), host)
             if workspace is None:
                 return "cancelled", None
+        if project is None and project_choices:
+            question = Question("project of the new session", project_choices)
+            project = self.choose(question)
+            if project is None:
+                return "cancelled", None
+        # A session with no origin has the project `root` by default.
+        if project == ROOT:
+            project = None
         if host != self.ctx.host:
-            return self._new_there(host, remotes[host], workspace, harness), None
+            return (
+                self._new_there(host, remotes[host], workspace, harness, project),
+                None,
+            )
         if harness == AGY:
-            return self._new_agy(workspace)
-        return self._new_here(workspace)
+            shown, sid = self._new_agy(workspace)
+        else:
+            shown, sid = self._new_here(workspace)
+        if sid is not None and project is not None:
+            projects.save_project(self.ctx.state, harness, sid, project, "user", None)
+        return shown, sid
 
     def _harnesses_of(self, host: str, remotes: Mapping[str, Remote]) -> list[str]:
         """The harnesses that `host` can start, in the sequence of
@@ -802,13 +830,18 @@ class Actions:
         return None, settled.session
 
     def _new_there(
-        self, host: str, remote: Remote, workspace: str, harness: str
+        self,
+        host: str,
+        remote: Remote,
+        workspace: str,
+        harness: str,
+        project: str | None = None,
     ) -> str | None:
         way = self._host_way(host, remote)
         # A client that sends no harnesses does not know `--harness`.
         given = harness if remote.harnesses is not None else None
         command = new_argv(
-            way, remote.client, workspace, self.kube_context, remote.ssh, given
+            way, remote.client, workspace, self.kube_context, remote.ssh, given, project
         )
         kind = "an agy session" if harness == AGY else "a session"
         intro = [f"To start {kind} in {workspace} on {host}, run:"]
@@ -959,6 +992,11 @@ FOOTER = (
     " · / filter · s sort · r refresh · q quit"
     " · in a session, ctrl+z comes back here"
 )
+TREE_FOOTER = (
+    "↑↓ move · → ← expand · e all · enter attach · n new · t tail · T teleport"
+    " · v via · / filter · s sort · r refresh · q quit"
+    " · in a session, ctrl+z comes back here"
+)
 
 
 @dataclass
@@ -981,6 +1019,13 @@ class Picker:
     outside: bool = False
     # The curses attribute of each colour name. None until curses starts.
     palette: dict[str, int] | None = None
+    # The server has `projects`: the list is the tree of projects, with no
+    # groups of hosts.
+    tree_mode: bool = False
+    # The tree of the last `visible`, and the depth of each shown row.
+    tree: projects.Tree | None = None
+    depth: dict[str, int] = field(default_factory=dict[str, int])
+    expanded: set[str] | None = None
 
     def run(self) -> int:
         # Curses has a SIGTSTP handler only if the signal has none at the
@@ -1009,7 +1054,83 @@ class Picker:
     def visible(self) -> list[Row]:
         text = self.text.lower()
         found = [r for r in self.found if not text or self._matches(r, text)]
-        return ordered(found, self.cells, self.by_time)
+        if not self.tree_mode:
+            return ordered(found, self.cells, self.by_time)
+        by_id = {r.session_id: r for r in self.found}
+        root = next(
+            (r for r in self.found if projects.is_root(r.summary["state"])), None
+        )
+        self.tree = projects.build(
+            [r.summary for r in self.found],
+            root.summary if root is not None else None,
+            self._key,
+        )
+        if text:
+            # A flat list of the rows that match, in the order of the tree.
+            matched = {r.session_id for r in found}
+            rows = [(0, s) for _, s in self.tree.rows() if s["session_id"] in matched]
+        else:
+            expanded = self._expanded()
+            rows = self.tree.rows(lambda sid: sid in expanded)
+        self.depth = {s["session_id"]: d for d, s in rows}
+        return [by_id[s["session_id"]] for _, s in rows]
+
+    def _key(self, s: SessionSummary) -> tuple[float, ...]:
+        rank, when, _ = self.cells(s)
+        return (when, rank) if self.by_time else (rank, when)
+
+    def _expanded(self) -> set[str]:
+        """The expanded rows, from the state of the client for this
+        host."""
+        if self.expanded is None:
+            raw = self.actions.ctx.state.get(EXPANDED.format(self.actions.ctx.host))
+            try:
+                loaded = json.loads(raw) if raw else []
+            except ValueError:
+                loaded = []
+            self.expanded = {x for x in loaded if isinstance(x, str)}
+        return self.expanded
+
+    def _set_expanded(self, expanded: set[str]) -> None:
+        self.expanded = expanded
+        self.actions.ctx.state.put(
+            EXPANDED.format(self.actions.ctx.host), json.dumps(sorted(expanded))
+        )
+
+    def _toggle(self, current: Row | None, key: int) -> None:
+        """→ and `l` expand. ← and `h` collapse, or on a row that is
+        collapsed or has no sessions under it, select its project's row."""
+        if current is None or self.tree is None or self.text:
+            return
+        sid = current.session_id
+        expanded = set(self._expanded())
+        has = bool(self.tree.children(sid))
+        if key in (curses.KEY_RIGHT, ord("l")):
+            if has and sid not in expanded:
+                self._set_expanded(expanded | {sid})
+        elif has and sid in expanded:
+            self._set_expanded(expanded - {sid})
+        else:
+            parent = self.tree.parent(sid)
+            # The sessions under the root session have no indent, but the
+            # root row is their project's row.
+            shown = projects.shown_under(current.summary)
+            root = self.tree.root
+            if parent is None and root is not None and shown == root["session_id"]:
+                parent = shown
+            if parent is not None:
+                self.selected = parent
+
+    def _expand_all(self) -> None:
+        """`e`: expand all rows, or collapse all rows if all are
+        expanded."""
+        if self.tree is None:
+            return
+        projects_ = {sid for sid, rows in self.tree.under.items() if rows}
+        if projects_ <= self._expanded():
+            self._set_expanded(set())
+        else:
+            self._set_expanded(self._expanded() | projects_)
 
     def _matches(self, r: Row, text: str) -> bool:
         """`text` is the start of the session id, or is in the harness, the
@@ -1076,7 +1197,16 @@ class Picker:
             elif key == ord("v") and current is not None:
                 self._outside_action(scr, current, self.actions.choose_way)
             elif key == ord("n"):
-                self._new(scr)
+                self._new(scr, current)
+            elif self.tree_mode and key in (
+                curses.KEY_RIGHT,
+                curses.KEY_LEFT,
+                ord("l"),
+                ord("h"),
+            ):
+                self._toggle(current, key)
+            elif self.tree_mode and key == ord("e"):
+                self._expand_all()
             elif key == ord("s"):
                 self.by_time = not self.by_time
             elif key == ord("r"):
@@ -1134,14 +1264,33 @@ class Picker:
         self.reload()
         self.status = shown or ""
 
-    def _new(self, scr: Any) -> None:
+    def _new(self, scr: Any, current: Row | None = None) -> None:
         """Start a new session, attach to it, and then select its row."""
+        choices = self._project_choices(current)
         with self._outside(scr):
-            shown, sid = self.actions.new(lambda: self.found)
+            shown, sid = self.actions.new(lambda: self.found, project_choices=choices)
         self.reload()
         if sid is not None and any(r.session_id == sid for r in self.found):
             self.selected = sid
         self.status = shown or ""
+
+    def _project_choices(self, current: Row | None) -> list[Choice]:
+        """The choices of the project of a new session: the shown project
+        of the selected row (the default), the selected row, and `root`."""
+        if not self.tree_mode or current is None:
+            return []
+        out: list[Choice] = []
+        state = current.summary["state"]
+        if projects.is_root(state):
+            out.append(Choice(ROOT, "the root session"))
+        else:
+            shown = state.get("shown_under")
+            if shown is not None:
+                out.append(Choice(shown["session_id"], projects.ref_label(shown)))
+            out.append(Choice(current.session_id, current.title))
+            out.append(Choice(ROOT, "the root session"))
+        seen: set[str] = set()
+        return [c for c in out if not (c.value in seen or seen.add(c.value))]
 
     def _tail(self, scr: Any, row: Row) -> None:
         """Show the last turns in the normal terminal until the user presses
@@ -1198,7 +1347,7 @@ class Picker:
             ),
         )
         for r in shown:
-            if r.group != group:
+            if r.group != group and not self.tree_mode:
                 group = r.group
                 lines.append(([(GROUP_TITLES[group], 0)], curses.A_BOLD, None))
             lines.append((self._line(r, status_width, width), 0, r))
@@ -1221,7 +1370,8 @@ class Picker:
                 _put(scr, y, x, text, attr | color, width)
                 x += len(text)
         _put(scr, height - 2, 0, self.status, curses.A_BOLD, width)
-        _put(scr, height - 1, 0, FOOTER, curses.A_DIM, width)
+        footer = TREE_FOOTER if self.tree_mode else FOOTER
+        _put(scr, height - 1, 0, footer, curses.A_DIM, width)
         scr.refresh()
 
     def _color(self, name: str | None) -> int:
@@ -1235,21 +1385,38 @@ class Picker:
         _, _, cells = self.cells(r.summary)
         # A local session that has no running job cannot attach at once.
         no_job = r.group == HERE and (r.local is None or r.local.kind == "stopped")
+        # The root row shows also when the root session is `done`, in grey.
+        status = r.summary["state"].get("status")
+        done_root = (
+            self.tree_mode
+            and projects.is_root(r.summary["state"])
+            and status is not None
+            and status["status"] == "done"
+        )
+        grey = self._color("grey")
         label = _clean(cells[1])[:status_width]
         left = [
             ("  ", 0),
-            (cells[0][:8], self._color("grey") if no_job else 0),
+            (cells[0][:8], grey if no_job or done_root else 0),
             ("  ", 0),
             (label, self._color(status_color(label))),
             (" " * (status_width - len(label) + 2), 0),
         ]
         right: list[tuple[str, int]] = []
+        middle: list[tuple[str, int]] = []
+        if self.tree_mode:
+            tree_left, summary, path = self._tree_segments(r)
+            left += tree_left
+            right += summary
+            middle += path
         for tag, color in self._tags(r):
             right += [(" ", 0), (f"[{_clean(tag)}]", self._color(color))]
         right.append((f"  {cells[3]:>4}", 0))
         room = width - 1 - sum(len(t) for t, _ in left + right)
-        title = _clean(r.title)[: max(0, room)]
-        middle = [(title, 0)]
+        prefix = sum(len(t) for t, _ in middle)
+        title = _clean(r.title)[: max(0, room - prefix)]
+        middle.append((title, grey if done_root else 0))
+        title = "".join(t for t, _ in middle)
         note = _clean(cells[5])
         if note and room - len(title) > 2:
             middle.append((f"  {note}"[: room - len(title)], self._color("grey")))
@@ -1257,9 +1424,60 @@ class Picker:
         middle.append((" " * max(0, room - used), 0))
         return left + middle + right
 
+    def _tree_segments(
+        self, r: Row
+    ) -> tuple[list[tuple[str, int]], list[tuple[str, int]], list[tuple[str, int]]]:
+        """The parts of a row of the tree: the indent and the marker
+        (before the title), the summary of a collapsed row (at the right),
+        and in a filtered list, the titles of the shown projects in grey."""
+        tree = self.tree
+        if tree is None:
+            return [], [], []
+        sid = r.session_id
+        grey = self._color("grey")
+        if self.text:
+            path: list[str] = []
+            parent = tree.parent(sid)
+            seen = {sid}
+            while parent is not None and parent not in seen and len(path) < 8:
+                seen.add(parent)
+                path.append(self._title_of(parent))
+                parent = tree.parent(parent)
+            text = "".join(f"{_clean(t)[:20]} › " for t in reversed(path))
+            return [], [], [(text, grey)] if text else []
+        under = tree.descendants(sid)
+        indent = "  " * self.depth.get(sid, 0)
+        if not under:
+            return [(indent + "  ", 0)], [], []
+        expanded = sid in self._expanded()
+        left = [(indent + ("▾ " if expanded else "▸ "), 0)]
+        if expanded:
+            return left, [], []
+        now_cells = [self.cells(s)[2][1] for s in under]
+        counts: dict[str, int] = {}
+        for label in now_cells:
+            color = status_color(_clean(label))
+            if color in ACT_COLORS:
+                word = _clean(label).split(",", 1)[0].split(":", 1)[0]
+                counts[word] = counts.get(word, 0) + 1
+        summary = [(" ", 0), (str(len(under)), 0)]
+        for word, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+            color = status_color(word)
+            summary += [(" · ", 0), (f"{n} {word}", self._color(color))]
+        return left, summary, []
+
+    def _title_of(self, sid: str) -> str:
+        for r in self.found:
+            if r.session_id == sid:
+                return r.title or sid[:8]
+        return sid[:8]
+
     def _tags(self, r: Row) -> list[tuple[str, str | None]]:
         """The tags of a row, with their colour names."""
         tags: list[tuple[str, str | None]] = []
+        via = r.summary["state"].get("via")
+        if self.tree_mode and via is not None and not self.text:
+            tags.append((f"via {projects.ref_label(via)[:24]}", "grey"))
         if r.harness != CLAUDE_CODE:
             tags.append((r.harness, None))
         if r.action == CONFLICTED:

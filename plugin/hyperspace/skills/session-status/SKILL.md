@@ -28,6 +28,10 @@ You set the status only in these cases:
   A plan that the user did not execute yet, or work with a follow-up that
   failed to start, is not finished: do not mark it done.
 
+  If open sessions show under this session (the session brief says so, or
+  `hyperspace project` lists them), load the skill hyperspace:projects first.
+  After `done`, the command tells you where they show now.
+
 - **You wait for an event, not for the user.** Before you end the turn, run:
 
   ```

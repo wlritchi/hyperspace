@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from hyperspace_client import projects
 from hyperspace_client.adapters.claude_code import ClaudeCode
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -227,11 +228,13 @@ def test_plugin_commands_and_skills_only_call_the_cli() -> None:
 
 
 def test_overview_skill_lists_sessions_by_status() -> None:
-    # `--open` also lists the sessions with no status, usually old sessions
-    # from before session status.
+    # `--open` alone also lists the sessions with no status, usually old
+    # sessions from before session status. The tree needs `--open` for the
+    # root row, so the skill adds the status filter.
     text = (PLUGIN / "skills" / "session-overview" / "SKILL.md").read_text()
+    assert "hyperspace ls --open --tree --status working,waiting,ready" in text
     assert "hyperspace ls --status working,waiting,ready --json" in text
-    assert "--open" not in text
+    assert "--open\n" not in text and "--open --tree\n" not in text
 
 
 def _skill(name: str) -> tuple[str, str]:
@@ -289,3 +292,37 @@ def test_overview_skill_shows_follow_ups() -> None:
     _, body = _skill("session-overview")
     assert "`links.origin`" in body
     assert "a task of its own" in body
+
+
+def test_projects_skill() -> None:
+    description, body = _skill("projects")
+    assert "the project of open sessions" in description
+    assert "hand off the root session" in description
+    for rule in (
+        "hyperspace ls --open --tree",
+        "hyperspace tail <session id>",
+        "hyperspace adopt <session id>",
+        "hyperspace project <project id or root> --session <session id>",
+        "move them to the successor first",
+        "hyperspace root <new session id>",
+        "Mark the old root session done",
+    ):
+        assert rule in body
+
+
+def test_the_brief_line_names_a_skill_that_exists() -> None:
+    assert "hyperspace:projects" in projects.brief_line(1, False)
+    assert (PLUGIN / "skills" / "projects" / "SKILL.md").is_file()
+
+
+def test_followups_skill_selects_the_project() -> None:
+    _, body = _skill("followups")
+    for rule in (
+        "part of the work of this session: add no option",
+        "add `--sibling`",
+        "move them to it before you run `hyperspace done`",
+        "add `--project root`",
+    ):
+        assert rule in body
+    _, status = _skill("session-status")
+    assert "load the skill hyperspace:projects first" in status

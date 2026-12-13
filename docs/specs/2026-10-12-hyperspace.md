@@ -397,6 +397,16 @@ session, and lists the sessions that it started under "started sessions". A
 restore keeps `links.origin` from the server metadata, as it keeps
 `links.parent`, and a fork copies the origin of its source.
 
+Each session also has a _project_: the session that coordinates its work (see
+the [projects spec](2026-12-12-projects.md)). The project is not session
+metadata, because the adapter makes the metadata from the session's own
+transcript, and a different session must be able to move it. It is a list of
+project events on the server, as the status is a list of status events. A
+session with no project event gets its project from the session that continued
+in it, else from `links.origin`, else it is under the root session of the
+account. The project does not change `links.parent`, `links.origin` or whether
+a session is top-level.
+
 If subagents and child sessions are ever made into one model, subagents will
 change toward the model of the parent link, and not the reverse. Subagents are
 not child sessions in this model.
@@ -926,6 +936,14 @@ The server keeps a copy of `links.origin` in the session row, as it does for
 whether a session is top-level. An older server ignores `origin`, so the
 client sends a launch with `origin` only to a server with the capability, and
 else sends `parent`.
+
+The server also advertises `projects`, for project events
+(`POST /sessions/{harness}/{sid}/project`), the root pointer (`GET /root` and
+`PUT /root`), the project fields of the session state and of the list entries
+(`project`, `shown_under`, `via`, `under`, `heir`), `project=<sid>` for
+`GET /sessions`, the root entry of an open list, and `project` in a launch
+(see the [projects spec](2026-12-12-projects.md)). The client sends the
+commands of projects only to a server with the capability.
 
 `PUT /hosts/self` takes `kind` from old clients and ignores it. The server
 does not store it, and `GET /hosts` gives no `kind`, also for a host that an

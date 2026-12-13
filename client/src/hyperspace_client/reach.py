@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from hyperspace_protocol import MAX_REACH_ENTRIES
+from hyperspace_protocol import MAX_REACH_ENTRIES, validate_project_target
 
 SSH = "ssh"
 KUBECTL = "kubectl"
@@ -321,10 +321,12 @@ def new_argv(
     kube_context: str | None,
     ssh: Sequence[str] = DEFAULT_SSH,
     harness: str | None = None,
+    project: str | None = None,
 ) -> list[str]:
     """The command that starts a new session in `workspace` on the remote
     host, and attaches to it (see the attach new session spec). With no
-    `harness`, the command has no `--harness`, for an older client."""
+    `harness`, the command has no `--harness`, for an older client. With no
+    `project`, the command has no `--project`."""
     if not workspace_ok(workspace):
         raise ValueError(f"not an absolute path: {workspace!r}")
     command = [client, "attach", "--no-remote", "--new"]
@@ -333,6 +335,8 @@ def new_argv(
             raise ValueError(f"not a harness: {harness!r}")
         command.append(f"--harness={harness}")
     command.append(f"--workspace={workspace}")
+    if project is not None:
+        command.append(f"--project={validate_project_target(project)}")
     return _remote(way, command, kube_context, ssh)
 
 

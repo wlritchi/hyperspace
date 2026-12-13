@@ -532,3 +532,18 @@ def test_a_new_or_ended_process_has_no_timers(
     )
     run(cfg, hook_event_name=event, **fields)
     assert _timers(cfg) == (["cron:7aaf9d08"] if kept else [])
+
+
+def test_the_brief_of_a_project_session_has_the_project_line(cfg: Config) -> None:
+    state = State(cfg.state_dir)
+    state.put(
+        f"project_summary:claude-code:{SID}",
+        json.dumps({"at": time.time(), "under": 2, "root": False}),
+    )
+    state.close()
+    out, _ = run(cfg, hook_event_name="SessionStart", source="startup")
+    assert out == (
+        f"{BRIEF}\n- This session is the project of 2 open sessions. Load the "
+        "skill hyperspace:projects before you change, report on, or mark done "
+        "this work."
+    )

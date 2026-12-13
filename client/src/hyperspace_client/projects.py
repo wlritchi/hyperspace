@@ -1,0 +1,275 @@
+"""Projects on the client: the tree of open sessions under their shown
+projects (see the projects spec), for `ls --open --tree` and `attach`."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from hyperspace_client.api import Api, ApiError, NotFound, ProjectConflict
+from hyperspace_client.config import Config, ConfigError
+from hyperspace_client.state import State
+from hyperspace_protocol import (
+    ProjectRef,
+    ProjectRequest,
+    SessionStateBody,
+    SessionSummary,
+)
+
+log = logging.getLogger("hyperspace")
+
+# The state key of the project that the sync of a new session writes after
+# the first upload: a direct launch and `attach --new` have no launch record
+# on the server.
+_PENDING = "launch_project:{}:{}"
+
+
+def save_project(
+    state: State,
+    harness: str,
+    sid: str,
+    project: str,
+    source_kind: str,
+    source_session: str | None,
+) -> None:
+    """Save the project of a new session for its sync (`send_project`)."""
+    body: dict[str, Any] = {"project": project, "source_kind": source_kind}
+    if source_session and source_session != sid:
+        body["source_session"] = source_session
+    state.put(_PENDING.format(harness, sid), json.dumps(body))
+
+
+def send_project(api: Api, state: State, harness: str, sid: str) -> None:
+    """Write the saved project of a session as its first project event.
+    Keep it while the server does not have the session."""
+    key = _PENDING.format(harness, sid)
+    saved = state.get(key)
+    if not saved:
+        return
+    request = ProjectRequest(**json.loads(saved), base_seq=0)
+    try:
+        api.add_project(harness, sid, request)
+    except ProjectConflict:
+        log.info("%s: the session has a project already", sid)
+    except NotFound as exc:
+        if exc.detail != "project":
+            return
+        log.error("%s: project %s: not a session of this host", sid, request["project"])
+    except ApiError as exc:
+        if not 400 <= exc.status < 500:
+            raise
+        log.error("%s: project %s: %s", sid, request["project"], exc)
+    state.delete(key)
+
+
+def shown_under(summary: SessionSummary) -> str | None:
+    """The id of the shown project of a session, or None for the top
+    level."""
+    ref = summary["state"].get("shown_under")
+    return ref["session_id"] if ref else None
+
+
+def ref_label(ref: ProjectRef | None, empty: str = "the top level") -> str:
+    """A session on the path of projects, for the user: its title, else its
+    id."""
+    if ref is None:
+        return empty
+    return ref.get("title") or ref["session_id"]
+
+
+def is_root(state: SessionStateBody) -> bool:
+    return bool(state.get("project", {}).get("root"))
+
+
+@dataclass
+class Tree:
+    """The open sessions under their shown projects. The root session and
+    the sessions under it are at the top level with the sessions that show
+    at the top level, so that the root row does not move each row to the
+    right."""
+
+    # The root session, first, if the server gave it.
+    root: SessionSummary | None
+    top: list[SessionSummary] = field(default_factory=list[SessionSummary])
+    under: dict[str, list[SessionSummary]] = field(
+        default_factory=dict[str, list[SessionSummary]]
+    )
+
+    def children(self, sid: str) -> list[SessionSummary]:
+        return self.under.get(sid, [])
+
+    def descendants(self, sid: str) -> list[SessionSummary]:
+        """The sessions under `sid`, at each depth."""
+        out: list[SessionSummary] = []
+        seen = {sid}
+        stack = list(reversed(self.children(sid)))
+        while stack:
+            s = stack.pop()
+            if s["session_id"] in seen:
+                continue
+            seen.add(s["session_id"])
+            out.append(s)
+            stack.extend(reversed(self.children(s["session_id"])))
+        return out
+
+    def parent(self, sid: str) -> str | None:
+        """The session under which `sid` shows in the tree, or None at the
+        top level."""
+        for project, rows in self.under.items():
+            if any(s["session_id"] == sid for s in rows):
+                return project
+        return None
+
+    def rows(
+        self, expanded: Callable[[str], bool] | None = None
+    ) -> list[tuple[int, SessionSummary]]:
+        """The rows in the sequence of the list, with their depths: the root
+        row, the sessions at the top level, and under each row whose
+        `expanded` is true (all rows if it is None), its sessions."""
+        out: list[tuple[int, SessionSummary]] = []
+        seen: set[str] = set()
+
+        def add(s: SessionSummary, depth: int) -> None:
+            sid = s["session_id"]
+            if sid in seen:
+                return
+            seen.add(sid)
+            out.append((depth, s))
+            if expanded is None or expanded(sid):
+                for c in self.children(sid):
+                    add(c, depth + 1)
+
+        if self.root is not None:
+            add(self.root, 0)
+        for s in self.top:
+            add(s, 0)
+        return out
+
+
+def build(
+    sessions: Sequence[SessionSummary],
+    root: SessionSummary | None,
+    key: Callable[[SessionSummary], Any],
+) -> Tree:
+    """The tree of `sessions`, each level in the sequence of `key`. A
+    session whose shown project is not in the list shows at the top
+    level."""
+    if root is not None:
+        sessions = [s for s in sessions if s["session_id"] != root["session_id"]]
+    ids: Collection[str] = {s["session_id"] for s in sessions}
+    root_id = root["session_id"] if root is not None else None
+    tree = Tree(root)
+    for s in sorted(sessions, key=key):
+        project = shown_under(s)
+        if project is None or project == root_id or project not in ids:
+            tree.top.append(s)
+        else:
+            tree.under.setdefault(project, []).append(s)
+    # A cycle of shown projects cannot come from the server, but a list
+    # that two pages read at different times can have one. Its sessions go
+    # to the top level.
+    reachable = {s["session_id"] for _, s in tree.rows()}
+    for project, rows in tree.under.items():
+        lost = [s for s in rows if s["session_id"] not in reachable]
+        tree.top.extend(lost)
+        reachable.update(s["session_id"] for s in lost)
+        tree.under[project] = [s for s in rows if s not in lost]
+    return tree
+
+
+# --- The brief ---------------------------------------------------------------------
+
+# The state key of the project summary of a session: the time, the number of
+# open sessions under it, and whether it is the root session.
+_SUMMARY = "project_summary:{}:{}"
+# A saved summary that is older than this is not used for the brief.
+SUMMARY_AGE = 600.0
+# The time limit of the state read for the brief.
+BRIEF_TIMEOUT = 2.0
+
+
+def remember(state: State, harness: str, sid: str, body: SessionStateBody) -> None:
+    """Save the project summary of a state body from a server with
+    `projects`."""
+    if "under" not in body:
+        return
+    saved = {"at": time.time(), "under": body["under"], "root": is_root(body)}
+    state.put(_SUMMARY.format(harness, sid), json.dumps(saved))
+
+
+def summary(
+    state: State,
+    harness: str,
+    sid: str,
+    fetch: Callable[[], SessionStateBody | None],
+) -> tuple[int, bool] | None:
+    """The number of open sessions under a session, and whether it is the
+    root session: from the saved summary if it is newer than
+    `SUMMARY_AGE`, else from one state read (`fetch`). None if neither
+    tells."""
+    saved = state.get(_SUMMARY.format(harness, sid))
+    found: dict[str, Any] | None = None
+    if saved:
+        try:
+            found = json.loads(saved)
+        except ValueError:
+            found = None
+    if found is None or time.time() - float(found.get("at", 0)) > SUMMARY_AGE:
+        body = fetch()
+        if body is None or "under" not in body:
+            return None
+        remember(state, harness, sid, body)
+        return body["under"], is_root(body)
+    return int(found.get("under", 0)), bool(found.get("root"))
+
+
+def brief_line(under: int, root: bool, verb: str = "Load") -> str:
+    """The line of the session brief for the root session or a session with
+    open sessions under it, else "" (see "Agent guidance" in the projects
+    spec). `verb` is the word of the harness for the use of a skill."""
+    if not root and not under:
+        return ""
+    noun = "session" if under == 1 else "sessions"
+    what = f"This session is the project of {under} open {noun}"
+    if root:
+        what += " (the root session: of all sessions with no other project)"
+    return (
+        f"- {what}. {verb} the skill hyperspace:projects before you change, "
+        "report on, or mark done this work."
+    )
+
+
+def fetch_state(
+    url: str, token: str, harness: str, sid: str
+) -> SessionStateBody | None:
+    """One read of the state of a session with a short time limit, for a
+    hook. None if the server cannot be reached or does not answer."""
+    api = Api(url, token, timeout=BRIEF_TIMEOUT, list_timeout=BRIEF_TIMEOUT)
+    try:
+        return api.state(harness, sid)
+    except (ApiError, httpx.HTTPError) as exc:
+        log.info("%s: no project summary: %s", sid, exc)
+        return None
+    finally:
+        api.close()
+
+
+def project_brief(cfg: Config, state: State, harness: str, sid: str, verb: str) -> str:
+    """The project line of the brief of a session, or "" (`brief_line`)."""
+
+    def fetch() -> SessionStateBody | None:
+        try:
+            url, token = cfg.require_server()
+        except ConfigError as exc:
+            log.info("%s: no project summary: %s", sid, exc)
+            return None
+        return fetch_state(url, token, harness, sid)
+
+    found = summary(state, harness, sid, fetch)
+    return brief_line(*found, verb=verb) if found is not None else ""
