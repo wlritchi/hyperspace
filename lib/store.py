@@ -621,6 +621,37 @@ _WAKE_PENDING = """(
 )"""
 
 
+# 1 if the `continued-in` link of the session `s` can count (see
+# `Store._graph`): the session has no link, the target does not exist, or the
+# host of the latest metadata of `s` holds the lease of the target, has a
+# placement of it, or wrote metadata of it. Only the sessions with a link run
+# the subqueries.
+_CONTINUED_OK = """(
+    s.continued_in IS NULL
+    OR NOT EXISTS (
+        SELECT 1 FROM sessions t
+        WHERE t.account = s.account AND t.session_id = s.continued_in
+    )
+    OR EXISTS (
+        SELECT 1 FROM sessions t,
+            (SELECT m.host FROM metadata_events m WHERE m.session = s.id
+             ORDER BY m.id DESC LIMIT 1) AS a
+        WHERE t.account = s.account AND t.session_id = s.continued_in
+        AND (
+            (t.lease_state = 'held' AND t.lease_host = a.host)
+            OR EXISTS (
+                SELECT 1 FROM placements p
+                WHERE p.session = t.id AND p.host = a.host
+            )
+            OR EXISTS (
+                SELECT 1 FROM metadata_events m2
+                WHERE m2.session = t.id AND m2.host = a.host
+            )
+        )
+    )
+)"""
+
+
 @dataclass(frozen=True)
 class ListPosition:
     """The position of a session in the session list."""
@@ -2265,11 +2296,22 @@ class Store:
 
     def _graph(self, account: str) -> Graph:
         """The projects of the account, from one read of the columns in the
-        index `sessions_projects`."""
+        index `sessions_projects`.
+
+        A `continued-in` link gives the target the project of the session
+        that names it, so the rules use the link only if the host that wrote
+        the latest metadata of that session also holds the lease of the
+        target, has a placement of it, or wrote metadata of it. Else a host
+        could move a session of a different host with no read access to it.
+        A link to a session that does not exist stays: it changes nothing
+        until the session exists, and then the check applies."""
         rows = self._db.execute(
-            "SELECT session_id, harness, status, top_level, project, origin, "
-            "continued_in FROM sessions INDEXED BY sessions_projects "
-            "WHERE account = ?",
+            f"""
+            SELECT s.session_id, s.harness, s.status, s.top_level, s.project,
+                s.origin, s.continued_in, {_CONTINUED_OK} AS continued_ok
+            FROM sessions s INDEXED BY sessions_projects
+            WHERE s.account = ?
+            """,
             (account,),
         ).fetchall()
         latest = self._latest_root(account)
@@ -2282,7 +2324,7 @@ class Store:
                     bool(r["top_level"]),
                     r["project"],
                     r["origin"],
-                    r["continued_in"],
+                    r["continued_in"] if r["continued_ok"] else None,
                 )
                 for r in rows
             ),

@@ -421,6 +421,11 @@ def test_the_migration_fills_continued_in(tmp_path: Path) -> None:
                     "done" if sid == "old" else None,
                 ),
             )
+            db.execute(
+                "INSERT INTO metadata_events (session, host, received, body) "
+                "VALUES (?, 'laptop', '2026-12-12T00:00:00.000000Z', ?)",
+                (n, json.dumps(body)),
+            )
         db.commit()
     with closing(Store(data)) as migrated:
         assert migrated.session_state_with_projects(key("new"), "laptop", "all")[
@@ -485,3 +490,24 @@ def test_an_id_of_two_harnesses_needs_read_access_to_both(store: Store) -> None:
     with pytest.raises(NotFound):
         move(store, "s", "dup", host="agent-1", scope="own")
     move(store, "s", "dup", host="laptop", scope="all")
+
+
+def test_a_continued_in_link_counts_only_from_a_host_that_knows_the_target(
+    store: Store,
+) -> None:
+    make(store, "p")
+    make(store, "victim")
+    # A host names a session of a different host as the continuation of
+    # its own session, which has the project p.
+    make(store, "claim", AGENT, links={"continued_in": "victim"})
+    move(store, "claim", "p", host="laptop")
+    assert state(store, "victim")["project"] == {
+        "project": ROOT,
+        "rule": "default",
+        "seq": 0,
+    }
+    # The same link from the host of the target counts.
+    make(store, "own", links={"continued_in": "victim"})
+    move(store, "own", "p")
+    assert state(store, "victim")["project"]["rule"] == "continued"
+    assert shown(store, "victim") == "p"
