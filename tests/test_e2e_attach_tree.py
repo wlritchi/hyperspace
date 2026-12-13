@@ -196,3 +196,18 @@ def test_a_server_without_projects_keeps_the_groups(state: State) -> None:
     p.tree_mode = False
     assert {r.group for r in p.visible()} == {"here"}
     assert len(p.visible()) == 6
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_a_done_root_row_is_grey_and_a_row_can_have_a_via_tag(state: State) -> None:
+    s = tree()
+    st: Any = s["alone"]["state"]
+    st["via"] = {"harness": H, "session_id": "x", "title": "a done step"}
+    p, _ = picker(list(s.values()), state)
+    screen = Screen(-1, ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    grey = attach.Picker._color(p, "grey")  # pyright: ignore[reportPrivateUsage]
+    y = next(y for y, line in screen.lines.items() if "root work" in line)
+    assert any(t.startswith("root work") and a & grey for t, a in screen.attrs[y])
+    y = next(y for y, line in screen.lines.items() if "alone" in line)
+    assert "[via a done step]" in screen.lines[y]

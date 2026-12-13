@@ -1385,10 +1385,19 @@ class Picker:
         _, _, cells = self.cells(r.summary)
         # A local session that has no running job cannot attach at once.
         no_job = r.group == HERE and (r.local is None or r.local.kind == "stopped")
+        # The root row shows also when the root session is `done`, in grey.
+        status = r.summary["state"].get("status")
+        done_root = (
+            self.tree_mode
+            and projects.is_root(r.summary["state"])
+            and status is not None
+            and status["status"] == "done"
+        )
+        grey = self._color("grey")
         label = _clean(cells[1])[:status_width]
         left = [
             ("  ", 0),
-            (cells[0][:8], self._color("grey") if no_job else 0),
+            (cells[0][:8], grey if no_job or done_root else 0),
             ("  ", 0),
             (label, self._color(status_color(label))),
             (" " * (status_width - len(label) + 2), 0),
@@ -1406,7 +1415,7 @@ class Picker:
         room = width - 1 - sum(len(t) for t, _ in left + right)
         prefix = sum(len(t) for t, _ in middle)
         title = _clean(r.title)[: max(0, room - prefix)]
-        middle.append((title, 0))
+        middle.append((title, grey if done_root else 0))
         title = "".join(t for t, _ in middle)
         note = _clean(cells[5])
         if note and room - len(title) > 2:
@@ -1466,6 +1475,9 @@ class Picker:
     def _tags(self, r: Row) -> list[tuple[str, str | None]]:
         """The tags of a row, with their colour names."""
         tags: list[tuple[str, str | None]] = []
+        via = r.summary["state"].get("via")
+        if self.tree_mode and via is not None and not self.text:
+            tags.append((f"via {projects.ref_label(via)[:24]}", "grey"))
         if r.harness != CLAUDE_CODE:
             tags.append((r.harness, None))
         if r.action == CONFLICTED:
