@@ -891,6 +891,13 @@ The CLI gives the overview stories their commands:
   command with an explicit session id still works. The source is `agent` when
   the command runs in a Claude Code session, and `user` otherwise or with
   `--by-user`.
+- With a server that has `projects` ([projects spec](2026-12-12-projects.md)):
+  `hyperspace ls --open --tree` shows each open session under its shown
+  project, with the root session first. `hyperspace project [PROJECT]` shows
+  or moves the project of a session, `hyperspace adopt SID...` moves sessions
+  under the current session, and `hyperspace root [SID]` shows or sets the
+  root session. `root` is an alias of the root session for `show`, `tail` and
+  `attach`.
 
 The plugin adds:
 
@@ -901,7 +908,9 @@ The plugin adds:
   gives the sessions with no status, usually old sessions from before session
   status;
 - a skill that tells an agent when and how to start a follow-up session
-  ([follow-ups spec](2026-11-30-followups.md), "The follow-ups skill").
+  ([follow-ups spec](2026-11-30-followups.md), "The follow-ups skill");
+- a skill for a project session and the root session
+  ([projects spec](2026-12-12-projects.md), "Agent guidance").
 
 This changes the main spec's decision "v1 has no skill". The skills only call
 the CLI; the plugin still holds no logic.

@@ -410,4 +410,6 @@ Recorded on 2026-11-30:
   start its follow-ups and run `hyperspace done`. This change waits for data:
   the number of sessions that become `done` in the first weeks with the brief.
 - **A dashboard session.** A session that reads the list of open sessions,
-  gives them priorities, and keeps a dashboard for the user.
+  gives them priorities, and keeps a dashboard for the user. The
+  [projects spec](2026-12-12-projects.md) makes it the root session of the
+  account.
