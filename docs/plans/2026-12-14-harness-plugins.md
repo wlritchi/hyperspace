@@ -5,8 +5,8 @@ Spec: [2026-12-14-harness-plugins](../specs/2026-12-14-harness-plugins.md).
 ## Decisions of this plan
 
 - Each phase of the spec is one branch and one merge. Phases 1 to 3 are
-  `refactor` commits (no change in behavior). Phase 4 is the first
-  `feat` commit.
+  `refactor` commits (no change in behavior). Phase 4 is the first `feat`
+  commit.
 - The built-in plugins go in `client/src/hyperspace_client/builtin/` as
   packages: `builtin/claude_code/` and `builtin/agy/`. The modules that move
   keep their history (`git mv`) and their test files.
@@ -18,7 +18,9 @@ Spec: [2026-12-14-harness-plugins](../specs/2026-12-14-harness-plugins.md).
   `installed_version`, `RunResult`, `child_env`, `without_option`) moves from
   `launcher.py` and `adapters/claude_code.py` to `launch_common.py` in phase
   1, before the other moves. This breaks the imports from `agy_driver.py` into
-  `launcher.py`.
+  `launcher.py`. The constants that both drivers use (`MAX_SESSIONS`,
+  `IDLE_STOP`, `RECHECK`, `EMPTY_JOB_AGE`, the resume limits and messages),
+  `process_start` and `SELF_ONLY_ENV` move with it.
 - Each phase keeps all tests of today green with no change to their expected
   values. A test may change its imports.
 
@@ -51,6 +53,32 @@ Spec: [2026-12-14-harness-plugins](../specs/2026-12-14-harness-plugins.md).
 8. Tests: the import boundary test and the word test of "Proof of the
    boundary". The word test has an allow list that phases 2 and 3 make
    shorter; it is empty of driver and hook lines after phase 3.
+
+What phase 1 did, in addition to the steps above:
+
+- The interface is version 1 of "Interface version 1" in the spec. The
+  `hooks`, `driver`, `sync` and `backfill` parts wrap the code of today.
+- The modules in `builtin/claude_code/`: `adapter.py`, `hooks.py`,
+  `launcher.py`, `children.py`, `backfill.py`, `notices.py` (the SessionStart
+  notice), `status.py` (`transition`, `on_hook`, `end_continued`) and
+  `plugin.py` (the parts and `HARNESS`). In `builtin/agy/`: `adapter.py`,
+  `db.py`, `driver.py`, `hooks.py`, `install.py`, `turns.py`, `status.py`
+  (`agy_transition`, `on_agy_hook`), `plugin.py` and `agy_plugin/`.
+  `status.py` of the core keeps the queue and the helpers of the machines
+  (`make_want`, `known_of`, `apply_want`).
+- The allow list of the word test is by top-level definition. After phase 1 it
+  has `registry.DEFAULT` and `registry.FIRST` (they stay), and `cmd_attach`,
+  `cmd_agy_plugin` and `build_parser` of `cli.py`, `attach.py` and `config.py`
+  (phase 3 removes them).
+- The help texts of some options of `cli.py` no longer name a harness.
+
+For later phases:
+
+- Phase 2 moves the two state machines from `builtin/*/status.py` into the one
+  machine of `status.py`, and removes `sync.after_sync`.
+- Phase 3 removes the protocols `JobFiles`, `JobDriver` and `TmuxDriver` of
+  `attach.py`, the `run_alone` and `close_job` of the driver part, and
+  `sync.before_sweep` (`parent` replaces it).
 
 ## Phase 2: hook events and one state machine
 

@@ -161,9 +161,11 @@ agy = "hyperspace_client.builtin.agy:HARNESS"
 
 Rules:
 
-- The client loads an entry point only when it needs that harness, and it
-  loads all of them only for commands that list harnesses (`launcher`,
-  `attach`, `sync` with no session). A hook loads one.
+- The client loads an entry point only when it needs that harness. It loads
+  all of them for commands that list harnesses (`launcher`, `attach`, `sync`),
+  for commands that find the current session (see "The current session"), and
+  for the child environment of a harness process (`session_vars`). A hook
+  loads one.
 - If two distributions register the same name, the client uses neither. It
   logs the two distributions. A built-in name does not win: the user must
   remove one.
@@ -182,6 +184,51 @@ The client uses a plugin only if the two are equal. Until the Codex plugin has
 full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
+
+### Interface version 1
+
+Version 1 is the interface of phase 1 (see "Phases"). Its parts wrap the code
+of the built-in harnesses of today, so that phase 1 changes no behavior.
+Phases 2 and 3 replace some parts, and increment the version. Version 1 is
+different from the sections below in these points:
+
+- `current_session(env)` gives `Current(session_id, variable, direct)`. The
+  core checks the session id, and an error names `variable`. The optional
+  `resolve_current(session_id, state)` changes the id to the session whose log
+  the process writes: a background job of Claude Code can have its own id. The
+  core opens the client state for it only if the selected harness has this
+  function. Both built-in plugins give `direct = False`, so the order of "The
+  current session" gives the result of today.
+- `noun` is the name of the harness program in messages, for example
+  `agy processes`. The default is `display_name`.
+- The adapter (`files`) has two more methods.
+  `sync_workspace(session_id, recorded)` gives the workspace of a session if
+  the harness keeps it (agy), else None, and then the rule of the main spec
+  applies. `excerpt(log)` gives the end of the last reply of the agent, for
+  the status write at the end of a turn.
+- The restorer has `stub_reason`, the text of a stub refusal, and
+  `source_tool_results(config_dir, workspace, session_id)`, the directory of
+  the tool results that the arrival notice names.
+- `hooks` has `handle(payload, notices) -> str | None`: the work of a hook
+  call of today. Phase 2 replaces it with `translate`, `render` and `extra`.
+- `driver` makes the drivers of today: `config_dir`, `unavailable()`,
+  `direct_unavailable()`, `make(ctx, options)` and
+  `heartbeat(ctx, session_id, event)`, with the optional `run_alone` (the main
+  loop of a launcher with only this harness) and `close_job`
+  (`launcher --close-job`). `DriverOptions` holds the options of each command.
+  Phase 3 replaces this part with the primitives of "Drivers".
+- `integration` has only `install(client, force)`. Phase 3 adds `check` and
+  `vocabulary`.
+- `tail` has `log`, `prompts(data)` and `format_tail(data, turns)`.
+- `sync` is in version 1 only. `before_sweep(ctx)` links the child sessions of
+  Claude Code, which `parent` replaces. `after_sync(ctx, session)` ends a
+  session that continued in a background job of Claude Code.
+- `backfill` gives `select` and `run` of `hyperspace backfill-status`. Only
+  Claude Code has it.
+
+In phase 1, `attach.py` keeps its branches for each built-in harness. It types
+the drivers that it uses with its own protocols (`JobFiles`, `JobDriver`,
+`TmuxDriver`), so that it imports no plugin. Phase 3 removes them.
 
 ## Parts
 
@@ -493,9 +540,11 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
 
 - A test reads the imports of each core module. A core module must not import
   `hyperspace_client.builtin` or a plugin. Only the registry loads them.
-- A test fails if a core module has the words `claude`, `agy` or `codex`
-  outside a list of allowed lines (the default of `--harness` and the order of
-  "The current session").
+- A test fails if a core module has the words `claude`, `agy`, `codex` or
+  `antigravity` outside a list of allowed top-level definitions, each with its
+  reason (the default harness, the order of "The current session", and the
+  code that phase 3 removes). The name of a document is permitted: a word with
+  `spec` after it on the same line.
 - A test harness plugin in `tests/` registers a fake harness with each part.
   The end-to-end tests run sync, status, launch, wake, attach and restore for
   it, with a fake program.

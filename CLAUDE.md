@@ -11,8 +11,10 @@ source of truth for the model, the protocol, and the security rules.
 - `lib/`: server modules. They must not import the client.
 - `protocol/`: `hyperspace-protocol`, shared by the server and the client. No
   runtime dependencies.
-- `client/`: `hyperspace-client` with the `hyperspace` CLI and the harness
-  adapters.
+- `client/`: `hyperspace-client` with the `hyperspace` CLI. The built-in
+  harness plugins are in `client/src/hyperspace_client/builtin/`. They
+  register in the entry point group `hyperspace.harnesses`, and `registry.py`
+  loads them.
 - `scripts/`: admin scripts. They run inside the server container, on the data
   directory.
 - `tests/`: `test_unit_*` and `test_e2e_*`. `tests/conftest.py` puts `lib/` on
@@ -40,5 +42,6 @@ source of truth for the model, the protocol, and the security rules.
   Write prose and comments in ASD-STE100 style.
 - The repo is public. Do not commit private host names, internal URLs, or
   details of private infrastructure.
-- The server never parses transcript content. Harness knowledge belongs in
-  `client/src/hyperspace_client/adapters/`.
+- The server never parses transcript content. Harness knowledge belongs in a
+  harness plugin (`client/src/hyperspace_client/builtin/<harness>/`), not in
+  the core modules. `tests/test_unit_harness_boundary.py` checks this.
