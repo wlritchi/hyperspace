@@ -1098,6 +1098,7 @@ class Picker:
             [r.summary for r in self.found],
             root.summary if root is not None else None,
             self._key,
+            None if self.by_time else lambda s: self.cells(s)[0],
         )
         if text:
             # A flat list of the rows that match, in the order of the tree.

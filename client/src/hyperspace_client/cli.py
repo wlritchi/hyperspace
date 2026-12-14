@@ -1469,7 +1469,12 @@ def _print_tree(
         s["session_id"]: status_row(s, now, stalled_after)
         for s in [*sessions, *([root] if root else [])]
     }
-    tree = projects.build(sessions, root, lambda s: cells[s["session_id"]][:2])
+    tree = projects.build(
+        sessions,
+        root,
+        lambda s: cells[s["session_id"]][:2],
+        lambda s: cells[s["session_id"]][0],
+    )
     header = ["SESSION", "STATUS", "WHERE", "AGE", "TITLE", "NOTE"]
     rows = [header]
     for depth, s in tree.rows():

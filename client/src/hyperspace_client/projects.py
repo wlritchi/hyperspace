@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -156,10 +157,13 @@ def build(
     sessions: Sequence[SessionSummary],
     root: SessionSummary | None,
     key: Callable[[SessionSummary], Any],
+    rank: Callable[[SessionSummary], int] | None = None,
 ) -> Tree:
     """The tree of `sessions`, each level in the sequence of `key`. A
     session whose shown project is not in the list shows at the top
-    level."""
+    level. With `rank`, each level is first in the sequence of the counts
+    of each rank in a session and the sessions under it, at each depth:
+    more sessions in a lower rank come first."""
     if root is not None:
         sessions = [s for s in sessions if s["session_id"] != root["session_id"]]
     ids: Collection[str] = {s["session_id"] for s in sessions}
@@ -180,7 +184,24 @@ def build(
         tree.top.extend(lost)
         reachable.update(s["session_id"] for s in lost)
         tree.under[project] = [s for s in rows if s not in lost]
+    if rank is not None:
+        _sort_by_rollup(tree, rank)
     return tree
+
+
+def _sort_by_rollup(tree: Tree, rank: Callable[[SessionSummary], int]) -> None:
+    """Sort each level of `tree` by the counts of each rank in a session and
+    its descendants. The sort is stable, so sessions with the same counts
+    stay in the sequence of the key of `build`."""
+    sessions = [*tree.top, *(s for rows in tree.under.values() for s in rows)]
+    ranks = sorted({rank(s) for s in sessions})
+    counts: dict[str, tuple[int, ...]] = {}
+    for s in sessions:
+        found = Counter(rank(x) for x in [s, *tree.descendants(s["session_id"])])
+        counts[s["session_id"]] = tuple(-found[r] for r in ranks)
+    tree.top.sort(key=lambda s: counts[s["session_id"]])
+    for rows in tree.under.values():
+        rows.sort(key=lambda s: counts[s["session_id"]])
 
 
 # --- The brief ---------------------------------------------------------------------

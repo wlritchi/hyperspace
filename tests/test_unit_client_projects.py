@@ -72,6 +72,38 @@ def test_the_tree_puts_the_root_first_and_its_sessions_at_the_top() -> None:
     assert tree.parent("c") == "a" and tree.parent("b") is None
 
 
+def test_with_rank_each_level_is_in_the_sequence_of_the_counts_under_it() -> None:
+    # Rank 0 is ready, 2 is waiting, 4 is ready:idle. "p" is ready:idle
+    # with two ready sessions under it: (2, 0, 1). "w" is waiting with one
+    # ready session under it: (1, 1, 0). "r" is ready with nothing under it:
+    # (1, 0, 0).
+    found = [
+        s("r", rank=0),
+        s("w", rank=2),
+        s("w1", under="w", rank=0),
+        s("p", rank=4),
+        s("q", under="p", rank=4),
+        s("q1", under="q", rank=0),
+        s("p1", under="p", rank=0),
+    ]
+    tree = projects.build(found, None, key, key)
+    assert ids(tree.rows()) == [
+        (0, "p"),
+        (1, "q"),
+        (2, "q1"),
+        (1, "p1"),
+        (0, "w"),
+        (1, "w1"),
+        (0, "r"),
+    ]
+    # With the same counts, the sequence of `key` stays.
+    tree = projects.build([s("b", rank=4), s("a", rank=4)], None, key, key)
+    assert ids(tree.rows()) == [(0, "b"), (0, "a")]
+    # With no rank, only `key`.
+    tree = projects.build(found, None, key)
+    assert [sid for d, sid in ids(tree.rows()) if d == 0] == ["r", "w", "p"]
+
+
 def test_a_cycle_of_shown_projects_goes_to_the_top_level() -> None:
     tree = projects.build([s("x", under="y"), s("y", under="x")], None, key)
     assert sorted(sid for _, sid in ids(tree.rows())) == ["x", "y"]

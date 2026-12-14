@@ -128,7 +128,8 @@ def test_the_keys_expand_and_collapse(state: State) -> None:
     p.selected = s["p"]["session_id"]
     screen = Screen(curses.KEY_RIGHT, ord("q"))
     assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
-    assert titles(p) == ["root work", "a project", "task one", "task two", "alone"]
+    # "task two" is first: it is working, but a ready session is under it.
+    assert titles(p) == ["root work", "a project", "task two", "task one", "alone"]
     line = next(x for x in screen.lines.values() if "task two" in x)
     assert "  ▸ task two" in line
     # The state keeps the expanded rows for the next run.
@@ -148,9 +149,9 @@ def test_the_keys_expand_and_collapse(state: State) -> None:
     assert titles(p) == [
         "root work",
         "a project",
-        "task one",
         "task two",
         "deep task",
+        "task one",
         "alone",
     ]
     p._expand_all()  # pyright: ignore[reportPrivateUsage]
@@ -162,7 +163,7 @@ def test_the_filter_gives_a_flat_list_with_the_path(state: State) -> None:
     s = tree()
     p, _ = picker(list(s.values()), state)
     p.text = "task"
-    assert titles(p) == ["task one", "task two", "deep task"]
+    assert titles(p) == ["task two", "deep task", "task one"]
     screen = Screen(-1, ord("q"))
     p.text = "deep"
     assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
@@ -183,7 +184,7 @@ def test_n_offers_the_projects(state: State) -> None:
     choices: list[Any] = recorder.project_choices  # type: ignore[attr-defined]
     assert [(c.value, c.note) for c in choices] == [
         (s["p"]["session_id"], "a project"),
-        (s["t1"]["session_id"], "task one"),
+        (s["t2"]["session_id"], "task two"),
         ("root", "the root session"),
     ]
     p.selected = s["root"]["session_id"]
