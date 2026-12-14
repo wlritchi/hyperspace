@@ -965,8 +965,12 @@ class Store:
         clock: Callable[[], datetime] | None = None,
         read_connections: int = READ_CONNECTIONS,
         read_cache_bytes: int = READ_CACHE_BYTES,
+        on_writer_hold: Callable[[float], None] | None = None,
     ) -> None:
+        """`on_writer_hold` gets the time in seconds that each write
+        transaction held the writer connection, with its commit."""
         self.data_dir = data_dir
+        self._on_writer_hold = on_writer_hold
         self._clock = clock or (lambda: datetime.now(UTC))
         self._lock = threading.RLock()
         # `db` is the connection of the current transaction of the thread.
@@ -974,7 +978,7 @@ class Store:
         data_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir = data_dir / "logs"
         self.objects = ObjectStore(data_dir / "objects")
-        path = data_dir / "index.sqlite3"
+        path = self.index_path = data_dir / "index.sqlite3"
         self._writer = sqlite3.connect(
             path, check_same_thread=False, isolation_level=None
         )
@@ -4059,6 +4063,7 @@ class _Transaction:
         self._store = store
         self._depth_owner = False
         self._outer: sqlite3.Connection | None = None
+        self._begun = 0.0
 
     def __enter__(self) -> None:
         store = self._store
@@ -4074,6 +4079,7 @@ class _Transaction:
             if not writer.in_transaction:
                 writer.execute("BEGIN IMMEDIATE")
                 self._depth_owner = True
+                self._begun = time.monotonic()
         except BaseException:
             store._lock.release()
             raise
@@ -4092,3 +4098,5 @@ class _Transaction:
         finally:
             store._local.db = self._outer
             store._lock.release()
+            if self._depth_owner and store._on_writer_hold is not None:
+                store._on_writer_hold(time.monotonic() - self._begun)

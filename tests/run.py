@@ -15,6 +15,7 @@ loopback.
 # dependencies = [
 #     "pytest>=8",
 #     "zstandard",
+#     "prometheus-client",
 #     "starlette>=0.47",
 #     "httpx",
 #     "socksio",

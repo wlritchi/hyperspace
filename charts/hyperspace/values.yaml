@@ -48,6 +48,32 @@ server:
   readCacheBytes: ""
   # Requests that take longer are logged at INFO. Empty for the default (1).
   slowRequestSeconds: ""
+  # Seconds between two reads of the index files, which keep their pages in
+  # the page cache. "0" stops the reads. Empty for the default (30).
+  indexWarmSeconds: ""
+
+# Prometheus metrics on a separate port. The Service has the port, and the
+# Ingress does not route it. The endpoint has no authentication, so let only
+# Prometheus reach the port (for example, with a NetworkPolicy).
+metrics:
+  enabled: false
+  port: 9139
+  # A ServiceMonitor for the Prometheus Operator. Set the labels that the
+  # serviceMonitorSelector of your Prometheus needs.
+  serviceMonitor:
+    enabled: false
+    labels: {}
+    interval: ""  # empty: the interval of the Prometheus
+  # A PrometheusRule with recording rules for the p50 and p99 of each route,
+  # and an alert when the p99 of a route stays above p99Seconds.
+  prometheusRule:
+    enabled: false
+    labels: {}
+    p99Seconds: 2
+    # The alert ignores a route with fewer requests in the 15-minute window.
+    minRequests: 20
+    for: 15m
+    severity: warning
 
 # Secrets with read-only accounts files, for credentials that another system
 # makes (for example, a provisioner). Each key that ends in .toml is an

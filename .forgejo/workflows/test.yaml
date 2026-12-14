@@ -54,6 +54,15 @@ jobs:
             --set 'server.trustedProxies={10.0.0.0/8}' \
             --set 'accountsSecrets={runners,services}' > /tmp/full.yaml
           /tmp/kubeconform -strict -summary /tmp/default.yaml /tmp/full.yaml
+          # The ServiceMonitor and the PrometheusRule are CRDs: their schemas
+          # come from the CRDs catalog.
+          "$HELM" template t charts/hyperspace $SET \
+            --set metrics.enabled=true --set metrics.serviceMonitor.enabled=true \
+            --set metrics.serviceMonitor.interval=30s \
+            --set metrics.prometheusRule.enabled=true > /tmp/metrics.yaml
+          /tmp/kubeconform -strict -summary -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            /tmp/metrics.yaml
           # Flux sets the chart version of an OCI source to <version>+<digest>.
           # A label value must not contain "+", and kubeconform does not check
           # label values.

@@ -21,13 +21,15 @@ def _free_port() -> int:
 
 
 @pytest.fixture
-def server(tmp_path: Path) -> Iterator[tuple[str, Path]]:
+def server(tmp_path: Path) -> Iterator[tuple[str, Path, str]]:
     port = _free_port()
+    metrics_port = _free_port()
     data = tmp_path / "data"
     env = {
         **os.environ,
         "HYPERSPACE_DATA_DIR": str(data),
         "HYPERSPACE_PORT": str(port),
+        "HYPERSPACE_METRICS_PORT": str(metrics_port),
     }
     proc = subprocess.Popen(
         ["uv", "run", "-qs", str(ROOT / "server/hyperspace-server.py")],
@@ -50,15 +52,15 @@ def server(tmp_path: Path) -> Iterator[tuple[str, Path]]:
             if time.monotonic() > deadline:
                 pytest.fail("server did not start")
             time.sleep(0.2)
-        yield url, data
+        yield url, data, f"http://127.0.0.1:{metrics_port}/metrics"
     finally:
         proc.terminate()
         proc.wait(timeout=10)
 
 
 @pytest.mark.slow
-def test_server_script(server: tuple[str, Path]) -> None:
-    url, data = server
+def test_server_script(server: tuple[str, Path, str]) -> None:
+    url, data, metrics_url = server
     out = subprocess.run(
         [
             "uv",
@@ -100,3 +102,12 @@ def test_server_script(server: tuple[str, Path]) -> None:
     )
     r = httpx.get(f"{url}/v1/whoami", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 401
+
+    # The metrics port serves the requests above, and the index warmer made
+    # its first pass at startup.
+    metrics = httpx.get(metrics_url).text
+    assert (
+        'hyperspace_http_request_duration_seconds_count{method="GET",'
+        'route="/v1/whoami",status="401"} 1.0'
+    ) in metrics
+    assert "hyperspace_index_warm_duration_seconds_count 1.0" in metrics

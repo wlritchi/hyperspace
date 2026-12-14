@@ -15,6 +15,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -25,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
 import zstandard
 from starlette.applications import Starlette
@@ -76,6 +77,7 @@ from hyperspace_protocol import (
     validate_wake_request,
     validate_workspace,
 )
+from metrics import UNMATCHED_ROUTE, Metrics
 from store import (
     READ_CACHE_BYTES,
     READ_CONNECTIONS,
@@ -153,6 +155,13 @@ class Settings:
     # The time between two passes that record the claims of launches that
     # expired (see `Store.expire_launch_claims`).
     launch_sweep_seconds: float = 60.0
+    # The port of the Prometheus metrics. None: the server does not serve
+    # them.
+    metrics_port: int | None = None
+    metrics_host: str = "127.0.0.1"
+    # The time between two reads of the index files (see `IndexWarmer`). 0:
+    # no reads.
+    index_warm_seconds: float = 30.0
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -191,6 +200,11 @@ class Settings:
                 env.get("HYPERSPACE_READ_CACHE_BYTES", str(READ_CACHE_BYTES))
             ),
             slow_request_seconds=float(env.get("HYPERSPACE_SLOW_REQUEST_SECONDS", "1")),
+            metrics_port=int(env["HYPERSPACE_METRICS_PORT"])
+            if env.get("HYPERSPACE_METRICS_PORT")
+            else None,
+            metrics_host=env.get("HYPERSPACE_METRICS_HOST", "127.0.0.1"),
+            index_warm_seconds=float(env.get("HYPERSPACE_INDEX_WARM_SECONDS", "30")),
         )
 
 
@@ -487,6 +501,28 @@ def decode_cursor(cursor: str) -> ListPosition:
     return ListPosition(sort_key, harness, session_id)
 
 
+# The methods of the routes, and HEAD. The metrics count other methods as
+# "other", so that a client cannot add label values.
+_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE"})
+
+
+_PARAM_NAME = re.compile(r"[a-z_]{1,32}")
+
+
+def _param_names(scope: Scope) -> str:
+    """The names of the query parameters, sorted, or `-` for none. A name
+    that no API parameter could have is `?`, so that a client cannot put
+    arbitrary text in the log."""
+    query = scope.get("query_string", b"").decode("latin-1")
+    names = sorted(
+        {
+            name if _PARAM_NAME.fullmatch(name) else "?"
+            for name, _ in parse_qsl(query, keep_blank_values=True)
+        }
+    )
+    return ",".join(names) if names else "-"
+
+
 @dataclass
 class _RequestRecord:
     """What the request log needs to know from inside the request."""
@@ -502,15 +538,17 @@ _request: ContextVar[_RequestRecord | None] = ContextVar(
 class _RequestLog:
     """Log each HTTP request with its duration and its waits for the store
     connections: at INFO if it took longer than `slow_seconds`, else at DEBUG.
+    Also add the request to the metrics.
 
-    The log has the method, the path, the status, and the host of the
-    credential. It has no query string, no headers, and no body, so it has no
-    tokens and no transcript content.
+    The log has the method, the path, the names of the query parameters, the
+    status, and the host of the credential. It has no query values, no
+    headers, and no body, so it has no tokens and no transcript content.
     """
 
-    def __init__(self, app: ASGIApp, slow_seconds: float) -> None:
+    def __init__(self, app: ASGIApp, slow_seconds: float, metrics: Metrics) -> None:
         self.app = app
         self.slow_seconds = slow_seconds
+        self.metrics = metrics
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -527,20 +565,31 @@ class _RequestLog:
             await send(message)
 
         token = _request.set(record)
+        self.metrics.requests_in_progress.inc()
         with track_waits() as waits:
             try:
                 await self.app(scope, receive, send_status)
             finally:
                 _request.reset(token)
                 elapsed = time.monotonic() - start
+                self.metrics.requests_in_progress.dec()
+                # The router puts the matched route in the scope.
+                route = getattr(scope.get("route"), "path", UNMATCHED_ROUTE)
+                method = scope["method"]
+                if method not in _METHODS:
+                    method = "other"
+                self.metrics.observe_request(
+                    method, route, status, elapsed, waits.writer, waits.reader
+                )
                 slow = elapsed > self.slow_seconds
                 log.log(
                     logging.INFO if slow else logging.DEBUG,
-                    "%s %s %r status=%d time=%.3fs writer_wait=%.3fs "
+                    "%s %s %r params=%s status=%d time=%.3fs writer_wait=%.3fs "
                     "reader_wait=%.3fs host=%s",
                     "slow request" if slow else "request",
                     scope["method"],
                     scope["path"],
+                    _param_names(scope),
                     status,
                     elapsed,
                     waits.writer,
@@ -549,8 +598,15 @@ class _RequestLog:
                 )
 
 
-def create_app(store: Store, accounts: AccountSources, settings: Settings) -> Starlette:
+def create_app(
+    store: Store,
+    accounts: AccountSources,
+    settings: Settings,
+    metrics: Metrics | None = None,
+) -> Starlette:
     limiter = _Limiter(settings)
+    if metrics is None:
+        metrics = Metrics()
 
     def now() -> datetime:
         return datetime.now(UTC)
@@ -1395,6 +1451,10 @@ def create_app(store: Store, accounts: AccountSources, settings: Settings) -> St
         routes=routes,
         lifespan=lifespan,
         middleware=[
-            Middleware(_RequestLog, slow_seconds=settings.slow_request_seconds)
+            Middleware(
+                _RequestLog,
+                slow_seconds=settings.slow_request_seconds,
+                metrics=metrics,
+            )
         ],
     )

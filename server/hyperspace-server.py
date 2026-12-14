@@ -13,6 +13,7 @@ Configuration is in environment variables; see "Configuration" in the spec.
 #     "starlette>=0.47",
 #     "uvicorn>=0.35",
 #     "zstandard>=0.23",
+#     "prometheus-client>=0.21",
 #     "hyperspace-protocol",
 # ]
 #
@@ -31,7 +32,9 @@ import uvicorn
 
 from accounts import AccountSources
 from app import Settings, create_app
+from metrics import Metrics
 from store import Store
+from warm import IndexWarmer
 
 
 def main() -> None:
@@ -41,10 +44,12 @@ def main() -> None:
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     settings = Settings.from_env()
+    metrics = Metrics()
     store = Store(
         settings.data_dir,
         read_connections=settings.read_connections,
         read_cache_bytes=settings.read_cache_bytes,
+        on_writer_hold=metrics.writer_hold_seconds.observe,
     )
     cut = store.recover()
     if cut:
@@ -54,7 +59,17 @@ def main() -> None:
     accounts = AccountSources(
         settings.data_dir / "accounts.toml", settings.accounts_dir
     )
-    app = create_app(store, accounts, settings)
+    app = create_app(store, accounts, settings, metrics)
+    if settings.index_warm_seconds > 0:
+        # The process never closes the warmer: see `IndexWarmer`.
+        IndexWarmer(
+            store.index_path,
+            settings.index_warm_seconds,
+            on_pass=metrics.observe_warm,
+            slow_seconds=settings.slow_request_seconds,
+        ).start()
+    if settings.metrics_port is not None:
+        metrics.serve(settings.metrics_host, settings.metrics_port)
     uvicorn.run(
         app,
         host=settings.listen_host,

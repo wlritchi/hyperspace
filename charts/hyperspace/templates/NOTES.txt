@@ -21,3 +21,8 @@ No ingress is enabled. Clients need a route to the service
 server.trustedProxies is empty. Behind a proxy, all clients then share one
 address for the failed-auth limit. Set it to the proxy's addresses.
 {{- end }}
+{{- if .Values.metrics.enabled }}
+
+Prometheus metrics are on port {{ .Values.metrics.port }} of the service, at
+/metrics, with no authentication. Let only Prometheus reach that port.
+{{- end }}

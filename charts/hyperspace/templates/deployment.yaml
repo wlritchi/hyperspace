@@ -51,6 +51,10 @@ spec:
           ports:
             - name: http
               containerPort: 8139
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+            {{- end }}
           env:
             - name: HYPERSPACE_DATA_DIR
               value: /data
@@ -70,11 +74,18 @@ spec:
                 "HYPERSPACE_GLOBAL_FAILED_AUTH_PER_MINUTE" .Values.server.globalFailedAuthPerMinute
                 "HYPERSPACE_READ_CONNECTIONS" .Values.server.readConnections
                 "HYPERSPACE_READ_CACHE_BYTES" .Values.server.readCacheBytes
-                "HYPERSPACE_SLOW_REQUEST_SECONDS" .Values.server.slowRequestSeconds }}
+                "HYPERSPACE_SLOW_REQUEST_SECONDS" .Values.server.slowRequestSeconds
+                "HYPERSPACE_INDEX_WARM_SECONDS" .Values.server.indexWarmSeconds }}
             {{- if $value }}
             - name: {{ $name }}
               value: {{ $value | quote }}
             {{- end }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - name: HYPERSPACE_METRICS_HOST
+              value: "0.0.0.0"
+            - name: HYPERSPACE_METRICS_PORT
+              value: {{ .Values.metrics.port | quote }}
             {{- end }}
             {{- if .Values.accountsSecrets }}
             - name: HYPERSPACE_ACCOUNTS_DIR

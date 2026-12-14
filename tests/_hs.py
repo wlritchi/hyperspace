@@ -28,6 +28,7 @@ from hyperspace_client.adapters.claude_code import ClaudeCode, sanitize_path
 from hyperspace_client.api import Api
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context
+from metrics import Metrics
 from store import Store
 
 
@@ -37,6 +38,7 @@ class Server:
     app: Any
     tokens: dict[str, str] = field(default_factory=dict[str, str])
     clients: list[TestClient] = field(default_factory=list[TestClient])
+    metrics: Metrics = field(default_factory=Metrics)
 
     def api(self, who: str) -> Api:
         client = TestClient(
@@ -86,13 +88,15 @@ def make_server(
         )
     )
     config = Settings(**{"data_dir": data, "requests_per_minute": 100_000, **settings})
+    metrics = Metrics()
     store = Store(
         data,
         read_connections=config.read_connections,
         read_cache_bytes=config.read_cache_bytes,
+        on_writer_hold=metrics.writer_hold_seconds.observe,
     )
-    app = create_app(store, AccountSources(path), config)
-    return Server(store, app, tokens)
+    app = create_app(store, AccountSources(path), config, metrics)
+    return Server(store, app, tokens, metrics=metrics)
 
 
 class FakeClaude:

@@ -789,6 +789,7 @@ installed `hyperspace` CLI (see "Plugin").
 - HTTP with Starlette and uvicorn. Uploads are request and response, so
   WebSocket gives no advantage.
 - `zstandard` for compression.
+- `prometheus-client` for the metrics.
 - SQLite from the standard library, in WAL mode, for the index. The server
   must handle thousands of sessions, range queries, and list filters.
 
@@ -1051,6 +1052,9 @@ All the files have the same format, and the server merges them:
 | `HYPERSPACE_READ_CONNECTIONS`              | 8                                 |
 | `HYPERSPACE_READ_CACHE_BYTES`              | 16 MiB per read connection        |
 | `HYPERSPACE_SLOW_REQUEST_SECONDS`          | 1                                 |
+| `HYPERSPACE_INDEX_WARM_SECONDS`            | 30 (0: off)                       |
+| `HYPERSPACE_METRICS_PORT`                  | none (no metrics endpoint)        |
+| `HYPERSPACE_METRICS_HOST`                  | `127.0.0.1`                       |
 
 `HYPERSPACE_TRUSTED_PROXIES` lists the proxies whose `X-Forwarded-For` the
 server trusts. Behind a proxy that is not in the list, all clients have the
@@ -1073,11 +1077,51 @@ the cache of a read connection at the start of a transaction if another
 connection wrote after its last transaction. Thus a read cache helps mostly in
 one request, and the writer's cache stays useful for longer.
 
+Because the server writes many times each minute, a read request reads most of
+its pages through the kernel page cache, not from its own cache. When the
+kernel reclaims that cache, each page comes from storage again. On slow
+storage this makes a list take seconds (see the
+[latency plan](../plans/2026-12-14-server-latency.md)). Thus a thread of the
+server reads the index file and its WAL file every
+`HYPERSPACE_INDEX_WARM_SECONDS`, so that the kernel keeps their pages and
+reads again the pages that it reclaimed, before a request needs them. The
+thread opens the index file once and never closes it: when a process closes a
+descriptor of a SQLite database, the kernel releases all POSIX locks of that
+process on the file, also those of the SQLite connections. A pass that takes
+longer than `HYPERSPACE_SLOW_REQUEST_SECONDS` is logged at INFO.
+
 The server logs each request with its duration, and the time that it waited
 for the writer connection and for a read connection. A request that takes
 longer than `HYPERSPACE_SLOW_REQUEST_SECONDS` is logged at INFO, the others at
-DEBUG. The log has the method, the path, the status, and the host name of the
-credential, but no query string, header, or body.
+DEBUG. The log has the method, the path, the names of the query parameters,
+the status, and the host name of the credential, but no query value, header,
+or body.
+
+### Metrics
+
+With `HYPERSPACE_METRICS_PORT`, the server serves Prometheus metrics at
+`/metrics` on that port and `HYPERSPACE_METRICS_HOST`. The port is not the API
+port, so that an ingress for the API does not expose the metrics. The endpoint
+has no authentication; the deployment lets only Prometheus reach it. The
+metrics contain no token, session id, query value, or transcript content:
+
+| Metric                                     | Type      | Labels                      |
+| ------------------------------------------ | --------- | --------------------------- |
+| `hyperspace_http_request_duration_seconds` | histogram | `method`, `route`, `status` |
+| `hyperspace_http_requests_in_progress`     | gauge     |                             |
+| `hyperspace_store_wait_seconds`            | histogram | `connection`                |
+| `hyperspace_store_writer_hold_seconds`     | histogram |                             |
+| `hyperspace_index_warm_duration_seconds`   | histogram |                             |
+| `hyperspace_index_warm_read_bytes_total`   | counter   |                             |
+
+`route` is the template of the matched route (for example
+`/v1/sessions/{harness}/{sid}/state`), or `unmatched`. `method` is `GET`,
+`HEAD`, `POST`, `PUT`, `DELETE`, or `other`. Thus a client cannot add label
+values. `hyperspace_store_wait_seconds` has one observation for each request
+and connection kind (`writer`, `reader`): the total wait of the request.
+`hyperspace_store_writer_hold_seconds` is the time from the start of a write
+transaction to the end of its commit; a slow commit shows slow storage. The
+endpoint also has the standard `process_*` and `python_info` metrics.
 
 ## Security
 
@@ -1534,7 +1578,7 @@ The chart contains:
   a replica count.
 - A PersistentVolumeClaim for `/data` (size, storage class, or an existing
   claim).
-- A Service on port 8139.
+- A Service on port 8139, and on the metrics port when metrics are on.
 - An optional Ingress (class, host, TLS secret, annotations). The default is
   no Ingress.
 - A restricted security context: uid and gid 10001, `fsGroup` 10001, a
@@ -1543,6 +1587,10 @@ The chart contains:
 - Liveness and readiness probes on `GET /healthz`.
 - Values for the server configuration (`trustedProxies`, `maxBody`, quotas and
   rates) and `extraEnv`.
+- Optional metrics (`metrics.enabled`, default off), with an optional
+  ServiceMonitor and an optional PrometheusRule for the Prometheus Operator.
+  The rule records the p50 and the p99 of each route over 15 minutes, and
+  alerts when the p99 of a route with enough requests stays above a threshold.
 
 The chart creates no credentials and holds no secrets. After an install, its
 `NOTES.txt` shows the `kubectl exec` command that runs

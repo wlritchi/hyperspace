@@ -1,0 +1,42 @@
+{{- if and .Values.metrics.enabled .Values.metrics.prometheusRule.enabled }}
+{{- $rule := .Values.metrics.prometheusRule }}
+{{- $selector := printf "namespace=%q, job=%q" .Release.Namespace (include "hyperspace.fullname" .) }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "hyperspace.fullname" . }}
+  labels:
+    {{- include "hyperspace.labels" . | nindent 4 }}
+    {{- with $rule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: {{ include "hyperspace.fullname" . }}
+      rules:
+        - record: hyperspace:http_request_duration_seconds:p99_15m
+          expr: >-
+            histogram_quantile(0.99, sum by (namespace, job, route, le)
+            (rate(hyperspace_http_request_duration_seconds_bucket{ {{- $selector -}} }[15m])))
+        - record: hyperspace:http_request_duration_seconds:p50_15m
+          expr: >-
+            histogram_quantile(0.5, sum by (namespace, job, route, le)
+            (rate(hyperspace_http_request_duration_seconds_bucket{ {{- $selector -}} }[15m])))
+        - record: hyperspace:http_requests:increase_15m
+          expr: >-
+            sum by (namespace, job, route)
+            (increase(hyperspace_http_request_duration_seconds_count{ {{- $selector -}} }[15m]))
+        - alert: HyperspaceSlowRequests
+          expr: >-
+            hyperspace:http_request_duration_seconds:p99_15m{ {{- $selector -}} } > {{ $rule.p99Seconds }}
+            and on (namespace, job, route)
+            hyperspace:http_requests:increase_15m{ {{- $selector -}} } >= {{ $rule.minRequests }}
+          for: {{ $rule.for }}
+          labels:
+            severity: {{ $rule.severity }}
+          annotations:
+            summary: Hyperspace requests are slow
+            description: >-
+              The p99 of {{ "{{ $labels.route }}" }} over 15 minutes is
+              {{ "{{ $value | humanizeDuration }}" }}, above {{ $rule.p99Seconds }}s.
+{{- end }}

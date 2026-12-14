@@ -54,8 +54,82 @@ The SQLite page caches of the server use at most 128 MiB for the writer plus
 `server.readConnections` times `server.readCacheBytes` for the reads (256 MiB
 in total with the defaults). Keep this total well under the memory limit of
 the pod, with room for the request bodies. A request that takes longer than
-`server.slowRequestSeconds` (default 1) goes to the log at INFO, with its time
-and its waits for the database connections.
+`server.slowRequestSeconds` (default 1) goes to the log at INFO, with its
+time, its waits for the database connections, and the names of its query
+parameters.
+
+The server reads its index files every `server.indexWarmSeconds` (default 30)
+to keep them in the page cache of the pod. Without these reads, a node that
+needs memory can reclaim that cache, and on network storage a list then takes
+seconds (see the [latency plan](plans/2026-12-14-server-latency.md)). The
+reads use about one index size of memory in the page cache. The index must
+still fit: give the pod a memory request that covers the page caches above and
+the index. For the lowest latency, put the PVC on storage with a low read
+latency.
+
+### Metrics
+
+The server can serve Prometheus metrics on a separate port. The Service has
+the port and the Ingress does not route it. The endpoint has no
+authentication, so let only Prometheus reach it. With the Prometheus Operator:
+
+```yaml
+metrics:
+  enabled: true
+  port: 9139
+  serviceMonitor:
+    enabled: true
+    # The labels that the serviceMonitorSelector of your Prometheus needs.
+    labels:
+      release: kube-prometheus-stack
+  prometheusRule:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+    p99Seconds: 2 # alert when the p99 of a route stays above this
+    minRequests: 20 # in 15 minutes; quieter routes do not alert
+    for: 15m
+```
+
+If a NetworkPolicy limits the ingress of the pod, add a rule that lets the
+Prometheus pods reach the metrics port, for example:
+
+```yaml
+- from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
+  ports:
+    - port: 9139
+      protocol: TCP
+```
+
+The p99 and the p50 of each route over 5 minutes:
+
+```promql
+histogram_quantile(0.99, sum by (route, le)
+  (rate(hyperspace_http_request_duration_seconds_bucket[5m])))
+histogram_quantile(0.5, sum by (route, le)
+  (rate(hyperspace_http_request_duration_seconds_bucket[5m])))
+```
+
+The PrometheusRule records the same over 15 minutes as
+`hyperspace:http_request_duration_seconds:p99_15m` and `:p50_15m`, and alerts
+with `HyperspaceSlowRequests`. To find the cause of a slow p99:
+
+- `hyperspace_store_wait_seconds{connection="writer"}`: requests that waited
+  for a write by another request.
+- `hyperspace_store_writer_hold_seconds`: long write transactions; a long
+  commit shows slow storage writes.
+- `hyperspace_index_warm_duration_seconds`: a long pass read the index from
+  storage, so the kernel had reclaimed its pages.
+- The container metrics of the pod (cAdvisor), for example
+  `rate(container_pressure_io_stalled_seconds_total[5m])` and
+  `rate(container_fs_reads_total[5m])`: time stalled on storage, and reads
+  that the page cache did not serve.
 
 ## 2. Create credentials
 
