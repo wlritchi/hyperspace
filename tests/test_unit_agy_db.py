@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from agy_db_fixture import add_step, ld, make_db, rewind
-from hyperspace_client.adapters import agy_db
-from hyperspace_client.adapters.agy_db import RowLog
+from hyperspace_client.builtin.agy import db as agy_db
+from hyperspace_client.builtin.agy.db import RowLog
 
 SID = "4444bddc-7a7d-4e46-babf-0af101212e59"
 

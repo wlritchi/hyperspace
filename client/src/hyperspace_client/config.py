@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
-from hyperspace_client import credentials
+from hyperspace_client import credentials, registry
 from hyperspace_client.credentials import CredentialError, KeyringUse, TokenSource
 from hyperspace_client.reach import (
     DEFAULT_SSH,
@@ -197,15 +197,6 @@ class Config:
         return self.url, self.token
 
 
-# The variables of a Claude Code session that runs this command. The resumed
-# session must not get them, or `hyperspace status` would act on the wrong
-# session.
-SESSION_VARS = (
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_JOB_DIR",
-    "ANTIGRAVITY_CONVERSATION_ID",
-)
-
 # Names that a config.toml for an older client can contain. A hook must not
 # fail because of them, so `load` ignores their values and records the names
 # in `Config.removed_options`. The launcher writes a warning at its start (see
@@ -270,8 +261,6 @@ _AGY_OWNS = frozenset(
         "--remote-agent",
     }
 )
-# The harnesses that a launcher can run (see the agy sessions spec).
-HARNESSES = ("claude-code", "agy")
 
 
 def check_agy_args(value: object) -> list[str]:
@@ -494,11 +483,12 @@ def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
     cfg.launcher_agy_args = check_agy_args(agy_args)
     if "harnesses" in data:
         names: object = data["harnesses"]
+        known = registry.names()
         if not isinstance(names, list) or not all(
-            n in HARNESSES for n in cast(list[object], names)
+            n in known for n in cast(list[object], names)
         ):
             raise ConfigError(
-                f"harnesses must be a list of names from {', '.join(HARNESSES)}"
+                f"harnesses must be a list of names from {', '.join(known)}"
             )
         cfg.harnesses = [str(n) for n in cast(list[object], names)]
     cap: object = env.get("HYPERSPACE_LAUNCHER_MAX_SESSIONS") or data.get(

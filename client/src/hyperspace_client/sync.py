@@ -4,7 +4,7 @@ See "Append protocol" in the spec. For a log, the client keeps a cursor: the
 generation that it appends to, the length that it uploaded, the file's
 device and inode, and the segments that it uploaded. Before an append it
 checks that the local file still starts with those segments. If it does not
-(Claude Code shortened or rewrote the file), it forks a `rewrite` generation
+(the harness shortened or rewrote the file), it forks a `rewrite` generation
 at the end of the last segment that still matches.
 """
 
@@ -21,8 +21,8 @@ from pathlib import Path
 from typing import Any, cast
 
 from hyperspace_client import projects, status
-from hyperspace_client.adapters import Adapter, LocalFile, LocalSession
 from hyperspace_client.api import Api, ApiError, AppendConflict
+from hyperspace_client.harness_api import Adapter, LocalFile, LocalSession
 from hyperspace_client.reach import Way
 from hyperspace_client.state import (
     LEASE_FIELDS,
@@ -283,8 +283,8 @@ class Syncer:
         `_fork_rewrite` saves it."""
         state = self.ctx.state
         server = self.ctx.api.cache_identity
-        # Claude Code moves a transcript to a different project directory at
-        # a `/cd`. A cursor at a path with no file is then stale. If the file
+        # A harness can move a log to a different directory, for example at a
+        # `/cd`. A cursor at a path with no file is then stale. If the file
         # comes back to that path later, a sync from that cursor would fork a
         # false `rewrite` from an old generation.
         for other in state.cursor_paths(server, self._h, self._sid, f.rel_path):
@@ -380,7 +380,7 @@ class Syncer:
                 and not self.empty_rewrites
                 and 0 <= time.time() - st.st_mtime < REWRITE_SETTLE
             ):
-                # A file that Claude Code is writing again (for example, set
+                # A file that the harness is writing again (for example, set
                 # aside and started again) can be empty or shorter for a
                 # moment. Its fork would become the active branch, which a
                 # restore then gives. The saved cursor does not change, so

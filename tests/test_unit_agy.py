@@ -16,10 +16,9 @@ import pytest
 
 from agy_db_fixture import add_step, ld, make_db
 from hyperspace_client import cli
-from hyperspace_client.adapters import SURRENDERED
-from hyperspace_client.adapters.agy import DATA_ENV, LOG, Agy, parse_locks
-from hyperspace_client.adapters.claude_code import ClaudeCode
-from hyperspace_client.agy_driver import (
+from hyperspace_client.api import Api
+from hyperspace_client.builtin.agy.adapter import DATA_ENV, LOG, Agy, parse_locks
+from hyperspace_client.builtin.agy.driver import (
     NEW_PREFIX,
     TMUX_CONF,
     AgyDriver,
@@ -29,8 +28,9 @@ from hyperspace_client.agy_driver import (
     tmux_config,
     unavailable,
 )
-from hyperspace_client.api import Api
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
 from hyperspace_client.config import Config, ConfigError, check_agy_args, load
+from hyperspace_client.harness_api import SURRENDERED
 from hyperspace_client.state import Cursor, State
 from hyperspace_client.sync import Context
 

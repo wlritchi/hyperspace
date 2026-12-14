@@ -23,37 +23,35 @@ from typing import Any, cast
 import httpx
 
 from hyperspace_client import (
-    agy_driver,
-    agy_hooks,
-    agy_install,
     attach,
-    backfill,
     credentials,
     drivers,
     launch_common,
-    launcher,
     projects,
     reach,
+    registry,
 )
 from hyperspace_client import config as config_mod
-from hyperspace_client.adapters import LocalSession, Restorer
-from hyperspace_client.adapters.agy import HARNESS as AGY
-from hyperspace_client.adapters.agy import LOG as AGY_LOG
-from hyperspace_client.adapters.agy import SESSION_ENV as AGY_SESSION_ENV
-from hyperspace_client.adapters.agy import Agy
-from hyperspace_client.adapters.claude_code import TRANSCRIPT, ClaudeCode
 from hyperspace_client.api import MAX_PAGE, Api, ApiError, NotFound, ProjectConflict
 from hyperspace_client.checkpoint import checkpoint
-from hyperspace_client.children import link_children
-from hyperspace_client.config import HARNESSES, Config, ConfigError
+from hyperspace_client.config import Config, ConfigError
 from hyperspace_client.credentials import CredentialError
-from hyperspace_client.hooks import handle, notices
+from hyperspace_client.harness_api import (
+    Adapter,
+    DriverOptions,
+    DriverPart,
+    Harness,
+    HarnessContext,
+    LocalSession,
+    Restorer,
+    SyncSteps,
+    require,
+)
 from hyperspace_client.notices import after_sync, refresh_states
 from hyperspace_client.state import State
 from hyperspace_client.status import (
     clean_note,
     drop_queue,
-    end_continued,
     printable,
     queue,
     seq,
@@ -71,7 +69,6 @@ from hyperspace_protocol import (
     CAP_CHILD_SESSIONS,
     CAP_LAUNCH,
     CAP_LIST_CURSOR,
-    CAP_LIVENESS,
     CAP_PROJECTS,
     CAP_SESSION_ORIGIN,
     CAP_SESSION_STATUS,
@@ -102,8 +99,6 @@ _HEARTBEAT_EVENTS = ("SessionStart", "SessionEnd")
 # Errors that apply to the credential, not to one session, so that the next
 # session of a sweep gets the same error.
 CREDENTIAL_ERRORS = frozenset({"unauthorized", "forbidden", "rate_limited"})
-# Claude Code sets this in the environment of the session's tools and hooks.
-SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 # The longest wait for the sync lock of the current session.
 STATUS_LOCK_WAIT = 10.0
 # `tail` reads the end of a transcript in windows that start at this size.
@@ -125,9 +120,12 @@ _LS_STATUSES = (*STATUSES, "none")
 STALLED_AFTER = 30
 # The page size of `ls` with no `--limit`.
 LS_LIMIT = 50
-# A full session id of Claude Code or agy, which `resolve_session` does not
-# look up as a prefix.
+# A full session id (a UUID), which `resolve_session` does not look up as a
+# prefix.
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# An age of `backfill-status --since`, and its units.
+_AGE = re.compile(r"(\d+(?:\.\d+)?)([smhdw])")
+_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86_400, "w": 604_800}
 # The CLI's message for a timeout of a request.
 TIMEOUT_MESSAGE = (
     "the server did not answer in time; it may be busy or its storage slow"
@@ -158,51 +156,50 @@ def _setup_logging(cfg: Config, stderr: bool) -> None:
     root.setLevel(logging.INFO)
 
 
+def _hctx(cfg: Config) -> HarnessContext:
+    """The context of the parts of a harness plugin."""
+    return HarnessContext(cfg, cfg.state_dir, log)
+
+
 def _context(cfg: Config, state: State) -> Context:
+    """The context of a command, with the adapter of the default harness."""
     url, token = cfg.require_server()
     return Context(
-        api=Api(url, token), state=state, adapter=ClaudeCode(), host=cfg.host
+        api=Api(url, token),
+        state=state,
+        adapter=registry.get(registry.DEFAULT).files(_hctx(cfg)),
+        host=cfg.host,
     )
 
 
-def _agy_context(cfg: Config, ctx: Context) -> Context:
-    """The context of the agy adapter, with the API and the state of
-    `ctx`."""
-    return Context(
-        ctx.api,
-        ctx.state,
-        Agy(agy=cfg.agy_bin, state_dir=cfg.state_dir),
-        ctx.host,
-    )
+def _harness_context(cfg: Config, ctx: Context, harness: Harness) -> Context:
+    """The context of the adapter of `harness`, with the API and the state of
+    `ctx`. `ctx` itself if it has that adapter."""
+    if ctx.adapter.harness == harness.name:
+        return ctx
+    return Context(ctx.api, ctx.state, harness.files(_hctx(cfg)), ctx.host)
 
 
-def _agy_driver(cfg: Config, ctx: Context, **options: Any) -> agy_driver.AgyDriver:
-    """The agy driver of this host, for a command that is not the
-    launcher."""
-    agy = cast(Agy, _agy_context(cfg, ctx).adapter)
-    tmux = agy_driver.Tmux(
-        agy_driver.tmux_config(config_mod.config_dir(), cfg.state_dir),
-        os.environ.get(agy_driver.SOCKET_ENV) or agy_driver.SOCKET,
-    )
-    return agy_driver.AgyDriver(
-        ctx,
-        agy,
-        tmux,
-        cfg.heartbeat_interval,
-        agy_args=cfg.launcher_agy_args,
-        excluded=cfg.excludes,
-        **options,
-    )
+def _driver(cfg: Config, harness: Harness) -> DriverPart:
+    return require(harness, "driver", harness.driver)(_hctx(cfg))
+
+
+def _sync_steps(cfg: Config, name: str) -> SyncSteps | None:
+    harness = registry.find(name)
+    if harness is None or harness.sync is None:
+        return None
+    return harness.sync(_hctx(cfg))
 
 
 def resolve_workspace(
     ctx: Context, session: LocalSession, cwd: str | None, event: str | None
 ) -> str:
-    """The workspace of a session. See "Workspace" in the spec, and "The agy
-    adapter" in the agy sessions spec."""
+    """The workspace of a session. See "Workspace" in the spec. An adapter
+    can find it in the data of its harness (`Adapter.sync_workspace`)."""
     record = ctx.state.session(session.harness, session.session_id)
-    if isinstance(ctx.adapter, Agy):
-        return ctx.adapter.sync_workspace(session.session_id, record.workspace)
+    own = ctx.adapter.sync_workspace(session.session_id, record.workspace)
+    if own is not None:
+        return own
     moved = record.transcript is not None and record.transcript != str(
         session.transcript
     )
@@ -226,11 +223,9 @@ def _sync_one(
     if ctx.state.cursor(
         session.transcript, ctx.api.cache_identity
     ) is None and ctx.adapter.is_stub(session):
-        # For example, the id of a background job. Its transcript has no
-        # conversation until Claude Code copies one into it. In an older job
-        # shape, the conversation stays in the transcript of the session
-        # that the job continues. The backup starts when the transcript gets
-        # a conversation record.
+        # For example, the id of a background job, whose log gets a
+        # conversation later (see `Adapter.is_stub`). The backup starts when
+        # the log gets a conversation record.
         log.info("%s: no conversation; not backed up", session.session_id)
         return
     result = Syncer(ctx, session, workspace).run()
@@ -244,11 +239,9 @@ def _sync_one(
         if result.session is not None
         else None,
     )
-    if isinstance(ctx.adapter, ClaudeCode):
-        # The copy of a session in a background job can come after the sync
-        # of the session's link to the job, or before it. Thus the syncs of
-        # both check.
-        end_continued(ctx, ctx.adapter, session.session_id)
+    steps = _sync_steps(cfg, session.harness)
+    if steps is not None:
+        steps.after_sync(ctx, session)
     if result.uploaded:
         log.info(
             "%s: uploaded %d bytes in %d files",
@@ -270,12 +263,13 @@ def cmd_sync(args: argparse.Namespace, cfg: Config) -> int:
             return _sweep(cfg, ctx, args.if_stale)
         if args.transcript is None:
             raise Exit(2, "sync needs --transcript or --all")
-        session = ctx.adapter.session_for_transcript(Path(args.transcript))
-        if session is None:
-            agy = _agy_context(cfg, ctx)
-            session = agy.adapter.session_for_transcript(Path(args.transcript))
+        session = None
+        for harness in registry.harnesses():
+            own = _harness_context(cfg, ctx, harness)
+            session = own.adapter.session_for_transcript(Path(args.transcript))
             if session is not None:
-                ctx = agy
+                ctx = own
+                break
         if session is None:
             log.info("not a session transcript: %s", args.transcript)
             return 0
@@ -315,22 +309,11 @@ def cmd_sync(args: argparse.Namespace, cfg: Config) -> int:
 def _hook_heartbeat(cfg: Config, ctx: Context, session_id: str, event: str) -> None:
     """Send a heartbeat at once, so that a start or an end shows with no
     wait for the launcher's next tick."""
-    if launch_common.off() or not isinstance(ctx.adapter, ClaudeCode):
+    if launch_common.off():
         return
-    try:
-        if not ctx.api.has_capability(CAP_LIVENESS):
-            return
-        groups = ctx.adapter.live_processes(
-            ctx.state.continued_from(ctx.adapter.harness)
-        )
-        if event == "SessionEnd":
-            # The process can still be alive while its SessionEnd hook runs.
-            # It is live for each id that it can write.
-            groups = [ids for ids in groups if session_id not in ids]
-        live = list(dict.fromkeys(sid for ids in groups for sid in ids))
-        launcher.send_heartbeat(ctx, ctx.adapter, live, cfg.heartbeat_interval)
-    except (ApiError, httpx.HTTPError) as exc:
-        log.info("%s: no heartbeat: %s", session_id, exc)
+    harness = registry.find(ctx.adapter.harness)
+    if harness is not None and harness.driver is not None:
+        harness.driver(_hctx(cfg)).heartbeat(ctx, session_id, event)
 
 
 def _sweep(cfg: Config, ctx: Context, if_stale: float | None) -> int:
@@ -340,28 +323,19 @@ def _sweep(cfg: Config, ctx: Context, if_stale: float | None) -> int:
         if last is not None and time.time() - float(last) < if_stale:
             return 0
     state.put("last_sweep", str(time.time()))
-    if isinstance(ctx.adapter, ClaudeCode):
-        # Before the syncs, so that the first sync of a new child session
-        # sends its links.
-        try:
-            linked = link_children(ctx, ctx.adapter)
-            log.info(
-                "sweep: children: %d classified, %d linked, %d with no parent, %d sent",
-                linked.classified,
-                linked.linked,
-                linked.unlinked,
-                linked.sent,
-            )
-        except Exception as exc:  # noqa: BLE001
-            # The links must not stop the backup.
-            log.warning("sweep: children: %s: %s", type(exc).__name__, exc)
-    count = _sweep_sessions(cfg, ctx)
-    # agy has no hooks that sync a session, so a sweep also syncs agy sessions.
-    agy = _agy_context(cfg, ctx)
-    count += _sweep_sessions(cfg, agy)
-    if isinstance(ctx.adapter, ClaudeCode):
-        refresh_states(ctx, ctx.adapter)
-    refresh_states(agy, cast(Agy, agy.adapter))
+    # A sweep syncs the sessions of each harness, also of a harness whose
+    # hooks do not sync.
+    found = [(h, _harness_context(cfg, ctx, h)) for h in registry.harnesses()]
+    for harness, own in found:
+        steps = _sync_steps(cfg, harness.name)
+        if steps is not None:
+            steps.before_sweep(own)
+    count = 0
+    for _, own in found:
+        count += _sweep_sessions(cfg, own)
+    for harness, own in found:
+        if harness.restorer is not None:
+            refresh_states(own, cast(Restorer, own.adapter))
     log.info("sweep: %d sessions", count)
     return 0
 
@@ -454,8 +428,10 @@ def cmd_agy_plugin(args: argparse.Namespace, cfg: Config) -> int:
     client = launch_common.installed_version()
     if client is None:
         raise Exit(1, "the version of this client is not known")
+    harness = registry.get("agy")
+    integration = require(harness, "integration", harness.integration)
     try:
-        done = agy_install.ensure(cfg.agy_bin, cfg.state_dir, client, force=True)
+        done = integration(_hctx(cfg)).install(client, force=True)
     except OSError as exc:
         raise Exit(1, str(exc)) from None
     print(f"agy plugin: {done}")
@@ -469,12 +445,9 @@ def cmd_hook(args: argparse.Namespace, cfg: Config) -> int:
         payload = json.load(sys.stdin)
         if isinstance(payload, dict):
             body = cast(dict[str, Any], payload)
-            if args.harness == AGY:
-                text = agy_hooks.handle(body, cfg)
-            elif args.notices:
-                text = notices(body, cfg)
-            else:
-                text = handle(body, cfg)
+            harness = registry.get(args.harness)
+            hooks = require(harness, "hooks", harness.hooks)(_hctx(cfg))
+            text = hooks.handle(body, args.notices)
             if text:
                 print(text)
     except Exception as exc:  # noqa: BLE001
@@ -767,44 +740,54 @@ def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
 
 
 def current_harness() -> str:
-    """The harness that runs this command: agy if only agy's session
-    variable is set (G-6 in the agy sessions spec), else Claude Code."""
-    if not os.environ.get(SESSION_ENV) and os.environ.get(AGY_SESSION_ENV):
-        return AGY
-    return ClaudeCode.harness
+    """The harness that runs this command (see "The current session" in the
+    harness plugins spec), else the default harness."""
+    found = registry.current()
+    return found[0].name if found else registry.DEFAULT
 
 
 def _in_session() -> bool:
-    return bool(os.environ.get(SESSION_ENV) or os.environ.get(AGY_SESSION_ENV))
+    return registry.current() is not None
 
 
 def _current(state: State | None = None) -> str | None:
-    """The session whose transcript the harness process of this command
-    writes. `CLAUDE_CODE_SESSION_ID` can hold the own id of a background job
-    (see `ClaudeCode.resolve`). `state` gives the sessions that continued in
-    an id. None if no variable is set, or if the session of the job is not
-    known. In agy, the session is the conversation."""
-    sid = os.environ.get(SESSION_ENV)
-    if not sid:
-        agy = os.environ.get(AGY_SESSION_ENV)
-        if not agy:
-            return None
-        try:
-            return validate_session_id(agy)
-        except ValidationError as exc:
-            raise Exit(2, f"{AGY_SESSION_ENV}: {exc}") from None
+    """The session whose log the harness process of this command writes.
+    The harness can resolve the id of its variable to a different session
+    (`Harness.resolve_current`), for example the own id of a background
+    job. `state` then helps. None if no variable is set, or if the harness
+    does not know the session."""
+    found = registry.current()
+    if found is None:
+        return None
+    harness, current = found
     try:
-        validate_session_id(sid)
+        validate_session_id(current.session_id)
     except ValidationError as exc:
-        raise Exit(2, f"{SESSION_ENV}: {exc}") from None
-    continued = state.continued_from(ClaudeCode.harness) if state else None
-    return ClaudeCode().resolve(sid, continued)
+        raise Exit(2, f"{current.variable}: {exc}") from None
+    if harness.resolve_current is None:
+        return current.session_id
+    return harness.resolve_current(current.session_id, state)
+
+
+def _resolves() -> bool:
+    """True if the harness of the current session resolves its id, and so
+    can need the client state."""
+    found = registry.current()
+    return found is not None and found[0].resolve_current is not None
+
+
+def _session_variable() -> str:
+    """The session variable of the default harness, for messages."""
+    harness = registry.find(registry.DEFAULT)
+    if harness is None or not harness.session_vars:
+        return "the session variable"
+    return harness.session_vars[0]
 
 
 def _current_for(cfg: Config) -> str | None:
     """The current session. Opens the client state to find the sessions that
     continued in the id."""
-    if not os.environ.get(SESSION_ENV):
+    if not _resolves():
         return _current()
     state = State(cfg.state_dir)
     try:
@@ -817,7 +800,7 @@ def _origin(state: State) -> str | None:
     """The origin of a launch: the current session. None if no session
     variable is set. If the session of this background job is not known, the
     launch still occurs, with no origin and a warning."""
-    if not os.environ.get(SESSION_ENV):
+    if not _resolves():
         return _current()
     origin = _current(state)
     if origin is None:
@@ -834,13 +817,13 @@ def _target(session: str | None, current: str | None | EllipsisType = ...) -> st
     (`current`; `...` gets it from the environment)."""
     if not session:
         session = _current() if current is ... else current
-    if not session and os.environ.get(SESSION_ENV):
+    if not session and _resolves():
         raise Exit(
             2,
             "give a session id; the session of this background job is not known",
         )
     if not session:
-        raise Exit(2, f"give a session id; {SESSION_ENV} is not set")
+        raise Exit(2, f"give a session id; {_session_variable()} is not set")
     try:
         return validate_session_id(session)
     except ValidationError as exc:
@@ -910,24 +893,24 @@ def _request(
 def harness_of(api: Api, sid: str, current: str | None = None) -> str:
     """The harness of a session: the harness of this command for the current
     session, else the first harness of which the server has the session.
-    Claude Code if the server has none, so that the request after this one
-    gives the error."""
+    The default harness if the server has none, so that the request after
+    this one gives the error."""
     if current is not None and sid == current:
         return current_harness()
-    for harness in HARNESSES:
+    for harness in registry.names():
         try:
             api.manifest(harness, sid)
         except NotFound:
             continue
         return harness
-    return ClaudeCode.harness
+    return registry.DEFAULT
 
 
 def set_status(
     ctx: Context,
     sid: str,
     request: dict[str, Any],
-    harness: str = ClaudeCode.harness,
+    harness: str = registry.DEFAULT,
 ) -> StatusEvent | None:
     """Write an explicit status. For the current session, hold its sync lock,
     replace any queued write, and save the write as the declaration of the
@@ -985,7 +968,7 @@ def _status_line(event: StatusEvent) -> str:
 def _write_all(
     cfg: Config, sids: list[str], request: dict[str, Any], args: argparse.Namespace
 ) -> int:
-    def run(ctx: Context, adapter: ClaudeCode) -> int:
+    def run(ctx: Context, _: Adapter) -> int:
         ctx.api.require_capability(CAP_SESSION_STATUS)
         failed = 0
         current = _current(ctx.state)
@@ -1102,20 +1085,13 @@ def cmd_reopen(args: argparse.Namespace, cfg: Config) -> int:
     return _write_all(cfg, [sid], request, args)
 
 
-# The log that `tail` reads, and how it counts and shows turns, by harness.
-_TAILS: dict[str, tuple[str, Callable[[bytes], int], Callable[[bytes, int], str]]] = {
-    ClaudeCode.harness: (TRANSCRIPT, ClaudeCode.prompts, ClaudeCode.format_tail),
-    AGY: (AGY_LOG, Agy.prompts, Agy.format_tail),
-}
-
-
 def _read_range(
     api: Api,
     sid: str,
     generation: str,
     start: int,
     end: int,
-    harness: str = ClaudeCode.harness,
+    harness: str = registry.DEFAULT,
 ) -> bytes:
     """Bytes `start` to `end` of a transcript generation. The server returns
     at most its body limit for one read, from the start of the range, so read
@@ -1131,10 +1107,21 @@ def _read_range(
     return b"".join(parts)
 
 
-def tail(api: Api, sid: str, turns: int, harness: str = ClaudeCode.harness) -> str:
+def tail(
+    api: Api,
+    sid: str,
+    turns: int,
+    harness: str = registry.DEFAULT,
+    cfg: Config | None = None,
+) -> str:
     """The last `turns` turns of the active branch of a session's
-    transcript. Read only the end of the transcript, in growing windows."""
-    name, prompts, format_tail = _TAILS.get(harness, _TAILS[ClaudeCode.harness])
+    transcript. Read only the end of the transcript, in growing windows. A
+    harness with no `tail` part uses the part of the default harness."""
+    found = registry.find(harness)
+    if found is None or found.tail is None:
+        found = registry.get(registry.DEFAULT)
+    part = require(found, "tail", found.tail)(_hctx(cfg or Config()))
+    name, prompts, format_tail = part.log, part.prompts, part.format_tail
     manifest = api.manifest(harness, sid)
     entry = next(
         (f for f in manifest["files"] if f["path"] == name and f["kind"] == "log"),
@@ -1167,7 +1154,7 @@ def cmd_tail(args: argparse.Namespace, cfg: Config) -> int:
         else:
             sid = _target(args.session) if args.session else _target(None, current)
             harness = harness_of(api, sid, current)
-        print(printable(tail(api, sid, args.n, harness)))
+        print(printable(tail(api, sid, args.n, harness, cfg)))
     return 0
 
 
@@ -1497,7 +1484,9 @@ def _print_tree(
 def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     state = State(cfg.state_dir)
     ctx = _context(cfg, state)
-    adapter = cast(ClaudeCode, ctx.adapter)
+    # The default harness has background jobs (phase 3 of the harness
+    # plugins plan replaces this with the driver primitives of each harness).
+    adapter = cast(attach.JobFiles, ctx.adapter)
     cwd = str(Path.cwd().resolve())
     stalled_after = STALLED_AFTER * 60
     if args.new and args.session:
@@ -1566,11 +1555,18 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         def remotes() -> dict[str, reach.Remote]:
             return remotes_of(hosts())
 
-        agy = (
-            _agy_driver(cfg, ctx, workspace=cwd)
-            if agy_driver.unavailable(cfg.agy_bin) is None
-            else None
-        )
+        agy: attach.TmuxDriver | None = None
+        tmux_harness = registry.find(attach.AGY)
+        if tmux_harness is not None and tmux_harness.driver is not None:
+            tmux_driver = tmux_harness.driver(_hctx(cfg))
+            if tmux_driver.unavailable() is None:
+                agy = cast(
+                    attach.TmuxDriver,
+                    tmux_driver.make(
+                        _harness_context(cfg, ctx, tmux_harness),
+                        DriverOptions(workspace=cwd),
+                    ),
+                )
         source = attach.Source(
             state,
             adapter,
@@ -1588,21 +1584,15 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         def cells(s: SessionSummary) -> attach.Cells:
             return status_row(s, time.time(), stalled_after)
 
+        jobs = _driver(cfg, registry.get(registry.DEFAULT)).make(
+            ctx,
+            DriverOptions(launches=cfg.launches, workspace=cwd, interactive=True),
+        )
+        jobs.max_sessions = _local_limit(cfg, jobs.config_dir)[0]
         actions = attach.Actions(
             ctx,
             adapter,
-            launcher.Launcher(
-                ctx,
-                adapter,
-                cfg.claude_bin,
-                cfg.heartbeat_interval,
-                None,
-                launches=cfg.launches,
-                claude_args=cfg.launcher_claude_args,
-                max_sessions=_local_limit(cfg, adapter.config_dir)[0],
-                workspace=cwd,
-                run_claude=attach.run_bg_trusting,
-            ),
+            cast(attach.JobDriver, jobs),
             cfg.claude_bin,
             cwd,
             no_remote=args.no_remote,
@@ -1645,7 +1635,7 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
 
         def last_turns(sid: str) -> str:
             try:
-                return printable(tail(ctx.api, sid, 3, harness_of(ctx.api, sid)))
+                return printable(tail(ctx.api, sid, 3, harness_of(ctx.api, sid), cfg))
             except Exit as exc:
                 return exc.message
 
@@ -1657,20 +1647,30 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         state.close()
 
 
+def parse_age(text: str) -> float:
+    """Seconds from an age such as `30d`, `12h` or `90m`."""
+    match = _AGE.fullmatch(text.strip())
+    if match is None:
+        raise ValueError(f"not an age: {text!r} (examples: 30d, 12h, 90m)")
+    return float(match[1]) * _UNITS[match[2]]
+
+
 def cmd_backfill_status(args: argparse.Namespace, cfg: Config) -> int:
     try:
-        since = backfill.parse_age(args.since)
+        since = parse_age(args.since)
     except ValueError as exc:
         raise Exit(2, str(exc)) from None
     if args.rate <= 0:
         raise Exit(2, "--rate must be more than 0")
 
-    def run(ctx: Context, adapter: ClaudeCode) -> int:
+    harness = registry.get(registry.DEFAULT)
+    backfill = require(harness, "backfill", harness.backfill)(_hctx(cfg))
+
+    def run(ctx: Context, _: Adapter) -> int:
         ctx.api.require_capability(CAP_SESSION_STATUS)
         now = time.time()
         selection = backfill.select(
             ctx,
-            adapter,
             since,
             now,
             retry=args.retry,
@@ -1700,9 +1700,7 @@ def cmd_backfill_status(args: argparse.Namespace, cfg: Config) -> int:
             print(f"skipped: {skipped}")
         results = backfill.run(
             ctx,
-            adapter,
             selection.candidates,
-            claude=cfg.claude_bin,
             rate=args.rate,
             timeout=args.timeout,
             report=lambda line: print(line, flush=True),
@@ -1718,7 +1716,7 @@ def cmd_backfill_status(args: argparse.Namespace, cfg: Config) -> int:
 def cmd_grant(args: argparse.Namespace, cfg: Config) -> int:
     url, token = cfg.require_server()
     with Api(url, token) as api:
-        api.grant(ClaudeCode.harness, args.session, args.to)
+        api.grant(registry.DEFAULT, args.session, args.to)
     print(f"granted {args.session} to {args.to}")
     return 0
 
@@ -1814,33 +1812,16 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
                 and cfg.launches
             )
             if local_pass:
-                adapter = cast(ClaudeCode, ctx.adapter)
-                config_dir = (
-                    Agy(agy=cfg.agy_bin).config_dir
-                    if harness == AGY
-                    else adapter.config_dir
+                plugin = registry.get(harness)
+                driver = _driver(cfg, plugin).make(
+                    _harness_context(cfg, ctx, plugin),
+                    DriverOptions(workspace=str(Path.cwd().resolve())),
                 )
-                limit, source = _local_limit(cfg, config_dir)
+                limit, source = _local_limit(cfg, driver.config_dir)
+                driver.max_sessions = limit
                 capped = False
                 try:
-                    if harness == AGY:
-                        capped = _agy_driver(
-                            cfg,
-                            ctx,
-                            max_sessions=limit,
-                            workspace=str(Path.cwd().resolve()),
-                        ).launch_pending(lid)
-                    else:
-                        capped = launcher.Launcher(
-                            ctx,
-                            adapter,
-                            cfg.claude_bin,
-                            cfg.heartbeat_interval,
-                            None,
-                            claude_args=cfg.launcher_claude_args,
-                            max_sessions=limit,
-                            workspace=str(Path.cwd().resolve()),
-                        ).launch_pending(lid)
+                    capped = driver.launch_pending(lid)
                 except Exception as exc:  # noqa: BLE001
                     log.error("launch %s: local pass: %s", lid, exc)
                 try:
@@ -1849,7 +1830,7 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
                     if exc.status != 409:
                         raise
                 else:
-                    noun = "agy" if harness == AGY else "Claude Code"
+                    noun = plugin.process_noun
                     why = (
                         f": this host is at its limit of {limit} {noun} "
                         f"processes (launcher_max_sessions of {source}), and no "
@@ -1903,27 +1884,18 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
         item["origin"] = origin
     project = _launch_project(ctx.api, args, origin)
     print("direct launch: no launch record", file=sys.stderr)
-    adapter = cast(ClaudeCode, ctx.adapter)
     cwd = str(Path.cwd().resolve())
-    if args.harness == AGY:
-        missing = agy_driver.unavailable(cfg.agy_bin)
-        if missing is not None:
-            raise Exit(1, f"this host cannot run agy sessions: {missing}")
-        driver = _agy_driver(cfg, ctx, launches=cfg.launches, workspace=cwd)
-        driver.max_sessions = _local_limit(cfg, driver.config_dir)[0]
-        result = driver.launch_direct(item)
-    else:
-        result = launcher.Launcher(
-            ctx,
-            adapter,
-            cfg.claude_bin,
-            cfg.heartbeat_interval,
-            None,
-            launches=cfg.launches,
-            claude_args=cfg.launcher_claude_args,
-            max_sessions=_local_limit(cfg, adapter.config_dir)[0],
-            workspace=cwd,
-        ).launch_direct(item)
+    plugin = registry.get(args.harness)
+    driver = _driver(cfg, plugin)
+    missing = driver.direct_unavailable()
+    if missing is not None:
+        raise Exit(1, f"this host cannot run {plugin.process_noun} sessions: {missing}")
+    made = driver.make(
+        _harness_context(cfg, ctx, plugin),
+        DriverOptions(launches=cfg.launches, workspace=cwd),
+    )
+    made.max_sessions = _local_limit(cfg, made.config_dir)[0]
+    result = made.launch_direct(item)
     record: dict[str, str] = {"state": "started" if result.session else "failed"}
     record["host"] = cfg.host
     for key in ("session", "job", "reason"):
@@ -1955,12 +1927,14 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
     # Before the wait for the server, which can be long.
     version = launch_common.installed_version()
     state = State(cfg.state_dir)
-    adapter = ClaudeCode()
     try:
         if args.close_job:
             ctx = _context(cfg, state)
             try:
-                launcher.close_after_exit(ctx, adapter, args.close_job, cfg.claude_bin)
+                close = _driver(cfg, registry.get(registry.DEFAULT)).close_job
+                if close is None:
+                    raise Exit(1, "the default harness has no background jobs")
+                close(ctx, args.close_job)
             finally:
                 ctx.api.close()
             return 0
@@ -1975,12 +1949,14 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             if not args.if_absent:
                 raise Exit(1, "the configuration permits no harness of --harness")
             return 0
-        if names != [ClaudeCode.harness]:
+        alone = _alone(cfg, names)
+        if alone is None:
             return _run_drivers(args, cfg, state, names, stay, version)
+        plugin, driver, run_alone = alone
         with launch_common.host_lock(
             cfg.state_dir,
             cfg.host,
-            adapter.config_dir,
+            driver.config_dir,
             stays=stay,
             max_sessions=cfg.launcher_max_sessions,
         ) as lock:
@@ -1997,7 +1973,7 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
 
             def takeover() -> bool:
                 return launch_common.takeover_waits(
-                    cfg.state_dir, cfg.host, adapter.config_dir
+                    cfg.state_dir, cfg.host, driver.config_dir
                 )
 
             try:
@@ -2011,23 +1987,21 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                 ):
                     log.warning("launcher: the server does not support liveness")
                     return 0
-                code = launcher.Launcher(
-                    ctx,
-                    adapter,
-                    cfg.claude_bin,
-                    cfg.heartbeat_interval,
-                    None if stay else cfg.launcher_idle_exit,
-                    before_tick=before_tick,
-                    takeover=None if stay else takeover,
-                    resume_held=args.resume_held or args.runner,
-                    stay=stay,
-                    launches=cfg.launches,
-                    claude_args=cfg.launcher_claude_args,
-                    max_sessions=cfg.launcher_max_sessions,
-                    idle_stop=cfg.idle_stop_minutes * 60.0,
-                    workspace=str(Path.cwd().resolve()),
-                    version=version,
-                ).run()
+                code = run_alone(
+                    _harness_context(cfg, ctx, plugin),
+                    DriverOptions(
+                        idle_exit=None if stay else cfg.launcher_idle_exit,
+                        before_tick=before_tick,
+                        takeover=None if stay else takeover,
+                        resume_held=args.resume_held or args.runner,
+                        stay=stay,
+                        launches=cfg.launches,
+                        max_sessions=cfg.launcher_max_sessions,
+                        launcher=True,
+                        workspace=str(Path.cwd().resolve()),
+                        version=version,
+                    ),
+                )
             finally:
                 ctx.api.close()
             if code == launch_common.RESTART:
@@ -2059,28 +2033,44 @@ def _warn_removed(cfg: Config) -> None:
 
 def new_harnesses(cfg: Config) -> list[str]:
     """The harnesses that `attach --new` can start on this host: those that
-    the `harnesses` setting permits and whose program the host has (see the
-    attach new harness spec)."""
-    allowed = cfg.harnesses if cfg.harnesses is not None else list(HARNESSES)
+    the `harnesses` setting permits, that have a driver, and whose program
+    the host has (see the attach new harness spec)."""
+    allowed = cfg.harnesses if cfg.harnesses is not None else registry.names()
     out: list[str] = []
-    for h in HARNESSES:
-        if h not in allowed:
+    for h in registry.harnesses():
+        if h.name not in allowed or h.driver is None:
             continue
-        if h == ClaudeCode.harness and shutil.which(cfg.claude_bin) is None:
+        if h.driver(_hctx(cfg)).unavailable() is not None:
             continue
-        if h == AGY and agy_driver.unavailable(cfg.agy_bin) is not None:
-            continue
-        out.append(h)
+        out.append(h.name)
     return out
 
 
 def _launcher_harnesses(args: argparse.Namespace, cfg: Config, stay: bool) -> list[str]:
     """The drivers of this launcher: those of `--harness`, else all with
-    `--stay`, else Claude Code (the launcher of a Claude Code hook); only
-    those that the `harnesses` setting permits."""
-    wanted: list[str] = args.harness or (list(HARNESSES) if stay else ["claude-code"])
-    allowed = cfg.harnesses if cfg.harnesses is not None else list(HARNESSES)
-    return [h for h in HARNESSES if h in wanted and h in allowed]
+    `--stay`, else the default harness (the launcher of its session start
+    hook); only those that the `harnesses` setting permits."""
+    names = registry.names()
+    wanted: list[str] = args.harness or (names if stay else [registry.DEFAULT])
+    allowed = cfg.harnesses if cfg.harnesses is not None else names
+    return [h for h in names if h in wanted and h in allowed]
+
+
+def _alone(
+    cfg: Config, names: list[str]
+) -> tuple[Harness, DriverPart, Callable[[Context, DriverOptions], int]] | None:
+    """The harness, the driver and its main loop, for a launcher with only
+    one harness whose driver has its own main loop (`run_alone`). Else None:
+    the drivers run in a `drivers.Group`."""
+    if len(names) != 1:
+        return None
+    plugin = registry.find(names[0])
+    if plugin is None or plugin.driver is None:
+        return None
+    driver = plugin.driver(_hctx(cfg))
+    if driver.run_alone is None:
+        return None
+    return plugin, driver, driver.run_alone
 
 
 def _run_drivers(
@@ -2096,64 +2086,27 @@ def _run_drivers(
     ctx = _context(cfg, state)
     ctx.api.list_timeout = launch_common.LIST_TIMEOUT
     _warn_removed(cfg)
-    cwd = str(Path.cwd().resolve())
-    resume_held = args.resume_held or args.runner
-    claude = ClaudeCode()
-    agy = cast(Agy, _agy_context(cfg, ctx).adapter)
+    options = DriverOptions(
+        resume_held=args.resume_held or args.runner,
+        stay=stay,
+        launches=cfg.launches,
+        max_sessions=cfg.launcher_max_sessions,
+        launcher=True,
+        workspace=str(Path.cwd().resolve()),
+    )
     slots: list[drivers.Slot] = []
-    if ClaudeCode.harness in names:
+    for name in names:
+        plugin = registry.find(name)
+        if plugin is None or plugin.driver is None:
+            continue
+        driver = plugin.driver(_hctx(cfg))
 
-        def make_claude() -> drivers.Driver:
-            return launcher.Launcher(
-                ctx,
-                claude,
-                cfg.claude_bin,
-                cfg.heartbeat_interval,
-                None,
-                resume_held=resume_held,
-                stay=stay,
-                launches=cfg.launches,
-                claude_args=cfg.launcher_claude_args,
-                max_sessions=cfg.launcher_max_sessions,
-                idle_stop=cfg.idle_stop_minutes * 60.0,
-                workspace=cwd,
-            )
+        def make(
+            plugin: Harness = plugin, driver: DriverPart = driver
+        ) -> drivers.Driver:
+            return driver.make(_harness_context(cfg, ctx, plugin), options)
 
-        slots.append(
-            drivers.Slot(
-                ClaudeCode.harness,
-                claude.config_dir,
-                lambda: (
-                    None
-                    if shutil.which(cfg.claude_bin)
-                    else f"{cfg.claude_bin} not on the PATH"
-                ),
-                make_claude,
-            )
-        )
-    if AGY in names:
-
-        def make_agy() -> drivers.Driver:
-            return _agy_driver(
-                cfg,
-                ctx,
-                stay=stay,
-                resume_held=resume_held,
-                launches=cfg.launches,
-                max_sessions=cfg.launcher_max_sessions,
-                workspace=cwd,
-                idle_stop=cfg.agy_idle_stop_minutes * 60.0,
-                plugin_dir=cfg.state_dir if cfg.agy_plugin else None,
-            )
-
-        slots.append(
-            drivers.Slot(
-                AGY,
-                agy.config_dir,
-                lambda: agy_driver.unavailable(cfg.agy_bin),
-                make_agy,
-            )
-        )
+        slots.append(drivers.Slot(name, driver.config_dir, driver.unavailable, make))
     group = drivers.Group(
         slots,
         cfg.state_dir,
@@ -2220,11 +2173,11 @@ def _refresh_token(cfg: Config, ctx: Context) -> None:
     ctx.api = Api(cfg.url, found[0], list_timeout=list_timeout)
 
 
-def _with_context(cfg: Config, fn: Callable[[Context, ClaudeCode], int]) -> int:
+def _with_context(cfg: Config, fn: Callable[[Context, Adapter], int]) -> int:
     state = State(cfg.state_dir)
     ctx = _context(cfg, state)
     try:
-        return fn(ctx, ClaudeCode())
+        return fn(ctx, ctx.adapter)
     except TeleportError as exc:
         raise Exit(3, str(exc)) from None
     finally:
@@ -2233,17 +2186,21 @@ def _with_context(cfg: Config, fn: Callable[[Context, ClaudeCode], int]) -> int:
 
 
 def cmd_teleport(args: argparse.Namespace, cfg: Config) -> int:
-    def run(ctx: Context, adapter: ClaudeCode) -> int:
-        agy = _agy_context(cfg, ctx)
+    def run(ctx: Context, _: Adapter) -> int:
         harness = harness_of(ctx.api, args.session)
-        # If the server does not have the session, use the harness that has a
-        # local copy of it.
-        if harness == AGY or (
-            not adapter.find_transcripts(args.session)
-            and cast(Agy, agy.adapter).find_transcripts(args.session)
-        ):
-            ctx = agy
-        print(send(ctx, cast(Restorer, ctx.adapter), args.session, args.to))
+        # If the server does not have the session (`harness_of` then gives the
+        # default harness), use the harness that has a local copy of it.
+        if harness == registry.DEFAULT and not _restorer(
+            cfg, ctx, harness
+        ).find_transcripts(args.session):
+            for other in registry.harnesses():
+                if other.name != harness and _restorer(
+                    cfg, ctx, other.name
+                ).find_transcripts(args.session):
+                    harness = other.name
+                    break
+        own = _harness_context(cfg, ctx, registry.get(harness))
+        print(send(own, cast(Restorer, own.adapter), args.session, args.to))
         return 0
 
     return _with_context(cfg, run)
@@ -2255,15 +2212,17 @@ def _exec_resume(argv: list[str], workspace: str) -> None:
 
 
 def _restorer(cfg: Config, ctx: Context, harness: str) -> Restorer:
-    if harness == AGY:
-        return cast(Agy, _agy_context(cfg, ctx).adapter)
-    return ClaudeCode()
+    """The restorer of `harness`. A harness with no plugin gets the restorer
+    of the default harness, so that the request to the server gives the
+    error."""
+    plugin = registry.find(harness) or registry.get(registry.DEFAULT)
+    return require(plugin, "restorer", plugin.restorer)(_hctx(cfg))
 
 
 def cmd_restore(args: argparse.Namespace, cfg: Config) -> int:
     workspace = str(Path(args.cwd or os.getcwd()).resolve())
 
-    def run(ctx: Context, _: ClaudeCode) -> int:
+    def run(ctx: Context, _: Adapter) -> int:
         if args.held:
             return _restore_all_held(cfg, ctx, workspace)
         if args.session is None:
@@ -2300,10 +2259,10 @@ def cmd_restore(args: argparse.Namespace, cfg: Config) -> int:
 def _restore_all_held(cfg: Config, ctx: Context, workspace: str) -> int:
     """Restore the held sessions of each harness that the configuration
     permits."""
-    allowed = cfg.harnesses if cfg.harnesses is not None else list(HARNESSES)
-    for harness in HARNESSES:
-        if harness in allowed:
-            _restore_held(ctx, _restorer(cfg, ctx, harness), workspace)
+    allowed = cfg.harnesses if cfg.harnesses is not None else registry.names()
+    for harness in registry.harnesses():
+        if harness.name in allowed and harness.restorer is not None:
+            _restore_held(ctx, _restorer(cfg, ctx, harness.name), workspace)
     return 0
 
 
@@ -2316,7 +2275,7 @@ def _restore_held(ctx: Context, adapter: Restorer, workspace: str) -> int:
 def cmd_fork(args: argparse.Namespace, cfg: Config) -> int:
     workspace = str(Path(args.cwd or os.getcwd()).resolve())
 
-    def run(ctx: Context, _: ClaudeCode) -> int:
+    def run(ctx: Context, _: Adapter) -> int:
         adapter = _restorer(cfg, ctx, harness_of(ctx.api, args.session))
         result = fork(ctx, adapter, args.session, workspace, args.branch)
         print(f"forked {result.old_id} ({result.generation}) as {result.new_id}")
@@ -2391,9 +2350,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--harness",
-        choices=HARNESSES,
+        choices=registry.names(),
         help="the program that runs the session (default: the harness of the "
-        "current session, else claude-code)",
+        f"current session, else {registry.DEFAULT})",
     )
     p.add_argument("--model", help="the model of the session")
     p.add_argument("--effort", help="the effort of the session")
@@ -2515,7 +2474,7 @@ def build_parser() -> argparse.ArgumentParser:
         "status", help="show or set the status of a session (default: this session)"
     )
     p.add_argument("status", nargs="?", choices=["working", "waiting", "ready", "done"])
-    p.add_argument("--session", help=f"the session (default: ${SESSION_ENV})")
+    p.add_argument("--session", help="the session (default: the current session)")
     p.add_argument("--reason", choices=["asked", "idle"], help="with ready")
     p.add_argument("--wake", choices=["local", "message"], help="with waiting")
     p.add_argument(
@@ -2541,7 +2500,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "attach",
-        help="list the open sessions, and connect the terminal to one in Claude Code",
+        help="list the open sessions, and connect the terminal to one",
     )
     p.add_argument("session", nargs="?", help="an open session, or a prefix of its id")
     p.add_argument("--all", action="store_true", help="also show child sessions")
@@ -2566,7 +2525,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--harness",
-        choices=HARNESSES,
+        choices=registry.names(),
         help="with --new: the harness of the session (default: ask if the host "
         "can start more than one)",
     )
@@ -2636,7 +2595,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--session",
         action="append",
         metavar="SID",
-        help=f"a session to show or move (repeatable; default: ${SESSION_ENV})",
+        help="a session to show or move (repeatable; default: the current session)",
     )
     p.add_argument("--note", help="one line: why the session moves")
     p.add_argument("--by-user", action="store_true")
@@ -2675,7 +2634,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--resume",
         action="store_true",
-        help="then resume the session (claude --resume, or agy --conversation)",
+        help="then resume the session with the resume command of its harness",
     )
     p.add_argument(
         "--held",
@@ -2725,9 +2684,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--harness",
         action="append",
-        choices=HARNESSES,
+        choices=registry.names(),
         help="run only the driver of this harness (repeatable; default: all "
-        "with --stay, else claude-code)",
+        f"with --stay, else {registry.DEFAULT})",
     )
     p.add_argument(
         "--if-absent",
@@ -2765,9 +2724,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--harness",
-        choices=HARNESSES,
-        default=ClaudeCode.harness,
-        help="the harness that runs the hook (default: claude-code)",
+        choices=registry.names(),
+        default=registry.DEFAULT,
+        help=f"the harness that runs the hook (default: {registry.DEFAULT})",
     )
     p.set_defaults(func=cmd_hook)
     return parser

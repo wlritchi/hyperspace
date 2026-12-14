@@ -13,9 +13,9 @@ import httpx
 import pytest
 
 from _hs import FakeClaude, context, make_server, prompt
-from hyperspace_client.adapters import SURRENDERED, LocalFile
-from hyperspace_client.adapters.claude_code import sanitize_path
 from hyperspace_client.api import ApiError
+from hyperspace_client.builtin.claude_code.adapter import sanitize_path
+from hyperspace_client.harness_api import SURRENDERED, LocalFile
 from hyperspace_client.sync import Syncer
 from hyperspace_client.teleport import TeleportError, fork, restore, send
 from hyperspace_protocol import (
@@ -350,7 +350,7 @@ def test_failed_transaction_entry_releases_store_lock(tmp_path):
 
 
 def test_macos_running_process_is_not_treated_as_stopped(hosts, monkeypatch):
-    import hyperspace_client.adapters.claude_code as adapter_module
+    import hyperspace_client.builtin.claude_code.adapter as adapter_module
 
     _, laptop, _, _, _, t = hosts
     sessions = laptop.root / "sessions"
@@ -465,8 +465,8 @@ def test_ambiguous_restore_preserves_files_and_reconciles_same_id(
 
 
 def test_pending_restore_blocks_every_prompt_without_credentials(hosts):
+    from hyperspace_client.builtin.claude_code.hooks import handle
     from hyperspace_client.config import Config
-    from hyperspace_client.hooks import handle
 
     _, _, agent, _, b, t = hosts
     b.state.put(f"restore_pending:{H}:{t.stem}", WS)

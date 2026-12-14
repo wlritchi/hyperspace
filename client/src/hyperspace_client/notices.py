@@ -9,74 +9,25 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import cast
 
 import httpx
 
 from hyperspace_client import status
-from hyperspace_client.adapters import Adapter, LocalSession, Restorer
-from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.api import ApiError
+from hyperspace_client.harness_api import Adapter, LocalSession, Restorer
 from hyperspace_client.state import LEASE_FIELDS, SessionRecord, State
 from hyperspace_client.sync import Context, _matching_prefix
-from hyperspace_protocol import StatusEvent
 
 log = logging.getLogger("hyperspace")
 
 
-def _resumed_key(session: LocalSession) -> str:
+def resumed_key(session: LocalSession) -> str:
     return f"resumed:{session.harness}:{session.session_id}"
 
 
 def mark_resumed(state: State, session: LocalSession) -> None:
     """Record a resume, so that `check_resume` checks the next prompt."""
-    state.put(_resumed_key(session), str(time.time()))
-
-
-def session_start_notice(
-    state: State,
-    adapter: ClaudeCode,
-    session: LocalSession,
-    host: str,
-    cwd: str | None,
-    source: str | None,
-    status_notices: bool = True,
-) -> str:
-    """The text for the SessionStart hook to print. Local state only. With
-    no `status_notices`, the status notices stay pending and do not show."""
-    pending = pending_restore_decision(state, session)
-    if pending is not None:
-        return pending["reason"]
-    parts: list[str] = []
-    arrival = state.take_arrival(session.harness, session.session_id)
-    record = state.session(session.harness, session.session_id)
-    if arrival is not None:
-        parts.append(adapter.arrival_notice(arrival))
-    elif (
-        source == "resume"
-        and cwd
-        and record.workspace
-        and record.workspace != cwd
-        and record.transcript != str(session.transcript)
-        and not adapter.returns_to(session.session_id, record.workspace, cwd)
-    ):
-        parts.append(adapter.move_notice(host, record.workspace, host, cwd))
-    if source == "resume":
-        state.put(_resumed_key(session), str(time.time()))
-    # A done notice tells the agent to stop its turn, but no turn runs at a
-    # start. Keep it pending: the prompt that reopens the session drops it,
-    # and a turn that continues after a compaction gets it at its next tool
-    # call. Until then, tell the agent only of the mark.
-    done = record.status
-    if (
-        status_notices
-        and done is not None
-        and done.get("status") == "done"
-        and state.has_notice(session.harness, session.session_id, "status")
-    ):
-        parts.append(status.done_start_notice(cast(StatusEvent, done)))
-    parts.extend(state.take_notices(session.harness, session.session_id, "status"))
-    return "\n\n".join(parts)
+    state.put(resumed_key(session), str(time.time()))
 
 
 def _problem(
@@ -149,7 +100,7 @@ def check_resume(ctx: Context, session: LocalSession) -> dict[str, str] | None:
     pending = pending_restore_decision(ctx.state, session)
     if pending is not None:
         return pending
-    key = _resumed_key(session)
+    key = resumed_key(session)
     resumed = ctx.state.get(key)
     if resumed is None:
         return None

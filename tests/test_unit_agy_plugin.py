@@ -13,17 +13,23 @@ from typing import Any, cast
 
 import pytest
 
-from hyperspace_client import agy_hooks, agy_install, agy_turns, cli, projects
-from hyperspace_client.adapters.agy import LOG, Agy
-from hyperspace_client.agy_driver import AgyDriver, Live, Tmux, TmuxError
+from hyperspace_client import cli, projects
+from hyperspace_client.builtin.agy import hooks as agy_hooks
+from hyperspace_client.builtin.agy import install as agy_install
+from hyperspace_client.builtin.agy import turns as agy_turns
+from hyperspace_client.builtin.agy.adapter import LOG, Agy
+from hyperspace_client.builtin.agy.driver import AgyDriver, Live, Tmux, TmuxError
+from hyperspace_client.builtin.agy.status import agy_transition
 from hyperspace_client.config import Config, load
 from hyperspace_client.launch_common import process_start
 from hyperspace_client.state import State
-from hyperspace_client.status import Known, agy_transition
+from hyperspace_client.status import Known
 from hyperspace_client.sync import Context
 
 ROOT = Path(__file__).resolve().parent.parent
-PLUGIN = ROOT / "client" / "src" / "hyperspace_client" / "agy_plugin"
+PLUGIN = (
+    ROOT / "client" / "src" / "hyperspace_client" / "builtin" / "agy" / "agy_plugin"
+)
 SHARED = ROOT / "plugin" / "hyperspace" / "skills"
 SCRIPT = PLUGIN / "hooks" / "agy-hook.sh"
 FAKE_AGY = ROOT / "tests" / "fake_agy.py"

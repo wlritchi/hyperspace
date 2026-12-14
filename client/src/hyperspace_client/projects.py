@@ -30,8 +30,8 @@ log = logging.getLogger("hyperspace")
 # on the server.
 _PENDING = "launch_project:{}:{}"
 # The state key of the project of a new process whose session id is not
-# known yet: an agy process of `attach --new` has no conversation before the
-# first message. The key holds the pid.
+# known yet: for example, a process of `attach --new` can have no session
+# before the first message. The key holds the pid.
 _PROCESS = "process_project:{}:"
 
 

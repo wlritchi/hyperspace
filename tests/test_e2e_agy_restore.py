@@ -20,10 +20,11 @@ import pytest
 
 from _hs import Server, make_server
 from agy_db_fixture import add_step, make_db
-from hyperspace_client.adapters import SURRENDERED, agy_db
-from hyperspace_client.adapters.agy import LOG, ROWS, Agy
-from hyperspace_client.agy_driver import AgyDriver, Tmux
 from hyperspace_client.api import ApiError
+from hyperspace_client.builtin.agy import db as agy_db
+from hyperspace_client.builtin.agy.adapter import LOG, ROWS, Agy
+from hyperspace_client.builtin.agy.driver import AgyDriver, Tmux
+from hyperspace_client.harness_api import SURRENDERED
 from hyperspace_client.notices import refresh_states
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host

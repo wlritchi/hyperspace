@@ -23,10 +23,12 @@ from typing import Literal
 
 import httpx
 
-from hyperspace_client import agy_install, agy_turns, projects
-from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.agy import HARNESS, Agy
+from hyperspace_client import projects
 from hyperspace_client.api import ApiError
+from hyperspace_client.builtin.agy import install as agy_install
+from hyperspace_client.builtin.agy import turns as agy_turns
+from hyperspace_client.builtin.agy.adapter import HARNESS, Agy
+from hyperspace_client.harness_api import LocalSession
 from hyperspace_client.launch_common import (
     EMPTY_JOB_AGE,
     FOREIGN_LAUNCH,
@@ -88,7 +90,7 @@ AGY_PREFIX = "agy-"
 # attach new harness spec and the agy clear spec).
 NEW_PREFIX = "new-"
 # Variables of the client's terminal or Claude Code session that the tmux
-# server and agy must not get, in addition to `SESSION_VARS`.
+# server and agy must not get, in addition to the session variables of the harnesses.
 _NOT_INHERITED = ("TMUX", "TMUX_PANE", "CLAUDE_CODE_MESSAGING_SOCKET")
 # The lines of the pane that a failure logs.
 _LOG_LINES = 5
@@ -371,6 +373,11 @@ class AgyDriver:
     def _held(self) -> dict[int, set[str]]:
         """The conversations whose presence lock each pid holds."""
         return self.adapter.holders()
+
+    @staticmethod
+    def tmux_name(sid: str) -> str:
+        """The name of the tmux session of a conversation."""
+        return session_name(sid)
 
     def live(self) -> dict[str, Live]:
         """The conversations that a process on this host has open."""

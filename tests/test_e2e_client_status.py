@@ -26,8 +26,10 @@ from _hs import (
 from hyperspace_client import cli as cli_mod
 from hyperspace_client import launch_common
 from hyperspace_client.api import Api
+from hyperspace_client.builtin.claude_code.hooks import handle, notices
+from hyperspace_client.builtin.claude_code.plugin import SESSION_ENV
+from hyperspace_client.builtin.claude_code.status import on_hook
 from hyperspace_client.cli import (
-    SESSION_ENV,
     Exit,
     _print_status_table,
     _request,
@@ -38,10 +40,9 @@ from hyperspace_client.cli import (
     tail,
 )
 from hyperspace_client.config import Config
-from hyperspace_client.hooks import handle, notices
 from hyperspace_client.notices import refresh_states
 from hyperspace_client.state import State
-from hyperspace_client.status import on_hook, send_wanted
+from hyperspace_client.status import send_wanted
 from hyperspace_client.sync import Context, Syncer
 from hyperspace_protocol import (
     CAP_RESTORE_PRECONDITION,

@@ -2,8 +2,9 @@
 
 See "Teleport" in the spec. `send` runs on the host that holds the lease:
 it syncs the session, grants it to the target, moves the local copy aside,
-and surrenders the lease. For agy, it does the same for each child session
-(see "Teleport (send)" in the agy restore spec).
+and surrenders the lease. For an adapter that restores child sessions, it
+does the same for each child session (see "Teleport (send)" in the
+agy restore spec).
 
 `restore` runs on the target, in the directory where the session must
 continue: it takes the lease, writes the files with the server's bytes, and
@@ -26,7 +27,9 @@ from typing import Any, cast
 
 import httpx
 
-from hyperspace_client.adapters import (
+from hyperspace_client.api import Api, ApiError, NotFound
+from hyperspace_client.harness_api import (
+    STUB_MAX,
     HarnessRestore,
     LocalFile,
     LocalSession,
@@ -34,13 +37,6 @@ from hyperspace_client.adapters import (
     RestoreRefused,
     aside_path,
 )
-from hyperspace_client.adapters.claude_code import (
-    STUB_MAX,
-    TRANSCRIPT,
-    ClaudeCode,
-    sanitize_path,
-)
-from hyperspace_client.api import Api, ApiError, NotFound
 from hyperspace_client.state import Cursor, Segment, SessionRecord, State
 from hyperspace_client.sync import CHUNK, Context, Syncer
 from hyperspace_protocol import (
@@ -95,7 +91,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 
 def move_aside(transcript: Path, state: State) -> Path:
-    """Rename a transcript so that `claude --resume` does not find it."""
+    """Rename a transcript so that the harness cannot resume it."""
     target = aside_path(transcript, time.time_ns())
     os.rename(transcript, target)
     state.forget_cursor(transcript)
@@ -419,7 +415,7 @@ def _check_lease(manifest: Manifest, host: str, steal: bool) -> None:
     )
 
 
-def _source_tool_results(api: Api, manifest: Manifest) -> str | None:
+def _source_tool_results(api: Api, adapter: Restorer, manifest: Manifest) -> str | None:
     """The tool-results directory of the session at its last placement."""
     if not manifest["placements"]:
         return None
@@ -431,8 +427,9 @@ def _source_tool_results(api: Api, manifest: Manifest) -> str | None:
     config_dirs = hosts.get(source["host"], {}).get("config_dirs") or []
     if not config_dirs:
         return None
-    project = f"{config_dirs[0]}/projects/{sanitize_path(source['workspace'])}"
-    return f"{project}/{manifest['session_id']}/tool-results/"
+    return adapter.source_tool_results(
+        config_dirs[0], source["workspace"], manifest["session_id"]
+    )
 
 
 def restore(
@@ -607,7 +604,6 @@ def _restore(
         raise TeleportError("the session has no restorable transcript")
     transcript = next(data for _, path, data in prepared if path == target)
     if adapter.is_stub_data(transcript) and not force and not replay:
-        assert isinstance(adapter, ClaudeCode)
         raise TeleportError(_stub_message(ctx, adapter, session_id, transcript))
     try:
         step: HarnessRestore | None = adapter.prepare_restore(
@@ -740,7 +736,7 @@ def _restore(
     ):
         arrival["source"] = source
         old = (
-            _source_tool_results(api, manifest)
+            _source_tool_results(api, adapter, manifest)
             if "target_tool_results" in arrival
             else None
         )
@@ -779,15 +775,14 @@ def _save_log_cursor(
     )
 
 
-def _stub_message(ctx: Context, adapter: ClaudeCode, sid: str, data: bytes) -> str:
+def _stub_message(ctx: Context, adapter: Restorer, sid: str, data: bytes) -> str:
     """Why a restore of a stub stops, and the sessions that can hold its
     conversation: a session that continued in it, or one with its title."""
-    title = adapter.update_metadata({}, TRANSCRIPT, data).get("title")
+    title = adapter.update_metadata({}, adapter.transcript_rel, data).get("title")
     lines = [
         (
             f"the backup of {sid} holds no conversation, only records that name "
-            "it. It is probably the id of a Claude Code background job, and the "
-            "conversation is in the session that the job continued."
+            f"it. {adapter.stub_reason}"
         )
     ]
     # A failed list gives only the sessions of the pages before the failure.

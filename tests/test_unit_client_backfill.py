@@ -14,23 +14,22 @@ from typing import Any, cast
 import pytest
 
 from _hs import FakeClaude
-from hyperspace_client.adapters import LocalSession
 from hyperspace_client.api import Api
-from hyperspace_client.backfill import (
+from hyperspace_client.builtin.claude_code.backfill import (
     ALLOWED_TOOLS,
     MESSAGE,
     RESTRICTIONS,
     Candidate,
     attempt_key,
     command,
-    parse_age,
     run,
     run_claude,
     run_turn,
 )
-from hyperspace_client.cli import build_parser
+from hyperspace_client.builtin.claude_code.launcher import run_bg
+from hyperspace_client.cli import build_parser, parse_age
+from hyperspace_client.harness_api import LocalSession
 from hyperspace_client.launch_common import RunResult
-from hyperspace_client.launcher import run_bg
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context
 

@@ -24,16 +24,11 @@ from _hs import (
     text_reply,
     tool_call,
 )
-from hyperspace_client.adapters import SURRENDERED
-from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.api import Api
-from hyperspace_client.notices import (
-    _problem,
-    after_sync,
-    check_resume,
-    refresh_states,
-    session_start_notice,
-)
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
+from hyperspace_client.builtin.claude_code.notices import session_start_notice
+from hyperspace_client.harness_api import SURRENDERED
+from hyperspace_client.notices import _problem, after_sync, check_resume, refresh_states
 from hyperspace_client.state import SessionRecord
 from hyperspace_client.sync import Context, Syncer, register_host
 from hyperspace_client.teleport import (

@@ -21,9 +21,10 @@ from typing import Any
 import pytest
 
 from _hs import Server, make_server
-from hyperspace_client import agy_turns, attach, cli, projects
-from hyperspace_client.adapters.agy import Agy
-from hyperspace_client.agy_driver import (
+from hyperspace_client import attach, cli, projects
+from hyperspace_client.builtin.agy import turns as agy_turns
+from hyperspace_client.builtin.agy.adapter import Agy
+from hyperspace_client.builtin.agy.driver import (
     NEW_PREFIX,
     NUDGE_ENV,
     AgyDriver,
@@ -34,6 +35,7 @@ from hyperspace_client.agy_driver import (
     tmux_config,
     trust_reason,
 )
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
 from hyperspace_client.drivers import Group, Slot
 from hyperspace_client.launch_common import EMPTY_JOB_AGE, RESUME_WAKE, host_lock
 from hyperspace_client.state import State
@@ -332,7 +334,7 @@ def test_attach_a_managed_session_and_resume_a_stopped_one(
         return list(ctx.api.all_sessions(None, open="1"))
 
     state = ctx.state
-    claude = cli.ClaudeCode(Path(workspace) / "no-claude")
+    claude = ClaudeCode(Path(workspace) / "no-claude")
     actions = attach.Actions(
         ctx, claude, None, "claude", workspace, run=run, agy=driver
     )  # type: ignore[arg-type]
@@ -378,7 +380,8 @@ def test_status_from_the_agy_session(
 
 
 PLUGIN = (
-    Path(__file__).resolve().parent.parent / "client/src/hyperspace_client/agy_plugin"
+    Path(__file__).resolve().parent.parent
+    / "client/src/hyperspace_client/builtin/agy/agy_plugin"
 )
 
 
@@ -693,7 +696,7 @@ def test_attach_new_asks_for_the_harness_and_starts_agy(
         return 0
 
     said: list[str] = []
-    claude = cli.ClaudeCode(Path(workspace) / "no-claude")
+    claude = ClaudeCode(Path(workspace) / "no-claude")
     # The harness question (Down to agy), then the workspace (the current
     # directory).
     choose = choose_with("\x0e\n", "\n")
@@ -736,7 +739,7 @@ def type_first_message(driver: AgyDriver, tmux: Tmux, name: str, pid: int) -> st
 def agy_actions(ctx: Context, driver: AgyDriver, workspace: str) -> attach.Actions:
     return attach.Actions(
         ctx,
-        cli.ClaudeCode(Path(workspace) / "no-claude"),
+        ClaudeCode(Path(workspace) / "no-claude"),
         None,  # type: ignore[arg-type]
         "claude",
         workspace,
@@ -917,7 +920,7 @@ def test_attach_settles_a_managed_session_after_clear(
         return list(ctx.api.all_sessions(None, open="1"))
 
     said: list[str] = []
-    claude = cli.ClaudeCode(Path(workspace) / "no-claude")
+    claude = ClaudeCode(Path(workspace) / "no-claude")
     actions = attach.Actions(
         ctx,
         claude,
@@ -963,7 +966,7 @@ def test_attach_uses_the_tmux_session_of_the_pane(
     def summaries() -> list[SessionSummary]:
         return list(ctx.api.all_sessions(None, open="1"))
 
-    claude = cli.ClaudeCode(Path(workspace) / "no-claude")
+    claude = ClaudeCode(Path(workspace) / "no-claude")
     actions = attach.Actions(
         ctx, claude, None, "claude", workspace, run=run, agy=driver
     )  # type: ignore[arg-type]

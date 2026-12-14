@@ -39,21 +39,18 @@ from typing import Any
 import httpx
 
 from hyperspace_client import launch_common, projects
-from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.claude_code import (
+from hyperspace_client.api import Api, ApiError
+from hyperspace_client.builtin.claude_code.adapter import (
     ClaudeCode,
     stale_timers,
     timer_change,
 )
-from hyperspace_client.api import Api, ApiError
+from hyperspace_client.builtin.claude_code.notices import session_start_notice
+from hyperspace_client.builtin.claude_code.status import STATUS_EVENTS, on_hook
 from hyperspace_client.config import Config, ConfigError
-from hyperspace_client.notices import (
-    check_resume,
-    pending_restore_decision,
-    session_start_notice,
-)
+from hyperspace_client.harness_api import LocalSession
+from hyperspace_client.notices import check_resume, pending_restore_decision
 from hyperspace_client.state import State
-from hyperspace_client.status import STATUS_EVENTS, on_hook
 from hyperspace_client.sync import Context
 
 log = logging.getLogger("hyperspace")

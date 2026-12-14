@@ -24,8 +24,8 @@ from accounts import (
     new_token,
 )
 from app import Settings, create_app
-from hyperspace_client.adapters.claude_code import ClaudeCode, sanitize_path
 from hyperspace_client.api import Api
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode, sanitize_path
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context
 from metrics import Metrics

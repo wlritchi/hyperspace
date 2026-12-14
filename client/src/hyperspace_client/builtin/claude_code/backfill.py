@@ -9,18 +9,16 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import signal
 import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
 
-from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.api import NotFound
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
+from hyperspace_client.harness_api import Candidate, LocalSession, Selection
 from hyperspace_client.launch_common import SELF_ONLY_ENV, RunResult, child_env
 from hyperspace_client.sync import Context
 
@@ -53,36 +51,12 @@ RESTRICTIONS = (
     "--permission-mode",
     "dontAsk",
 )
-_AGE = re.compile(r"(\d+(?:\.\d+)?)([smhdw])")
-_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86_400, "w": 604_800}
 # After a timeout, the time that the process group gets to stop after SIGTERM.
 _KILL_GRACE = 10.0
 
 
-def parse_age(text: str) -> float:
-    """Seconds from an age such as `30d`, `12h` or `90m`."""
-    match = _AGE.fullmatch(text.strip())
-    if match is None:
-        raise ValueError(f"not an age: {text!r} (examples: 30d, 12h, 90m)")
-    return float(match[1]) * _UNITS[match[2]]
-
-
 def attempt_key(harness: str, session_id: str) -> str:
     return f"backfill:{harness}:{session_id}"
-
-
-@dataclass(frozen=True)
-class Candidate:
-    session: LocalSession
-    workspace: str
-    modified: float
-    title: str
-
-
-@dataclass
-class Selection:
-    candidates: list[Candidate] = field(default_factory=list[Candidate])
-    skipped: Counter[str] = field(default_factory=Counter[str])
 
 
 Runner = Callable[[list[str], str, float], RunResult]

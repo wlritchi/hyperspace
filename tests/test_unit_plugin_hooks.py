@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from hyperspace_client import projects
-from hyperspace_client.adapters.claude_code import ClaudeCode
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugin" / "hyperspace"

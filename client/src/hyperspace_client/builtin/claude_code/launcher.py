@@ -31,9 +31,11 @@ from typing import Any, Literal, cast
 
 import httpx
 
-from hyperspace_client import projects
-from hyperspace_client.adapters.claude_code import ClaudeCode, Job, LocalRun
+from hyperspace_client import attach, projects
 from hyperspace_client.api import ApiError, NotFound
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode, Job
+from hyperspace_client.builtin.claude_code.status import end_continued
+from hyperspace_client.harness_api import LocalRun
 from hyperspace_client.launch_common import (
     EMPTY_JOB_AGE,
     FOREIGN_LAUNCH,
@@ -57,7 +59,7 @@ from hyperspace_client.launch_common import (
     without_option,
 )
 from hyperspace_client.state import State
-from hyperspace_client.status import clean_note, end_continued, printable
+from hyperspace_client.status import clean_note, printable
 from hyperspace_client.sync import Context
 from hyperspace_client.teleport import TeleportError, back_up, restore_held
 from hyperspace_protocol import (
@@ -107,6 +109,9 @@ _COPY_NOTE = re.compile(r"started a copy as ([A-Za-z0-9_-]+)")
 _MAX_OUTPUT = 64 * 1024
 
 
+# The output of `claude --bg` in a directory that the user did not trust (N-3
+# in the attach new session spec).
+UNTRUSTED = "Workspace not trusted"
 RunRm = Callable[[list[str]], tuple[int, str]]
 
 
@@ -1432,3 +1437,25 @@ class Launcher:
             return False
         log.info("launcher: restart from client %s to %s", self.version, found)
         return True
+
+
+def run_bg_trusting(
+    argv: list[str], cwd: str, timeout: float, env: Mapping[str, str] | None = None
+) -> RunResult:
+    """Run `claude --bg` as the launcher does. If Claude Code does not trust
+    the workspace, run it again on a pseudo-terminal of this terminal, so that
+    the user can answer the trust dialog of Claude Code (see "Trust" in the
+    attach new session spec). The first run made no job (N-3)."""
+    result = run_bg(argv, cwd, timeout, env)
+    if result.returncode in (0, None) or UNTRUSTED not in result.output:
+        return result
+    if not attach.on_terminal():
+        return result
+    print(f"Claude Code does not trust {cwd}. It asks now.", flush=True)
+    code, output = attach.run_on_terminal(argv, cwd, timeout, child_env(env))
+    output = attach.ESCAPES.sub("", output).replace("\r", "")
+    if code != 0 and launch_job_id(output) is None:
+        # The output is the dialog, so its first line is not a reason. "No,
+        # exit" in the dialog gives status 1 and no job.
+        output = f"no job after the trust dialog of Claude Code (status {code})"
+    return RunResult(code, output)

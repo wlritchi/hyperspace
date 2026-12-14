@@ -21,16 +21,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
-from hyperspace_client.adapters import (
+from hyperspace_client.builtin.agy import db as agy_db
+from hyperspace_client.builtin.agy.db import RowLog
+from hyperspace_client.harness_api import (
     LocalFile,
     LocalSession,
     RestoreRefused,
-    agy_db,
     aside_path,
     decode_segment,
     encode_segment,
 )
-from hyperspace_client.adapters.agy_db import RowLog
 from hyperspace_protocol import MAX_STATUS_EXCERPT
 
 if TYPE_CHECKING:
@@ -625,6 +625,8 @@ class Agy:
 
     transcript_rel = LOG
     restores_children = True
+    # `is_stub_data` is never true for agy.
+    stub_reason = ""
 
     def restore_target(self, session_id: str, workspace: str) -> Path:
         return self.log_path(session_id)
@@ -655,6 +657,13 @@ class Agy:
     @staticmethod
     def is_tool_result(rel_path: str) -> bool:
         return rel_path.startswith(f"{BRAIN}/{'/'.join(_STEPS)}/")
+
+    @staticmethod
+    def source_tool_results(
+        config_dir: str, workspace: str, session_id: str
+    ) -> str | None:
+        # The arrival paths of agy have no tool results directory.
+        return None
 
     @staticmethod
     def is_stub_data(data: bytes) -> bool:

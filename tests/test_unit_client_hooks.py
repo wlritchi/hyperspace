@@ -11,9 +11,9 @@ from typing import Any
 
 import pytest
 
-from hyperspace_client.adapters.claude_code import ClaudeCode
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
+from hyperspace_client.builtin.claude_code.hooks import handle, notices
 from hyperspace_client.config import Config, ConfigError, load
-from hyperspace_client.hooks import handle, notices
 from hyperspace_client.launch_common import SELF_ONLY_ENV
 from hyperspace_client.state import State
 

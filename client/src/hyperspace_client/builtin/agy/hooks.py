@@ -28,15 +28,16 @@ from typing import Any
 
 import httpx
 
-from hyperspace_client import agy_turns, launch_common, projects
-from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.agy import ASK_TOOL, HARNESS, Agy
+from hyperspace_client import launch_common, projects
 from hyperspace_client.api import Api, ApiError
+from hyperspace_client.builtin.agy import turns as agy_turns
+from hyperspace_client.builtin.agy.adapter import ASK_TOOL, HARNESS, Agy
+from hyperspace_client.builtin.agy.status import on_agy_hook
 from hyperspace_client.config import Config, ConfigError
+from hyperspace_client.harness_api import LocalSession
 from hyperspace_client.launch_common import process_start
 from hyperspace_client.notices import check_resume, mark_resumed
 from hyperspace_client.state import State
-from hyperspace_client.status import on_agy_hook
 from hyperspace_client.sync import Context
 
 log = logging.getLogger("hyperspace")

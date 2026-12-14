@@ -25,17 +25,20 @@ import httpx
 import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, tool_call
-from hyperspace_client import backfill, launch_common
-from hyperspace_client import launcher as launcher_module
-from hyperspace_client.adapters.claude_code import (
-    STUB_MAX,
+from hyperspace_client import launch_common
+from hyperspace_client.api import Api
+from hyperspace_client.builtin.claude_code import backfill
+from hyperspace_client.builtin.claude_code import launcher as launcher_module
+from hyperspace_client.builtin.claude_code.adapter import (
     TRANSCRIPT,
     ClaudeCode,
     is_stub,
 )
-from hyperspace_client.api import Api
+from hyperspace_client.builtin.claude_code.hooks import handle, notices
+from hyperspace_client.builtin.claude_code.launcher import Launcher
+from hyperspace_client.builtin.claude_code.plugin import SESSION_ENV
+from hyperspace_client.builtin.claude_code.status import end_continued
 from hyperspace_client.cli import (
-    SESSION_ENV,
     Exit,
     _current,
     _hook_heartbeat,
@@ -48,11 +51,9 @@ from hyperspace_client.cli import (
     set_status,
 )
 from hyperspace_client.config import Config
-from hyperspace_client.hooks import handle, notices
+from hyperspace_client.harness_api import STUB_MAX
 from hyperspace_client.launch_common import RunResult
-from hyperspace_client.launcher import Launcher
 from hyperspace_client.state import LEASE_FIELDS, SessionRecord, State
-from hyperspace_client.status import end_continued
 from hyperspace_client.sync import REWRITE_SETTLE, Context, Syncer
 from hyperspace_client.teleport import TeleportError, fork, restore, send
 from hyperspace_protocol import (

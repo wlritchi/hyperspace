@@ -26,9 +26,9 @@ from accounts import (
     new_token,
 )
 from app import Settings, create_app
-from hyperspace_client.adapters.claude_code import ClaudeCode, ContinuedFrom
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode, ContinuedFrom
+from hyperspace_client.builtin.claude_code.launcher import Launcher
 from hyperspace_client.launch_common import RESUME_WORKING, RunResult
-from hyperspace_client.launcher import Launcher
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer
 from hyperspace_client.teleport import HeldRestore, restore_held

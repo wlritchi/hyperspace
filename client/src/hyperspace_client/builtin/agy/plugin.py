@@ -1,0 +1,123 @@
+"""The parts of the built-in harness plugin for agy (Antigravity CLI)."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Mapping
+from typing import Any, cast
+
+from hyperspace_client import config as config_mod
+from hyperspace_client.builtin.agy import driver, hooks, install
+from hyperspace_client.builtin.agy.adapter import HARNESS as NAME
+from hyperspace_client.builtin.agy.adapter import LOG, SESSION_ENV, Agy
+from hyperspace_client.harness_api import (
+    API_VERSION,
+    Current,
+    DriverOptions,
+    Harness,
+    HarnessContext,
+)
+from hyperspace_client.sync import Context
+
+
+def current_session(env: Mapping[str, str]) -> Current | None:
+    """In agy, the session is the conversation (G-6 in the agy sessions
+    spec)."""
+    sid = env.get(SESSION_ENV)
+    return Current(sid, SESSION_ENV) if sid else None
+
+
+class Hooks:
+    def __init__(self, hctx: HarnessContext) -> None:
+        self.cfg = hctx.config
+
+    def handle(self, payload: dict[str, Any], notices: bool) -> str | None:
+        return hooks.handle(payload, self.cfg)
+
+
+class Driver:
+    """The driver part: agy TUIs in the driver's tmux server."""
+
+    def __init__(self, hctx: HarnessContext) -> None:
+        self.cfg = hctx.config
+        self.config_dir = Agy(agy=self.cfg.agy_bin).config_dir
+        self.run_alone: Callable[[Context, DriverOptions], int] | None = None
+        self.close_job: Callable[[Context, str], None] | None = None
+
+    def unavailable(self) -> str | None:
+        return driver.unavailable(self.cfg.agy_bin)
+
+    def direct_unavailable(self) -> str | None:
+        return self.unavailable()
+
+    def make(self, ctx: Context, options: DriverOptions) -> driver.AgyDriver:
+        cfg = self.cfg
+        tmux = driver.Tmux(
+            driver.tmux_config(config_mod.config_dir(), cfg.state_dir),
+            os.environ.get(driver.SOCKET_ENV) or driver.SOCKET,
+        )
+        extra: dict[str, Any] = {}
+        if options.max_sessions is not None:
+            extra["max_sessions"] = options.max_sessions
+        if options.launches is not None:
+            extra["launches"] = options.launches
+        if options.launcher:
+            extra["idle_stop"] = cfg.agy_idle_stop_minutes * 60.0
+            extra["plugin_dir"] = cfg.state_dir if cfg.agy_plugin else None
+        return driver.AgyDriver(
+            ctx,
+            cast(Agy, ctx.adapter),
+            tmux,
+            cfg.heartbeat_interval,
+            agy_args=cfg.launcher_agy_args,
+            excluded=cfg.excludes,
+            stay=options.stay,
+            resume_held=options.resume_held,
+            workspace=options.workspace,
+            **extra,
+        )
+
+    def heartbeat(self, ctx: Context, session_id: str, event: str) -> None:
+        # The hooks of agy send their own heartbeats.
+        return
+
+
+class Integration:
+    def __init__(self, hctx: HarnessContext) -> None:
+        self.cfg = hctx.config
+
+    def install(self, client: str, force: bool) -> str:
+        return install.ensure(self.cfg.agy_bin, self.cfg.state_dir, client, force=force)
+
+
+class Tail:
+    log = LOG
+
+    def __init__(self, hctx: HarnessContext) -> None:
+        pass
+
+    def prompts(self, data: bytes) -> int:
+        return Agy.prompts(data)
+
+    def format_tail(self, data: bytes, turns: int) -> str:
+        return Agy.format_tail(data, turns)
+
+
+def _adapter(hctx: HarnessContext) -> Agy:
+    return Agy(agy=hctx.config.agy_bin, state_dir=hctx.state_dir)
+
+
+HARNESS = Harness(
+    api_version=API_VERSION,
+    name=NAME,
+    display_name="Antigravity CLI",
+    noun="agy",
+    files=_adapter,
+    session_vars=(SESSION_ENV,),
+    current_session=current_session,
+    restorer=_adapter,
+    hooks=Hooks,
+    driver=Driver,
+    integration=Integration,
+    tail=Tail,
+)

@@ -18,18 +18,22 @@ import httpx
 import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, text_reply
-from hyperspace_client import children as children_mod
 from hyperspace_client import cli as cli_mod
-from hyperspace_client.adapters import claude_code
-from hyperspace_client.adapters.claude_code import (
+from hyperspace_client.api import Api
+from hyperspace_client.builtin.claude_code import adapter as claude_code
+from hyperspace_client.builtin.claude_code import children as children_mod
+from hyperspace_client.builtin.claude_code.adapter import (
     SECURITY_REVIEW,
     ClaudeCode,
     Edit,
     child_metadata,
     review_paths,
 )
-from hyperspace_client.api import Api
-from hyperspace_client.children import PARENT_WINDOW, find_parent, link_children
+from hyperspace_client.builtin.claude_code.children import (
+    PARENT_WINDOW,
+    find_parent,
+    link_children,
+)
 from hyperspace_client.sync import Context, Syncer
 from hyperspace_protocol import (
     CAP_CHILD_SESSIONS,

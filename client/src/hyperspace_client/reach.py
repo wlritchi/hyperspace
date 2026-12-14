@@ -351,7 +351,7 @@ def _remote(
             out += ["-p", str(way.port)]
         # ssh gives the remote shell one line of text. The command of an ssh
         # session with no terminal login has a short PATH, often with no
-        # `claude`, so the command runs in a login shell of the user.
+        # harness program, so the command runs in a login shell of the user.
         remote = f'exec "${{SHELL:-/bin/sh}}" -l -c {shlex.quote(shlex.join(command))}'
         return [*out, "--", way.dest, remote]
     out = ["kubectl"]

@@ -26,8 +26,8 @@ from pathlib import Path
 
 import httpx
 
+from hyperspace_client import registry
 from hyperspace_client.api import ApiError
-from hyperspace_client.config import SESSION_VARS
 from hyperspace_client.reach import Way
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, register_host
@@ -474,7 +474,7 @@ def save_launch_links(
 @dataclass
 class DirectLaunch:
     """The result of a direct launch: `session` when it started, else
-    `reason`, and `job` if Claude Code made one."""
+    `reason`, and `job` if the harness made a background job."""
 
     session: str | None = None
     job: str | None = None
@@ -501,7 +501,7 @@ def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
         for k, v in os.environ.items()
         if k
         not in (
-            *SESSION_VARS,
+            *registry.session_vars(),
             "HYPERSPACE_LAUNCH",
             "HYPERSPACE_LAUNCH_PARENT",
             "HYPERSPACE_LAUNCH_ORIGIN",

@@ -25,18 +25,14 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
 from hyperspace_client import projects, typeahead
-from hyperspace_client.adapters.agy import HARNESS as AGY
-from hyperspace_client.adapters.claude_code import HARNESS as CLAUDE_CODE
-from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
-from hyperspace_client.agy_driver import AgyDriver, session_name
 from hyperspace_client.api import ApiError
-from hyperspace_client.launch_common import RunResult, child_env, process_start
-from hyperspace_client.launcher import Launcher, launch_job_id, run_bg
+from hyperspace_client.harness_api import LocalRun, Restorer
+from hyperspace_client.launch_common import DirectLaunch, process_start
 from hyperspace_client.reach import Remote, Way, argv, new_argv, pin, workspace_ok
 from hyperspace_client.state import State
 from hyperspace_client.status import printable
@@ -46,6 +42,98 @@ from hyperspace_client.typeahead import Choice, Question, directories
 from hyperspace_protocol import ROOT, SessionSummary
 
 log = logging.getLogger("hyperspace")
+
+CLAUDE_CODE = "claude-code"
+AGY = "agy"
+
+
+# What attach uses of the two built-in drivers. Phase 3 of the harness
+# plugins plan replaces these with the driver primitives of each harness.
+
+
+class JobFiles(Restorer, Protocol):
+    """The adapter of a harness whose sessions are background jobs."""
+
+    def local_runs(
+        self, continued_from: Mapping[str, Collection[str]] | None = None
+    ) -> Mapping[str, LocalRun]: ...
+
+
+class JobDriver(Protocol):
+    """The driver of a harness whose sessions are background jobs."""
+
+    def start_idle(self, workspace: str) -> DirectLaunch: ...
+
+    def drop_empty(self, short: str, sid: str) -> bool: ...
+
+    def drop_empty_jobs(self) -> None: ...
+
+    def resume(self, sid: str, prompt: str | None, home: str | None = None) -> bool: ...
+
+
+class Settled(Protocol):
+    @property
+    def session(self) -> str | None: ...
+
+    @property
+    def stopped(self) -> bool: ...
+
+
+class NewStart(Protocol):
+    @property
+    def name(self) -> str | None: ...
+
+    @property
+    def pid(self) -> int | None: ...
+
+    @property
+    def reason(self) -> str | None: ...
+
+
+class Live(Protocol):
+    @property
+    def pid(self) -> int: ...
+
+    @property
+    def managed(self) -> bool: ...
+
+    @property
+    def tmux_session(self) -> str | None: ...
+
+
+class Tmux(Protocol):
+    def sessions(self) -> dict[str, int]: ...
+
+    def attach_argv(self, name: str) -> list[str]: ...
+
+
+class Conversations(Protocol):
+    def conversation_ids(self) -> set[str]: ...
+
+
+class TmuxDriver(Protocol):
+    """The driver of a harness whose sessions run in its tmux server."""
+
+    @property
+    def tmux(self) -> Tmux: ...
+
+    @property
+    def adapter(self) -> Conversations: ...
+
+    def tmux_name(self, sid: str) -> str: ...
+
+    def resume(
+        self, sid: str, prompt: str | None, home: str | None = None, wait: bool = True
+    ) -> bool: ...
+
+    def finish(self, pid: int) -> Settled: ...
+
+    def start_new(self, workspace: str) -> NewStart: ...
+
+    def live(self) -> Mapping[str, Live]: ...
+
+    def settle(self, min_age: float) -> None: ...
+
 
 # The groups of the list, in their sequence.
 HERE = "here"
@@ -87,9 +175,6 @@ JOB_WAIT = 10.0
 # The sort key and the cells of a row: session, status, where, age, title,
 # note (`status_row` in the CLI).
 Cells = tuple[int, float, list[str]]
-# The output of `claude --bg` in a directory that the user did not trust (N-3
-# in the attach new session spec).
-UNTRUSTED = "Workspace not trusted"
 # The most output that `run_on_terminal` keeps.
 _MAX_OUTPUT = 64 * 1024
 # The harnesses that `attach --new` can start, in the sequence of the
@@ -102,7 +187,7 @@ LAST_HARNESS = "attach_new_harness"
 # not Claude Code.
 Local = tuple[Mapping[str, LocalRun], Collection[str]]
 # The escape sequences of a terminal: CSI, OSC and the short ones.
-_ESCAPES = re.compile(
+ESCAPES = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])"
 )
 # The colour of each status in the list, by status or by status and reason.
@@ -178,7 +263,7 @@ def rows(
     remotes: Mapping[str, Remote] | None = None,
     others: Mapping[str, Local] | None = None,
 ) -> list[Row]:
-    """The row of each session. `local` is `ClaudeCode.local_runs()`,
+    """The row of each session. `local` is `JobFiles.local_runs()`,
     `transcripts` the session ids with a local transcript, `remotes` the
     ways to reach each other host, and `others` the same as `local` and
     `transcripts` for each other harness."""
@@ -312,28 +397,6 @@ def on_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def run_bg_trusting(
-    argv: list[str], cwd: str, timeout: float, env: Mapping[str, str] | None = None
-) -> RunResult:
-    """Run `claude --bg` as the launcher does. If Claude Code does not trust
-    the workspace, run it again on a pseudo-terminal of this terminal, so that
-    the user can answer the trust dialog of Claude Code (see "Trust" in the
-    attach new session spec). The first run made no job (N-3)."""
-    result = run_bg(argv, cwd, timeout, env)
-    if result.returncode in (0, None) or UNTRUSTED not in result.output:
-        return result
-    if not on_terminal():
-        return result
-    print(f"Claude Code does not trust {cwd}. It asks now.", flush=True)
-    code, output = run_on_terminal(argv, cwd, timeout, child_env(env))
-    output = _ESCAPES.sub("", output).replace("\r", "")
-    if code != 0 and launch_job_id(output) is None:
-        # The output is the dialog, so its first line is not a reason. "No,
-        # exit" in the dialog gives status 1 and no job.
-        output = f"no job after the trust dialog of Claude Code (status {code})"
-    return RunResult(code, output)
-
-
 def run_on_terminal(
     argv: list[str],
     cwd: str,
@@ -415,8 +478,8 @@ class Actions:
     terminal."""
 
     ctx: Context
-    adapter: ClaudeCode
-    launcher: Launcher
+    adapter: JobFiles
+    launcher: JobDriver
     claude: str
     # The directory of the command: the last choice for a workspace.
     cwd: str
@@ -434,7 +497,7 @@ class Actions:
     # The ways to reach each other host, for a new session.
     remotes: Callable[[], Mapping[str, Remote]] = dict
     # The agy driver, if this host can run agy.
-    agy: AgyDriver | None = None
+    agy: TmuxDriver | None = None
     # The harnesses that `attach --new` can start on this host.
     harnesses: Sequence[str] = (CLAUDE_CODE,)
 
@@ -540,7 +603,7 @@ class Actions:
         agy = self.agy
         assert agy is not None
         sid = row.session_id
-        name = session_name(sid)
+        name = agy.tmux_name(sid)
         if row.action == ATTACH and row.local is not None and row.local.short:
             # The tmux session of the pane. Before a settle, its name can be
             # that of the conversation before `/clear`.
@@ -1709,11 +1772,11 @@ def _put(scr: Any, y: int, x: int, text: str, attr: int, width: int) -> None:
 
 def load_rows(
     state: State,
-    adapter: ClaudeCode,
+    adapter: JobFiles,
     host: str,
     sessions: Callable[[], list[SessionSummary]],
     remotes: Callable[[], Mapping[str, Remote]] | None = None,
-    agy: AgyDriver | None = None,
+    agy: TmuxDriver | None = None,
 ) -> list[Row]:
     continued = state.continued_from(adapter.harness)
     others: dict[str, Local] = {}
@@ -1742,7 +1805,7 @@ class Source:
 
     # The state of the main thread, for `saved`.
     state: State
-    adapter: ClaudeCode
+    adapter: JobFiles
     host: str
     # The state key of the saved list (`SAVED_LIST`).
     key: str
@@ -1750,7 +1813,7 @@ class Source:
     # `GET /hosts`.
     hosts: Callable[[], list[dict[str, Any]]]
     remotes: Callable[[Sequence[Mapping[str, Any]]], Mapping[str, Remote]]
-    agy: AgyDriver | None = None
+    agy: TmuxDriver | None = None
 
     def load(self) -> list[Row]:
         """Read the server first, then this host, so that the local state is

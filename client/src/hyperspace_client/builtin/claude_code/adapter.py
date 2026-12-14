@@ -30,8 +30,10 @@ from itertools import pairwise
 from pathlib import Path, PurePath
 from typing import IO, TYPE_CHECKING, Any, cast
 
-from hyperspace_client.adapters import (
+from hyperspace_client.harness_api import (
+    STUB_MAX,
     LocalFile,
+    LocalRun,
     LocalSession,
     aside_path,
     decode_segment,
@@ -73,18 +75,6 @@ class Job:
             return None
         sid = self.candidates[0]
         return sid if sid in (self.own_id, self.resumes) else None
-
-
-@dataclass(frozen=True)
-class LocalRun:
-    """The local state of a session on this host, for `hyperspace attach`."""
-
-    # "running": a live background job; "stopped": a job with no live
-    # process; "terminal": a live process that is not a background job.
-    kind: str
-    # The short id that `claude attach` takes, for a job.
-    short: str | None = None
-    pid: int | None = None
 
 
 # Claude Code 2.1.301 writes the state.json of a new job with this state and
@@ -269,8 +259,6 @@ _TOOL_SUMMARY = 100
 # conversation into the transcript of that session. Any other record type,
 # also an unknown one, makes a transcript a real session.
 _NAME_RECORDS = frozenset({"ai-title", "agent-name", "custom-title"})
-# A transcript larger than this is never a stub, and is not read to check.
-STUB_MAX = 64 * 1024
 # Record types of the conversation. `claude --resume` finds no conversation
 # in a transcript that has none of them. Older Claude Code versions also
 # wrote transcripts with only `summary` and `file-history-snapshot` records.
@@ -948,6 +936,10 @@ class ClaudeCode:
 
     transcript_rel = TRANSCRIPT
     restores_children = False
+    stub_reason = (
+        "It is probably the id of a Claude Code background job, and the "
+        "conversation is in the session that the job continued."
+    )
 
     def restore_target(self, session_id: str, workspace: str) -> Path:
         return self.project_dir(workspace) / f"{session_id}.jsonl"
@@ -958,6 +950,11 @@ class ClaudeCode:
     @staticmethod
     def is_tool_result(rel_path: str) -> bool:
         return rel_path.startswith("tool-results/")
+
+    @staticmethod
+    def source_tool_results(config_dir: str, workspace: str, session_id: str) -> str:
+        project = f"{config_dir}/projects/{sanitize_path(workspace)}"
+        return f"{project}/{session_id}/tool-results/"
 
     @staticmethod
     def is_stub_data(data: bytes) -> bool:
@@ -1154,6 +1151,10 @@ class ClaudeCode:
                         return str(record["cwd"])
         except OSError:
             return None
+        return None
+
+    def sync_workspace(self, session_id: str, recorded: str | None) -> None:
+        # The hook's working directory and `first_cwd` give the workspace.
         return None
 
     def classify(self, session: LocalSession) -> dict[str, Any] | None:

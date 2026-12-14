@@ -19,6 +19,12 @@ dynamic = ["version"]
 [project.scripts]
 hyperspace = "hyperspace_client.cli:main"
 
+# The built-in harness plugins register as a plugin of another distribution
+# does (see "The registry" in the harness plugins spec).
+[project.entry-points."hyperspace.harnesses"]
+claude-code = "hyperspace_client.builtin.claude_code:HARNESS"
+agy = "hyperspace_client.builtin.agy:HARNESS"
+
 [tool.uv.sources]
 hyperspace-protocol = { path = "../protocol", editable = true }
 

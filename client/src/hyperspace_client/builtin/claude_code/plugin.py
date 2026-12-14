@@ -1,0 +1,239 @@
+"""The parts of the built-in harness plugin for Claude Code."""
+
+from __future__ import annotations
+
+import logging
+import shutil
+from collections import Counter
+from collections.abc import Callable, Mapping
+from typing import Any, cast
+
+import httpx
+
+from hyperspace_client.api import ApiError
+from hyperspace_client.builtin.claude_code import backfill, children, hooks, launcher
+from hyperspace_client.builtin.claude_code.adapter import (
+    HARNESS as NAME,
+)
+from hyperspace_client.builtin.claude_code.adapter import (
+    TRANSCRIPT,
+    ClaudeCode,
+)
+from hyperspace_client.builtin.claude_code.status import end_continued
+from hyperspace_client.harness_api import (
+    API_VERSION,
+    Candidate,
+    Current,
+    DriverOptions,
+    Harness,
+    HarnessContext,
+    LocalSession,
+    Selection,
+)
+from hyperspace_client.state import State
+from hyperspace_client.sync import Context
+from hyperspace_protocol import CAP_LIVENESS
+
+log = logging.getLogger("hyperspace")
+
+# Claude Code sets this in the environment of the session's tools and hooks.
+SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
+# The variables of a Claude Code session that runs this command. The resumed
+# session must not get them, or `hyperspace status` would act on the wrong
+# session.
+SESSION_VARS = (SESSION_ENV, "CLAUDE_JOB_DIR")
+
+
+def current_session(env: Mapping[str, str]) -> Current | None:
+    sid = env.get(SESSION_ENV)
+    return Current(sid, SESSION_ENV) if sid else None
+
+
+def resolve_current(session_id: str, state: State | None) -> str | None:
+    """`CLAUDE_CODE_SESSION_ID` can hold the own id of a background job (see
+    `ClaudeCode.resolve`). `state` gives the sessions that continued in an
+    id."""
+    continued = state.continued_from(NAME) if state else None
+    return ClaudeCode().resolve(session_id, continued)
+
+
+class Hooks:
+    def __init__(self, hctx: HarnessContext) -> None:
+        self.cfg = hctx.config
+
+    def handle(self, payload: dict[str, Any], notices: bool) -> str | None:
+        if notices:
+            return hooks.notices(payload, self.cfg)
+        return hooks.handle(payload, self.cfg)
+
+
+class Driver:
+    """The driver part: the launcher of background jobs."""
+
+    def __init__(self, hctx: HarnessContext) -> None:
+        self.cfg = hctx.config
+        self.config_dir = ClaudeCode().config_dir
+        self.run_alone: Callable[[Context, DriverOptions], int] | None = self._run_alone
+        self.close_job: Callable[[Context, str], None] | None = self._close_job
+
+    def unavailable(self) -> str | None:
+        if shutil.which(self.cfg.claude_bin):
+            return None
+        return f"{self.cfg.claude_bin} not on the PATH"
+
+    def direct_unavailable(self) -> str | None:
+        # The launcher reports a failed start of `claude` itself.
+        return None
+
+    def make(self, ctx: Context, options: DriverOptions) -> launcher.Launcher:
+        cfg = self.cfg
+        extra: dict[str, Any] = {}
+        if options.max_sessions is not None:
+            extra["max_sessions"] = options.max_sessions
+        if options.launches is not None:
+            extra["launches"] = options.launches
+        if options.launcher:
+            extra["idle_stop"] = cfg.idle_stop_minutes * 60.0
+        if options.interactive:
+            extra["run_claude"] = launcher.run_bg_trusting
+        return launcher.Launcher(
+            ctx,
+            cast(ClaudeCode, ctx.adapter),
+            cfg.claude_bin,
+            cfg.heartbeat_interval,
+            options.idle_exit,
+            before_tick=options.before_tick,
+            takeover=options.takeover,
+            resume_held=options.resume_held,
+            stay=options.stay,
+            claude_args=cfg.launcher_claude_args,
+            workspace=options.workspace,
+            version=options.version,
+            **extra,
+        )
+
+    def _run_alone(self, ctx: Context, options: DriverOptions) -> int:
+        return self.make(ctx, options).run()
+
+    def _close_job(self, ctx: Context, job: str) -> None:
+        launcher.close_after_exit(ctx, ClaudeCode(), job, self.cfg.claude_bin)
+
+    def heartbeat(self, ctx: Context, session_id: str, event: str) -> None:
+        adapter = cast(ClaudeCode, ctx.adapter)
+        try:
+            if not ctx.api.has_capability(CAP_LIVENESS):
+                return
+            groups = adapter.live_processes(ctx.state.continued_from(adapter.harness))
+            if event == "SessionEnd":
+                # The process can still be alive while its SessionEnd hook
+                # runs. It is live for each id that it can write.
+                groups = [ids for ids in groups if session_id not in ids]
+            live = list(dict.fromkeys(sid for ids in groups for sid in ids))
+            launcher.send_heartbeat(ctx, adapter, live, self.cfg.heartbeat_interval)
+        except (ApiError, httpx.HTTPError) as exc:
+            log.info("%s: no heartbeat: %s", session_id, exc)
+
+
+class Tail:
+    log = TRANSCRIPT
+
+    def __init__(self, hctx: HarnessContext) -> None:
+        pass
+
+    def prompts(self, data: bytes) -> int:
+        return ClaudeCode.prompts(data)
+
+    def format_tail(self, data: bytes, turns: int) -> str:
+        return ClaudeCode.format_tail(data, turns)
+
+
+class Sync:
+    def __init__(self, hctx: HarnessContext) -> None:
+        pass
+
+    def before_sweep(self, ctx: Context) -> None:
+        # Before the syncs, so that the first sync of a new child session
+        # sends its links.
+        try:
+            linked = children.link_children(ctx, cast(ClaudeCode, ctx.adapter))
+            log.info(
+                "sweep: children: %d classified, %d linked, %d with no parent, %d sent",
+                linked.classified,
+                linked.linked,
+                linked.unlinked,
+                linked.sent,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # The links must not stop the backup.
+            log.warning("sweep: children: %s: %s", type(exc).__name__, exc)
+
+    def after_sync(self, ctx: Context, session: LocalSession) -> None:
+        # The copy of a session in a background job can come after the sync
+        # of the session's link to the job, or before it. Thus the syncs of
+        # both check.
+        end_continued(ctx, cast(ClaudeCode, ctx.adapter), session.session_id)
+
+
+class Backfill:
+    def __init__(self, hctx: HarnessContext) -> None:
+        self.cfg = hctx.config
+
+    def select(
+        self,
+        ctx: Context,
+        since: float,
+        now: float,
+        *,
+        retry: bool,
+        limit: int | None,
+        excluded: Callable[[str], bool],
+    ) -> Selection:
+        return backfill.select(
+            ctx,
+            cast(ClaudeCode, ctx.adapter),
+            since,
+            now,
+            retry=retry,
+            limit=limit,
+            excluded=excluded,
+        )
+
+    def run(
+        self,
+        ctx: Context,
+        candidates: list[Candidate],
+        *,
+        rate: float,
+        timeout: float,
+        report: Callable[[str], None],
+    ) -> Counter[str]:
+        return backfill.run(
+            ctx,
+            cast(ClaudeCode, ctx.adapter),
+            candidates,
+            claude=self.cfg.claude_bin,
+            rate=rate,
+            timeout=timeout,
+            report=report,
+        )
+
+
+def _adapter(hctx: HarnessContext) -> ClaudeCode:
+    return ClaudeCode()
+
+
+HARNESS = Harness(
+    api_version=API_VERSION,
+    name=NAME,
+    display_name="Claude Code",
+    files=_adapter,
+    session_vars=SESSION_VARS,
+    current_session=current_session,
+    resolve_current=resolve_current,
+    restorer=_adapter,
+    hooks=Hooks,
+    driver=Driver,
+    tail=Tail,
+    sync=Sync,
+    backfill=Backfill,
+)

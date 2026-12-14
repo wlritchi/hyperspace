@@ -24,14 +24,16 @@ import pytest
 
 from _hs import FakeClaude, prompt, text_reply, tool_call
 from hyperspace_client import cli as cli_mod
-from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.claude_code import (
+from hyperspace_client.api import Api, StatusConflict
+from hyperspace_client.builtin.claude_code.adapter import (
     ClaudeCode,
     event_prompt,
     merge_options,
 )
-from hyperspace_client.api import Api, StatusConflict
-from hyperspace_client.cli import SESSION_ENV, _request, set_status
+from hyperspace_client.builtin.claude_code.plugin import SESSION_ENV
+from hyperspace_client.builtin.claude_code.status import on_hook, transition
+from hyperspace_client.cli import _request, set_status
+from hyperspace_client.harness_api import LocalSession
 from hyperspace_client.state import _ADDED_COLUMNS, _SCHEMA, State
 from hyperspace_client.status import (
     REPLACED,
@@ -41,10 +43,8 @@ from hyperspace_client.status import (
     done_notice,
     known,
     observe,
-    on_hook,
     printable,
     send_wanted,
-    transition,
 )
 from hyperspace_client.sync import Context
 from hyperspace_protocol import (
@@ -686,9 +686,11 @@ def test_merge_options_replaces_the_options_it_gets() -> None:
 def test_effort_reads_back_in_steps_to_a_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("hyperspace_client.adapters.claude_code._TAIL_STEP", 1024)
     monkeypatch.setattr(
-        "hyperspace_client.adapters.claude_code._TURN_WINDOW", 64 * 1024
+        "hyperspace_client.builtin.claude_code.adapter._TAIL_STEP", 1024
+    )
+    monkeypatch.setattr(
+        "hyperspace_client.builtin.claude_code.adapter._TURN_WINDOW", 64 * 1024
     )
     fake = FakeClaude(tmp_path)
     path = fake.transcript("/w")

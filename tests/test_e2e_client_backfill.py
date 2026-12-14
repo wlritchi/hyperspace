@@ -13,10 +13,16 @@ from pathlib import Path
 import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, text_reply
-from hyperspace_client.adapters.claude_code import ClaudeCode
-from hyperspace_client.backfill import attempt_key, command, run, select
-from hyperspace_client.children import link_children
-from hyperspace_client.cli import SESSION_ENV, _request, set_status
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
+from hyperspace_client.builtin.claude_code.backfill import (
+    attempt_key,
+    command,
+    run,
+    select,
+)
+from hyperspace_client.builtin.claude_code.children import link_children
+from hyperspace_client.builtin.claude_code.plugin import SESSION_ENV
+from hyperspace_client.cli import _request, set_status
 from hyperspace_client.launch_common import RunResult
 from hyperspace_client.sync import Context, Syncer
 

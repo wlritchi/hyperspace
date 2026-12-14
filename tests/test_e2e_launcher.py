@@ -28,17 +28,33 @@ import pytest
 
 from _hs import FakeClaude, Server, make_server, prompt, text_reply
 from hyperspace_client import launch_common
-from hyperspace_client import launcher as launcher_mod
-from hyperspace_client.adapters import claude_code as claude_code_mod
-from hyperspace_client.adapters.claude_code import (
+from hyperspace_client.api import Api, ApiError
+from hyperspace_client.builtin.claude_code import adapter as claude_code_mod
+from hyperspace_client.builtin.claude_code import launcher as launcher_mod
+from hyperspace_client.builtin.claude_code.adapter import (
     ClaudeCode,
     ContinuedFrom,
     TimerChange,
     stale_timers,
     timer_change,
 )
-from hyperspace_client.api import Api, ApiError
-from hyperspace_client.backfill import Runner
+from hyperspace_client.builtin.claude_code.backfill import Runner
+from hyperspace_client.builtin.claude_code.hooks import handle
+from hyperspace_client.builtin.claude_code.launcher import (
+    IDLE_STOP_OPEN,
+    START_CHECK,
+    Launcher,
+    close_after_exit,
+    close_job,
+    launch_argv,
+    launch_job_id,
+    launch_session,
+    load_unclosed,
+    record_refusal,
+    run_bg,
+    run_rm,
+)
+from hyperspace_client.builtin.claude_code.notices import session_start_notice
 from hyperspace_client.cli import (
     _hook_heartbeat,
     _print_status_table,
@@ -47,7 +63,6 @@ from hyperspace_client.cli import (
 )
 from hyperspace_client.config import Config, ConfigError, check_claude_args, load
 from hyperspace_client.drivers import Group
-from hyperspace_client.hooks import handle
 from hyperspace_client.launch_common import (
     FOREIGN_LAUNCH,
     IDLE_STOP,
@@ -67,21 +82,6 @@ from hyperspace_client.launch_common import (
     save_launch_links,
     takeover_waits,
 )
-from hyperspace_client.launcher import (
-    IDLE_STOP_OPEN,
-    START_CHECK,
-    Launcher,
-    close_after_exit,
-    close_job,
-    launch_argv,
-    launch_job_id,
-    launch_session,
-    load_unclosed,
-    record_refusal,
-    run_bg,
-    run_rm,
-)
-from hyperspace_client.notices import session_start_notice
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
 from hyperspace_client.teleport import HeldRestore, TeleportError, restore
@@ -2976,7 +2976,9 @@ def test_boot_restores_held_sessions(
         calls.append(workspace)
         return HeldRestore(0, [])
 
-    monkeypatch.setattr("hyperspace_client.launcher.restore_held", restore_held)
+    monkeypatch.setattr(
+        "hyperspace_client.builtin.claude_code.launcher.restore_held", restore_held
+    )
     runner(ctx, host, Bg(), Clock(), workspace="/w").run(max_ticks=3)
     launcher(ctx, host, Rm(ctx), Clock()).run(max_ticks=1)
     assert calls == ["/w"]
@@ -3052,7 +3054,9 @@ def test_restore_retry_backs_off(
             return HeldRestore(0, ["s1"])
         return HeldRestore(1, [])
 
-    monkeypatch.setattr("hyperspace_client.launcher.restore_held", restore_held)
+    monkeypatch.setattr(
+        "hyperspace_client.builtin.claude_code.launcher.restore_held", restore_held
+    )
     run = runner(ctx, host, Bg(), clock)
     run.run(max_ticks=20)
     # One tick each 60 s; the waits are 60, 120 and 240 s, then no more

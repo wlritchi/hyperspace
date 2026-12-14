@@ -16,8 +16,8 @@ from starlette.testclient import TestClient
 
 from _hs import MemoryCache, MemoryKeyring, Server, make_server
 from hyperspace_client import cli, credentials
-from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.api import Api
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
 from hyperspace_client.config import Config, ConfigError, load
 from hyperspace_client.credentials import NotNow
 from hyperspace_client.keycache import KernelCache

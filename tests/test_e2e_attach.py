@@ -24,7 +24,6 @@ import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, text_reply
 from hyperspace_client import attach, cli, projects, reach
-from hyperspace_client.adapters.claude_code import LocalRun
 from hyperspace_client.attach import (
     ATTACH,
     BRING,
@@ -41,10 +40,13 @@ from hyperspace_client.attach import (
     Row,
     rows,
 )
+from hyperspace_client.builtin.agy import driver as agy_driver
+from hyperspace_client.builtin.claude_code import launcher as launcher_mod
+from hyperspace_client.builtin.claude_code.launcher import Launcher
 from hyperspace_client.cli import status_row
 from hyperspace_client.config import Config
+from hyperspace_client.harness_api import LocalRun
 from hyperspace_client.launch_common import RunResult
-from hyperspace_client.launcher import Launcher
 from hyperspace_client.reach import SSH, Remote, Way
 from hyperspace_client.sync import Context, Syncer, register_host
 from hyperspace_client.teleport import send
@@ -1509,10 +1511,10 @@ def test_an_untrusted_workspace_runs_claude_again_on_the_terminal(
         runs.append("terminal")
         return 0, "\x1b[2J trust? \r\nbackgrounded · \x1b[36mabc\x1b[0m (idle)\r\n"
 
-    monkeypatch.setattr(attach, "run_bg", first)
+    monkeypatch.setattr(launcher_mod, "run_bg", first)
     monkeypatch.setattr(attach, "run_on_terminal", second)
     monkeypatch.setattr(attach, "on_terminal", lambda: True)
-    result = attach.run_bg_trusting(["claude", "--bg"], "/ws", 10.0, {})
+    result = launcher_mod.run_bg_trusting(["claude", "--bg"], "/ws", 10.0, {})
     assert runs == ["bg", "terminal"]
     assert result.returncode == 0
     assert "backgrounded · abc (idle)\n" in result.output
@@ -1525,14 +1527,14 @@ def test_an_untrusted_workspace_runs_claude_again_on_the_terminal(
         return 1, "\x1b[1m Accessing workspace:\r\n ❯ No, exit\r\n"
 
     monkeypatch.setattr(attach, "run_on_terminal", refused)
-    result = attach.run_bg_trusting(["claude", "--bg"], "/ws", 10.0, {})
+    result = launcher_mod.run_bg_trusting(["claude", "--bg"], "/ws", 10.0, {})
     assert result.returncode == 1
     assert result.output == "no job after the trust dialog of Claude Code (status 1)"
 
     # With no terminal, the first result stays.
     runs.clear()
     monkeypatch.setattr(attach, "on_terminal", lambda: False)
-    result = attach.run_bg_trusting(["claude", "--bg"], "/ws", 10.0, {})
+    result = launcher_mod.run_bg_trusting(["claude", "--bg"], "/ws", 10.0, {})
     assert runs == ["bg"] and result.returncode == 1
 
 
@@ -1796,7 +1798,7 @@ def test_the_harnesses_of_this_host(
     found = {"claude": "/bin/claude"}
     monkeypatch.setattr(cli.shutil, "which", found.get)
     agy: list[str | None] = [None]
-    monkeypatch.setattr(cli.agy_driver, "unavailable", lambda _: agy[0])
+    monkeypatch.setattr(agy_driver, "unavailable", lambda _: agy[0])
     cfg = Config(host="laptop", state_dir=tmp_path)
     assert cli.new_harnesses(cfg) == ["claude-code", "agy"]
     cfg.harnesses = ["claude-code"]

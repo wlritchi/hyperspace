@@ -20,11 +20,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
-from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.agy import HARNESS as AGY
-from hyperspace_client.adapters.agy import Agy
-from hyperspace_client.adapters.claude_code import ClaudeCode, Job, event_prompt
 from hyperspace_client.api import ApiError, NotFound, StatusConflict
+from hyperspace_client.harness_api import LocalSession
 from hyperspace_client.state import SessionRecord, State
 from hyperspace_protocol import (
     CAP_SESSION_STATUS,
@@ -38,17 +35,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("hyperspace")
 
-# The hook events that can change the status.
-STATUS_EVENTS = frozenset(
-    {
-        "UserPromptSubmit",
-        "PreToolUse",
-        "PostToolUse",
-        "PostToolUseFailure",
-        "Notification",
-        "Stop",
-    }
-)
 # A queued write with this key gets the excerpt of the agent's last message
 # when the sync sends it, so that the excerpt includes the whole message.
 WITH_EXCERPT = "_excerpt"
@@ -76,8 +62,6 @@ _SENT_KEY = "status_sent:{}:{}"
 # The most writes that the key holds. Writes with the same fields count
 # once, so only an outage with many different notes fills it.
 _MAX_SENT = 16
-_ASK_TOOL = "AskUserQuestion"
-_PERMISSION_PROMPT = "permission_prompt"
 _NO_CAPABILITY_LOG = 86_400
 
 
@@ -95,20 +79,22 @@ class Known:
 
 
 def known(state: State, record: SessionRecord) -> Known:
-    return _known(record, state.wanted_status(record.harness, record.session_id))
+    return known_of(record, state.wanted_status(record.harness, record.session_id))
 
 
 def _latest(
     record: SessionRecord, queued: tuple[dict[str, Any], float] | None
 ) -> dict[str, Any] | None:
-    """The status that `_known` reads: the queued write, or the saved event
+    """The status that `known_of` reads: the queued write, or the saved event
     if there is no queued write or the server refuses it."""
     if queued and not _closed_after(record.status, queued[0]):
         return queued[0]
     return record.status
 
 
-def _known(record: SessionRecord, queued: tuple[dict[str, Any], float] | None) -> Known:
+def known_of(
+    record: SessionRecord, queued: tuple[dict[str, Any], float] | None
+) -> Known:
     latest = _latest(record, queued)
     if latest is None:
         return Known(None, None, record.declared)
@@ -134,7 +120,7 @@ def _closed_after(saved: dict[str, Any] | None, queued: dict[str, Any]) -> bool:
     )
 
 
-def _want(
+def make_want(
     status: str,
     *,
     reason: str | None = None,
@@ -160,155 +146,7 @@ def _want(
     return body
 
 
-def transition(
-    event: str, payload: dict[str, Any], known: Known, in_flight: int
-) -> dict[str, Any] | None:
-    """The status write that a hook event causes, or None.
-
-    Assumptions about Claude Code that need a live check are in this
-    function only: a turn that a cron starts fires UserPromptSubmit or at
-    least PreToolUse; a permission prompt fires Notification with
-    `notification_type` "permission_prompt"; AskUserQuestion fires
-    PreToolUse, and PostToolUse after the user answers; a channel event or a
-    task notification fires UserPromptSubmit with the event as the prompt,
-    also when it is added to a turn that runs."""
-    if payload.get("agent_id"):
-        # A subagent's tool calls do not change the main agent's status.
-        return None
-    current = known.status
-    if event == "UserPromptSubmit":
-        if current == "done":
-            if event_prompt(payload.get("prompt")):
-                # A message or a task notification does not reopen a `done`
-                # session.
-                return None
-            return _want(
-                "working",
-                note="reopened by a prompt",
-                explicit=True,
-                source_kind="user",
-            )
-        return None if current == "working" else _want("working")
-    if current == "done":
-        return None
-    tool = payload.get("tool_name")
-    if event == "PreToolUse":
-        if tool == _ASK_TOOL:
-            return _want("ready", reason="asked")
-        if current in (None, "ready", "waiting") and known.declared is None:
-            # A turn that started with no prompt, for example from a cron. Or
-            # the first turn of a new job: its first UserPromptSubmit comes
-            # before its transcript has a conversation, so that hook writes
-            # no status. The base of the write keeps a status from a
-            # different writer that the client did not see.
-            return _want("working")
-        return None
-    if event in ("PostToolUse", "PostToolUseFailure"):
-        if current == "ready" and known.reason == "asked":
-            return _want("working")
-        return None
-    if event == "Notification":
-        if payload.get("notification_type") == _PERMISSION_PROMPT:
-            return _want("ready", reason="asked")
-        return None
-    if event == "Stop":
-        if known.declared is not None:
-            if known.explicit:
-                return None
-            # A question or a permission prompt replaced the declaration in
-            # this turn. The declaration applies again when the turn ends.
-            return {**known.declared}
-        if in_flight > 0:
-            return _want("waiting", wake="local", excerpt=True)
-        return _want("ready", reason="idle", excerpt=True)
-    return None
-
-
-def on_hook(
-    state: State,
-    adapter: ClaudeCode,
-    harness: str,
-    session_id: str,
-    event: str,
-    payload: dict[str, Any],
-) -> None:
-    """Queue the status write that a hook event causes."""
-    # Read the queue before the record. A sync saves the event of a queued
-    # write before it removes the write from the queue, so a write that is
-    # not in the queue is in the record.
-    queued = state.wanted_status(harness, session_id)
-    record = state.session(harness, session_id)
-    in_flight = adapter.in_flight() if event == "Stop" else 0
-    want = transition(event, payload, _known(record, queued), in_flight)
-    _apply(
-        state,
-        record,
-        queued,
-        want,
-        turn_edge=event in ("Stop", "UserPromptSubmit"),
-        prompt=event == "UserPromptSubmit",
-    )
-
-
-def agy_transition(
-    event: str, payload: dict[str, Any], known: Known, user_prompt: bool
-) -> dict[str, Any] | None:
-    """The status write that an agy hook event causes, or None. The
-    `PreInvocation` event here is the first model call of a turn, and
-    `user_prompt` tells if the user started the turn. See "Transitions" in
-    the agy plugin spec."""
-    current = known.status
-    if event == "PreInvocation":
-        if current == "done":
-            if not user_prompt:
-                # A task, a subagent or a message does not reopen it.
-                return None
-            return _want(
-                "working",
-                note="reopened by a prompt",
-                explicit=True,
-                source_kind="user",
-            )
-        return None if current == "working" else _want("working")
-    if current == "done":
-        return None
-    if event == "PreToolUse":
-        return _want("ready", reason="asked")
-    if event == "PostToolUse":
-        if current == "ready" and known.reason == "asked":
-            return _want("working")
-        return None
-    if event == "Stop":
-        if known.declared is not None:
-            return None if known.explicit else {**known.declared}
-        if payload.get("fullyIdle") is False:
-            return _want("waiting", wake="local", excerpt=True)
-        return _want("ready", reason="idle", excerpt=True)
-    return None
-
-
-def on_agy_hook(
-    state: State,
-    session_id: str,
-    event: str,
-    payload: dict[str, Any],
-    user_prompt: bool = False,
-) -> None:
-    """Queue the status write that an agy hook event causes."""
-    queued = state.wanted_status(AGY, session_id)
-    record = state.session(AGY, session_id)
-    want = agy_transition(event, payload, _known(record, queued), user_prompt)
-    _apply(
-        state,
-        record,
-        queued,
-        want,
-        turn_edge=event in ("Stop", "PreInvocation"),
-        prompt=event == "PreInvocation" and user_prompt,
-    )
-
-
-def _apply(
+def apply_want(
     state: State,
     record: SessionRecord,
     queued: tuple[dict[str, Any], float] | None,
@@ -598,7 +436,7 @@ def send_wanted(ctx: Context, session: LocalSession) -> None:
         if not supported(ctx):
             return
         request = {k: v for k, v in body.items() if k not in _QUEUE_KEYS}
-        if body.get(WITH_EXCERPT) and isinstance(ctx.adapter, ClaudeCode | Agy):
+        if body.get(WITH_EXCERPT):
             excerpt = ctx.adapter.excerpt(session.transcript)
             if excerpt:
                 request["excerpt"] = excerpt
@@ -650,104 +488,6 @@ def _sent(state: State, key: str) -> list[dict[str, Any]]:
         return []
     items = cast(list[object], value)
     return [cast(dict[str, Any], v) for v in items if isinstance(v, dict)]
-
-
-# --- Sessions that continued in a background job ------------------------------------
-
-# The state key that records, for a session S, the job id J for which the
-# client already decided whether to mark S done (see `end_continued`).
-_CONTINUED_KEY = "continued_done:{}:{}"
-
-
-def end_continued(
-    ctx: Context,
-    adapter: ClaudeCode,
-    synced: str | None = None,
-    jobs: Sequence[Job] | None = None,
-) -> None:
-    """Mark `done` each session S that continued in a background job J,
-    when J copied the conversation of S into its own transcript (see
-    "Transitions" in the session status spec). The work then continues in
-    J, and S gets no more records, so S must not stay open next to J.
-
-    With `synced`, only the sessions where `synced` is S or J. The caller
-    holds the sync lock of `synced`. With no `synced` (the launcher), each
-    such session. `jobs` is `adapter.jobs()`, if the caller has it. If
-    another process holds the sync lock of S, a later call decides."""
-    h = adapter.harness
-    state = ctx.state
-    continued = state.continued_from(h)
-    pairs = [
-        (source, target)
-        for target, sources in continued.items()
-        for source in sources
-        if synced in (None, source, target)
-        and state.get(_CONTINUED_KEY.format(h, source)) != target
-    ]
-    if not pairs:
-        return
-    by_own: dict[str, list[Job]] = {}
-    for job in adapter.jobs(continued) if jobs is None else jobs:
-        by_own.setdefault(job.own_id, []).append(job)
-    for source, target in pairs:
-        found = by_own.get(target, [])
-        # The session of the job is its own id only if the job copied a
-        # conversation into the transcript of its own id and resumes no
-        # other session (see `Job`). Before the copy, and in the older job
-        # shape, the job can write the transcript of S.
-        if len(found) != 1 or found[0].session_id != target:
-            continue
-        if source == synced:
-            _end_continued(ctx, adapter, source, target)
-            continue
-        with state.try_lock(h, source) as locked:
-            if locked:
-                _end_continued(ctx, adapter, source, target)
-
-
-def _end_continued(ctx: Context, adapter: ClaudeCode, source: str, target: str) -> None:
-    """`end_continued` for one session `source` that continued in the job
-    `target`. The caller holds the sync lock of `source`."""
-    h = adapter.harness
-    state = ctx.state
-    key = _CONTINUED_KEY.format(h, source)
-    if state.get(key) == target:
-        return
-    # `is_running` counts the process of the job as a process of S, because
-    # S continued in it. Only a process under the id of S, or a job whose
-    # state names S, can write S now.
-    if adapter.own_process_runs(source):
-        return
-    # The links that the caller read can be out of date: a sync of S can
-    # save a later link before the caller gets the lock. The transcript
-    # keeps the records of the earlier links, so only the last link counts,
-    # in the saved metadata and in each local transcript.
-    record = state.session(h, source)
-    links = record.metadata.get("links")
-    if not isinstance(links, dict) or links.get("continued_in") != target:
-        return
-    transcripts = adapter.find_transcripts(source)
-    if not transcripts or adapter.continued_in(source, last=True) != {target}:
-        return
-    # Read the queue before the record, as `on_hook` does.
-    queued = state.wanted_status(h, source)
-    record = state.session(h, source)
-    write = _known(record, queued).status != "done"
-    if write:
-        # Not explicit: the client infers this, as a hook does. A prompt or
-        # `hyperspace reopen` reopens S as usual. An explicit done from
-        # outside the session gives a notice, but no agent runs in S.
-        want = _want("done", note=f"continued in {target}")
-        want["base_seq"] = seq(record.status)
-        # This replaces a queued write of a hook of J from before the copy,
-        # when the hooks of J acted on S.
-        queue(state, h, source, want, queued)
-    # Decide only once for each job. Thus a later `hyperspace reopen` of S,
-    # or a resume of S, stays open.
-    state.put(key, target)
-    if write:
-        log.info("%s: done; continued in %s", source, target)
-        send_wanted(ctx, LocalSession(h, source, transcripts[0]))
 
 
 _CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")

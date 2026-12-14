@@ -23,12 +23,12 @@ from _hs import (
     tool_call,
     tool_result,
 )
-from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.claude_code import sanitize_path
 from hyperspace_client.api import Api, ApiError
+from hyperspace_client.builtin.claude_code.adapter import sanitize_path
 from hyperspace_client.checkpoint import checkpoint
 from hyperspace_client.cli import _sweep
 from hyperspace_client.config import Config
+from hyperspace_client.harness_api import LocalSession
 from hyperspace_client.state import State
 from hyperspace_client.sync import (
     CHUNK,

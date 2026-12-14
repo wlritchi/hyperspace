@@ -17,9 +17,9 @@ import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, text_reply
 from hyperspace_client import cli as cli_mod
-from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.api import Api
 from hyperspace_client.attach import Row
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
 from hyperspace_client.sync import Context, Syncer
 from hyperspace_protocol import (
     CAP_CHILD_SESSIONS,
