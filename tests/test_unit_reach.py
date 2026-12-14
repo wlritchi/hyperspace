@@ -354,6 +354,7 @@ client = "/usr/local/bin/hyperspace"
     empty = load({}, write(tmp_path, "reach = []\n"))
     assert empty.reach == [] and empty.attach_via == ["ssh", "kubectl"]
     assert empty.attach_ssh == ("ssh",)
+    assert empty.attach_recent_done == 10
     assert load({}, write(tmp_path, "")).reach is None
 
 
@@ -398,6 +399,9 @@ client = "/usr/local/bin/hyperspace"
         'attach = { ssh = "-oProxyCommand=x" }',
         'attach = { ssh = "ssh\\u0000x" }',
         "attach.hosts.h = { ssh = 1 }",
+        "attach = { recent_done = -1 }",
+        "attach = { recent_done = true }",
+        'attach = { recent_done = "5" }',
     ],
 )
 def test_bad_configuration_is_an_error(tmp_path: Path, text: str) -> None:

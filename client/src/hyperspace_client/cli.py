@@ -1515,8 +1515,11 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             filters["top_level"] = "1"
 
         tree_mode = ctx.api.has_capability(CAP_PROJECTS)
+        # Only the list shows the recently done sessions. A session argument
+        # names an open session.
+        recent_done = 0 if args.new or args.session else cfg.attach_recent_done
 
-        def sessions() -> list[SessionSummary]:
+        def open_sessions() -> list[SessionSummary]:
             if not tree_mode:
                 return list(ctx.api.all_sessions(None, **filters))
             found, root = ctx.api.sessions_and_root(None, **filters)
@@ -1526,6 +1529,19 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             ):
                 found.insert(0, root)
             return found
+
+        def sessions() -> list[SessionSummary]:
+            found = open_sessions()
+            if not recent_done:
+                return found
+            done_filters = {k: v for k, v in filters.items() if k != "open"}
+            done = ctx.api.sessions(
+                **done_filters, status="done", limit=str(recent_done)
+            )
+            # A session that became `done` between the two reads, or the
+            # root row, shows once.
+            seen = {s["session_id"] for s in found}
+            return found + [s for s in done if s["session_id"] not in seen]
 
         def hosts() -> list[dict[str, Any]]:
             return [] if args.no_remote else ctx.api.hosts()
@@ -1621,7 +1637,7 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
                 raise Exit(1, message)
             return 0
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            _print_status_table(sessions(), stalled_after)
+            _print_status_table(open_sessions(), stalled_after)
             raise Exit(2, "the list needs a terminal")
 
         def last_turns(sid: str) -> str:

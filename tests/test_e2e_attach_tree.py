@@ -226,3 +226,56 @@ def test_a_done_root_row_is_grey_and_a_row_can_have_a_via_tag(state: State) -> N
     assert any(t.startswith("root work") and a & grey for t, a in screen.attrs[y])
     y = next(y for y, line in screen.lines.items() if "alone" in line)
     assert "[via a done step]" in screen.lines[y]
+
+
+def done_rows() -> list[SessionSummary]:
+    old = session("old done", status="done", last=6)
+    new = session("new done", status="done", last=7)
+    st: Any = new["state"]
+    st["via"] = {"harness": H, "session_id": "x", "title": "a done step"}
+    return [old, new]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_recently_done_rows_show_below_the_tree(state: State) -> None:
+    s = tree()
+    p, _ = picker([*done_rows(), *s.values()], state)
+    # The done root row stays at the top. The other done rows follow the
+    # tree, the newest first.
+    assert titles(p) == ["root work", "a project", "alone", "new done", "old done"]
+    screen = Screen(-1, ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    text = list(screen.lines.values())
+    assert "· 6 open sessions ·" in text[0]
+    heading = text.index(next(x for x in text if x.startswith("Recently done")))
+    assert "alone" in text[heading - 1] and "new done" in text[heading + 1]
+    # A done row has no via tag and no place in the tree.
+    assert "[via" not in text[heading + 1]
+    p.selected = next(r.session_id for r in p.visible() if r.title == "new done")
+    p._toggle(p._current(p.visible()), curses.KEY_LEFT)  # pyright: ignore[reportPrivateUsage]
+    assert p.selected == p.visible()[3].session_id
+    # The filter also finds the done rows. The done root row stays first.
+    p.text = "done"
+    assert titles(p) == ["root work", "new done", "old done"]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_recently_done_rows_with_no_open_session(state: State) -> None:
+    p, _ = picker(done_rows(), state)
+    screen = Screen(-1, ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    text = [x.strip() for x in screen.lines.values()]
+    assert text[1:3] == ["no open sessions", "Recently done"]
+    assert "new done" in text[3] and "old done" in text[4]
+    assert "· 0 open sessions ·" in text[0]
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_recently_done_rows_follow_the_groups(state: State) -> None:
+    p, _ = picker([*done_rows(), session("open work")], state)
+    p.tree_mode = False
+    assert titles(p) == ["open work", "new done", "old done"]
+    screen = Screen(-1, ord("q"))
+    assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
+    text = [x.strip() for x in screen.lines.values()]
+    assert text[1] == "This host" and text[3] == "Recently done"

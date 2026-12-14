@@ -1,7 +1,7 @@
-"""`hyperspace attach`: a list of the open sessions of the account. The user
-selects a session, and the terminal connects to it in Claude Code, or in the
-driver's tmux server for an agy session (see the attach spec and the agy
-sessions spec)."""
+"""`hyperspace attach`: a list of the open sessions of the account, and of
+the recently done sessions. The user selects a session, and the terminal
+connects to it in Claude Code, or in the driver's tmux server for an agy
+session (see the attach spec and the agy sessions spec)."""
 
 from __future__ import annotations
 
@@ -58,6 +58,8 @@ GROUP_TITLES = {
     BRING: "Ready to bring here",
     OTHER: "Other hosts",
 }
+# The heading of the recently done sessions, below the open sessions.
+RECENT_TITLE = "Recently done"
 
 # The action of a row (see "Actions" in the attach spec).
 ATTACH = "attach"
@@ -219,6 +221,18 @@ def rows(
             remote = remotes.get(other)
         out.append(Row(s, group, action, run, other, remote))
     return out
+
+
+def recently_done(summary: SessionSummary) -> bool:
+    """True for a row of the recently done sessions: a `done` session that
+    is not the root row."""
+    state = summary["state"]
+    status = state.get("status")
+    return (
+        status is not None
+        and status["status"] == "done"
+        and not projects.is_root(state)
+    )
 
 
 def ordered(
@@ -1106,16 +1120,23 @@ class Picker:
             signal.signal(signal.SIGTSTP, self.on_suspend)
 
     def visible(self) -> list[Row]:
+        """The open rows, then the recently done rows, the newest first."""
         text = self.text.lower()
         found = [r for r in self.found if not text or self._matches(r, text)]
+        done = sorted(
+            (r for r in found if recently_done(r.summary)),
+            key=lambda r: self.cells(r.summary)[1],
+        )
+        found = [r for r in found if not recently_done(r.summary)]
         if not self.tree_mode:
-            return ordered(found, self.cells, self.by_time)
-        by_id = {r.session_id: r for r in self.found}
+            return ordered(found, self.cells, self.by_time) + done
+        open_rows = self._open_rows()
+        by_id = {r.session_id: r for r in open_rows}
         root = next(
-            (r for r in self.found if projects.is_root(r.summary["state"])), None
+            (r for r in open_rows if projects.is_root(r.summary["state"])), None
         )
         self.tree = projects.build(
-            [r.summary for r in self.found],
+            [r.summary for r in open_rows],
             root.summary if root is not None else None,
             self._key,
             None if self.by_time else lambda s: self.cells(s)[0],
@@ -1128,7 +1149,10 @@ class Picker:
             expanded = self._expanded()
             rows = self.tree.rows(lambda sid: sid in expanded)
         self.depth = {s["session_id"]: d for d, s in rows}
-        return [by_id[s["session_id"]] for _, s in rows]
+        return [by_id[s["session_id"]] for _, s in rows] + done
+
+    def _open_rows(self) -> list[Row]:
+        return [r for r in self.found if not recently_done(r.summary)]
 
     def _key(self, s: SessionSummary) -> tuple[float, ...]:
         rank, when, _ = self.cells(s)
@@ -1155,7 +1179,12 @@ class Picker:
     def _toggle(self, current: Row | None, key: int) -> None:
         """→ and `l` expand. ← and `h` collapse, or on a row that is
         collapsed or has no sessions under it, select its project's row."""
-        if current is None or self.tree is None or self.text:
+        if (
+            current is None
+            or self.tree is None
+            or self.text
+            or recently_done(current.summary)
+        ):
             return
         sid = current.session_id
         expanded = set(self._expanded())
@@ -1452,7 +1481,7 @@ class Picker:
         height, width = scr.getmaxyx()
         scr.erase()
         lines: list[tuple[list[tuple[str, int]], int, Row | None]] = []
-        group = None
+        heading = None
         # The status column has the same width for all rows, also when the
         # filter hides some of them.
         status_width = min(
@@ -1462,18 +1491,20 @@ class Picker:
                 default=0,
             ),
         )
-        for r in shown:
-            if r.group != group and not self.tree_mode:
-                group = r.group
-                lines.append(([(GROUP_TITLES[group], 0)], curses.A_BOLD, None))
-            lines.append((self._line(r, status_width, width), 0, r))
-        if not shown:
+        # With no open row, the recently done rows follow this line.
+        if not shown or not (self.text or self._open_rows()):
             empty = "no open sessions" if not self.text else "no match"
             lines.append(([(empty, 0)], 0, None))
+        for r in shown:
+            title = self._heading(r)
+            if title is not None and title != heading:
+                heading = title
+                lines.append(([(title, 0)], curses.A_BOLD, None))
+            lines.append((self._line(r, status_width, width), 0, r))
         body = max(1, height - 3)
         at = next((i for i, (_, _, r) in enumerate(lines) if r is current), 0)
         top = max(0, at - body + 1)
-        head = f"hyperspace attach · {len(self.found)} open sessions"
+        head = f"hyperspace attach · {len(self._open_rows())} open sessions"
         head += " · by last message" if self.by_time else " · by status"
         if self.text:
             head += f" · filter: {self.text}"
@@ -1492,6 +1523,13 @@ class Picker:
         footer = TREE_FOOTER if self.tree_mode else FOOTER
         _put(scr, height - 1, 0, footer, curses.A_DIM, width)
         scr.refresh()
+
+    def _heading(self, r: Row) -> str | None:
+        """The heading of the part of the list that has the row, or None for
+        the tree of projects."""
+        if recently_done(r.summary):
+            return RECENT_TITLE
+        return None if self.tree_mode else GROUP_TITLES[r.group]
 
     def _color(self, name: str | None) -> int:
         palette = self.palette if self.palette is not None else {}
@@ -1595,7 +1633,12 @@ class Picker:
         """The tags of a row, with their colour names."""
         tags: list[tuple[str, str | None]] = []
         via = r.summary["state"].get("via")
-        if self.tree_mode and via is not None and not self.text:
+        if (
+            self.tree_mode
+            and via is not None
+            and not self.text
+            and not recently_done(r.summary)
+        ):
             tags.append((f"via {projects.ref_label(via)[:24]}", "grey"))
         if r.harness != CLAUDE_CODE:
             tags.append((r.harness, None))

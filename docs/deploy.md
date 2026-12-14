@@ -578,6 +578,9 @@ to the session with `claude attach`, and resumes or restores the session first
 if necessary. In Claude Code, Ctrl+Z (or ← and then Esc) goes back to the
 list, and the session continues in the background.
 `hyperspace attach <session id>` does the same for one session with no list.
+Below the open sessions, the list shows the 10 most recent `done` sessions,
+for example to read a last message again. Set `recent_done` in `[attach]` to
+change this number, or to 0 to show none.
 
 For a session of another host, the command connects to that host with `ssh` or
 `kubectl exec` and runs `hyperspace attach` there. Each host tells the server
@@ -607,6 +610,7 @@ To change how this client connects, use `[attach]`. The settings of
 via = ["ssh", "kubectl"]  # the kinds to use, in this sequence
 kube_context = "home"     # default: the current context of kubectl
 ssh = "ssh"               # the program that runs ssh, or a list: program, arguments
+recent_done = 10          # the done sessions below the open sessions; 0: none
 
 [attach.hosts.laptop]
 ssh = ["/usr/local/bin/ssh-wrap", "--agents"]  # for this host only

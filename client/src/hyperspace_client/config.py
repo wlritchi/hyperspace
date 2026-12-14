@@ -155,6 +155,9 @@ class Config:
     attach_hosts: dict[str, HostOverride] = field(
         default_factory=dict[str, HostOverride]
     )
+    # The most `done` sessions that the attach list shows below the open
+    # sessions. 0 shows none.
+    attach_recent_done: int = 10
     state_dir: Path = field(default_factory=state_dir)
     # Names from `REMOVED_OPTIONS` that config.toml contains. The client
     # ignores their values.
@@ -370,6 +373,10 @@ def _load_attach(cfg: Config, attach: object) -> None:
     cfg.attach_kube_context = context
     if "ssh" in table:
         cfg.attach_ssh = _ssh(table["ssh"], "attach.ssh")
+    recent = table.get("recent_done", cfg.attach_recent_done)
+    if not isinstance(recent, int) or isinstance(recent, bool) or recent < 0:
+        raise ConfigError("attach.recent_done must be a whole number >= 0")
+    cfg.attach_recent_done = recent
     hosts = table.get("hosts", {})
     if not isinstance(hosts, dict):
         raise ConfigError("attach.hosts must be a table")

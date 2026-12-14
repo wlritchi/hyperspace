@@ -6,8 +6,9 @@ prints the origin and the sessions that a session started."""
 from __future__ import annotations
 
 import json
+import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from _hs import FakeClaude, Server, context, make_server, prompt, text_reply
 from hyperspace_client import cli as cli_mod
 from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.api import Api
+from hyperspace_client.attach import Row
 from hyperspace_client.sync import Context, Syncer
 from hyperspace_protocol import (
     CAP_CHILD_SESSIONS,
@@ -109,6 +111,60 @@ def test_open_lists_show_follow_ups_and_hide_children(
     assert origin in out and followup in out and child not in out
     assert cli_mod.main(["attach", "--all"]) == 2
     assert child in capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_the_attach_list_has_the_recently_done_sessions(
+    server: Server,
+    ctx: Context,
+    fake: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    origin = session(ctx, fake, "origin")
+    done = [session(ctx, fake, f"done {i}") for i in range(3)]
+    child = session(ctx, fake, "done child", parent=origin)
+    for sid in [*done, child]:
+        ctx.api.add_status(
+            HARNESS,
+            sid,
+            {"status": "done", "source_kind": "user", "explicit": True, "base_seq": 0},
+        )
+    use_server(monkeypatch, server)
+    loaded: list[list[str]] = []
+
+    class Picker:
+        def __init__(self, load: Callable[[], list[Row]], *_: Any, **__: Any) -> None:
+            self.load = load
+
+        def run(self) -> int:
+            loaded.append([r.session_id for r in self.load()])
+            return 0
+
+    monkeypatch.setattr(cli_mod.attach, "Picker", Picker)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert cli_mod.main(["attach"]) == 0
+    assert loaded[-1][0] == origin and set(loaded[-1][1:]) == set(done)
+    assert cli_mod.main(["attach", "--all"]) == 0
+    assert set(loaded[-1]) == {origin, *done, child}
+    config = tmp_path / "none.toml"
+    config.write_text("[attach]\nrecent_done = 2\n")
+    assert cli_mod.main(["attach"]) == 0
+    assert loaded[-1][0] == origin and len(loaded[-1]) == 3
+    config.write_text("[attach]\nrecent_done = 0\n")
+    assert cli_mod.main(["attach"]) == 0
+    assert loaded[-1] == [origin]
+    # A session argument names an open session.
+    config.write_text("")
+    assert cli_mod.main(["attach", done[0]]) == 1
+    assert "no open session matches" in capsys.readouterr().err
+    # With no terminal, `attach` prints only the open sessions.
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+    assert cli_mod.main(["attach"]) == 2
+    out = capsys.readouterr().out
+    assert origin in out and not any(sid in out for sid in done)
 
 
 @pytest.mark.usefixtures("cli_env")
