@@ -223,3 +223,48 @@ def test_run_draws_the_rows_and_returns_the_selection() -> None:
     assert win.lines[1] == "> ag"
     assert win.lines[2] == "> agent-1"
     assert "esc back" in win.lines[9]
+
+
+SID = "f9e25f5c-0d3a-4b8e-9c1f-6a2b7d4e8f01"
+PROJECTS = Question(
+    "project",
+    [
+        Choice("ae2384d2-1111-4222-8333-944455556666", "ae2384d2", "root coordinator"),
+        Choice(SID, "f9e25f5c", "Agent infrastructure coordinator"),
+        Choice("root", "the root session"),
+    ],
+)
+
+
+def test_text_filters_on_the_label_and_the_result_is_the_value() -> None:
+    state = Typeahead(PROJECTS)
+    assert [r.text for r in state.rows][:2] == [
+        "root coordinator",
+        "Agent infrastructure coordinator",
+    ]
+    press(state, "agent")
+    assert values(state) == [SID]
+    assert state.rows[0].positions == (0, 1, 2, 3, 4)
+    assert press(state, "\n") and state.result == SID
+
+
+def test_text_that_matches_no_label_filters_on_the_note() -> None:
+    state = Typeahead(PROJECTS)
+    press(state, "f9e2")
+    assert values(state) == [SID]
+    # The positions are after the label and the two spaces.
+    start = len("Agent infrastructure coordinator") + 2
+    assert state.rows[0].positions == tuple(range(start, start + 4))
+
+
+def test_tab_completes_the_label() -> None:
+    state = Typeahead(PROJECTS)
+    press(state, "infra\t")
+    assert state.text == "Agent infrastructure coordinator"
+    assert values(state) == [SID]
+
+
+def test_run_draws_the_label_and_the_note() -> None:
+    win = Window("f", "9", "\n")
+    assert typeahead.run(win, Typeahead(PROJECTS)) == SID
+    assert win.lines[2] == "> Agent infrastructure coordinator  f9e25f5c"

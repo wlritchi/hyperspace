@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, text_reply
-from hyperspace_client import attach, cli, reach
+from hyperspace_client import attach, cli, projects, reach
 from hyperspace_client.adapters.claude_code import LocalRun
 from hyperspace_client.attach import (
     ATTACH,
@@ -1837,7 +1837,13 @@ def test_a_new_session_gets_the_project_that_the_user_selects(
     term = Terminal()
     a, bg, _ = new_actions(ctx, fake, term, tmp_path)
 
+    key = f"launch_project:claude-code:{bg.sid}"
+    during: list[str | None] = []
+
     def attach_and_type(argv: list[str], cwd: str) -> int:
+        # The project is saved before the attach: the sync of the first
+        # upload writes it while the user is attached.
+        during.append(ctx.state.get(key))
         conversation(fake, bg.sid)
         return 0
 
@@ -1855,9 +1861,82 @@ def test_a_new_session_gets_the_project_that_the_user_selects(
         bg.sid,
     )
     assert [q.title for q in asked] == ["project of the new session"]
-    # The sync of the new session writes the project.
-    saved = ctx.state.get(f"launch_project:claude-code:{bg.sid}")
+    [saved] = during
     assert saved is not None and json.loads(saved)["project"] == "p2"
+    assert ctx.state.get(key) == saved
+
+
+@needs_proc
+def test_a_new_session_keeps_its_project_after_a_failed_attach(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    a, bg, rm = new_actions(ctx, fake, Terminal(), tmp_path)
+
+    def attach_type_and_fail(argv: list[str], cwd: str) -> int:
+        conversation(fake, bg.sid)
+        return 1
+
+    a.run = attach_type_and_fail
+    message, _ = a.new(list, ctx.host, str(tmp_path), project="p1")
+    assert message == f"claude attach {bg.sid[:8]} exited with status 1"
+    assert rm.calls == []
+    saved = ctx.state.get(f"launch_project:claude-code:{bg.sid}")
+    assert saved is not None and json.loads(saved)["project"] == "p1"
+
+
+@needs_proc
+def test_a_new_session_keeps_its_project_after_ctrl_c(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    a, bg, rm = new_actions(ctx, fake, Terminal(), tmp_path)
+
+    def attach_type_and_interrupt(argv: list[str], cwd: str) -> int:
+        conversation(fake, bg.sid)
+        raise KeyboardInterrupt
+
+    a.run = attach_type_and_interrupt
+    assert a.new(list, ctx.host, str(tmp_path), project="p1") == ("cancelled", None)
+    assert rm.calls == []
+    saved = ctx.state.get(f"launch_project:claude-code:{bg.sid}")
+    assert saved is not None and json.loads(saved)["project"] == "p1"
+
+
+@needs_proc
+def test_a_new_session_with_no_message_leaves_no_project(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    a, bg, rm = new_actions(ctx, fake, Terminal(), tmp_path)
+    assert a.new(list, ctx.host, str(tmp_path), project="p1") == (None, None)
+    assert rm.calls == [["claude", "rm", bg.sid[:8]]]
+    assert ctx.state.items("launch_project:") == []
+    # Also when the attach fails, and when the user presses Ctrl+C.
+    a.run = lambda argv, cwd: 1
+    message, _ = a.new(list, ctx.host, str(tmp_path), project="p1")
+    assert message is not None and message.endswith("; the job is removed")
+    assert ctx.state.items("launch_project:") == []
+
+    def interrupt(argv: list[str], cwd: str) -> int:
+        raise KeyboardInterrupt
+
+    a.run = interrupt
+    assert a.new(list, ctx.host, str(tmp_path), project="p1") == ("cancelled", None)
+    assert len(rm.calls) == 3
+    assert ctx.state.items("launch_project:") == []
+
+
+@needs_proc
+def test_the_launcher_removes_the_project_with_an_old_empty_new_job(
+    ctx: Context, fake: FakeClaude, tmp_path: Path
+) -> None:
+    a, bg, rm = new_actions(ctx, fake, Terminal(), tmp_path)
+    a.launcher.wall = lambda: 10_000.0
+    result = a.launcher.start_idle(str(tmp_path))
+    assert result.session == bg.sid
+    projects.save_project(ctx.state, "claude-code", bg.sid, "p1", "user", None)
+    a.launcher.wall = lambda: 10_600.0
+    a.launcher.drop_empty_jobs()
+    assert rm.calls == [["claude", "rm", bg.sid[:8]]]
+    assert ctx.state.items("launch_project:") == []
 
 
 def test_the_command_of_a_new_session_can_name_the_project() -> None:

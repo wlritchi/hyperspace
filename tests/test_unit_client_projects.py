@@ -150,3 +150,39 @@ def test_the_summary_is_saved_for_ten_minutes(
     state.put("project_summary:claude-code:s4", "not json")
     assert projects.summary(state, H, "s4", fetch) == (2, True)
     assert json.loads(state.get("project_summary:claude-code:s4") or "")["under"] == 2
+
+
+def test_the_first_session_of_a_process_claims_its_project(state: State) -> None:
+    projects.save_process_project(state, "agy", 41, "100", "p1")
+    assert not projects.claim_process_project(state, "agy", 42, "100", "s0")
+    assert projects.claim_process_project(state, "agy", 41, "100", "s1")
+    saved = state.get("launch_project:agy:s1")
+    assert saved is not None
+    assert json.loads(saved) == {"project": "p1", "source_kind": "user"}
+    # A process claims once: a later session of it has no saved project.
+    assert not projects.claim_process_project(state, "agy", 41, "100", "s2")
+
+
+def test_a_reused_pid_does_not_claim_the_project(state: State) -> None:
+    projects.save_process_project(state, "agy", 41, "100", "p1")
+    assert not projects.claim_process_project(state, "agy", 41, "200", "s1")
+    assert state.items("process_project:") == []
+    assert state.items("launch_project:") == []
+
+
+def test_projects_of_processes_that_are_gone_are_removed(state: State) -> None:
+    for pid in (41, 42, 43):
+        projects.save_process_project(state, "agy", pid, "100", "p1")
+    projects.drop_process_project(state, "agy", 41)
+    # 43 stopped: no start time. A process of the old pid has a new one.
+    now = {42: "100", 43: ""}
+    projects.drop_gone_process_projects(state, "agy", now.__getitem__)
+    assert [k for k, _ in state.items("process_project:")] == ["process_project:agy:42"]
+    now[42] = "300"
+    projects.drop_gone_process_projects(state, "agy", now.__getitem__)
+    assert state.items("process_project:") == []
+    projects.save_process_project(state, "agy", 42, "100", "p1")
+    assert [k for k, _ in state.items("process_project:")] == ["process_project:agy:42"]
+    projects.save_project(state, "agy", "s1", "p1", "user", None)
+    projects.drop_project(state, "agy", "s1")
+    assert state.items("launch_project:") == []

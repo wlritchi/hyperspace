@@ -24,8 +24,10 @@ COMPLETIONS = 200
 @dataclass(frozen=True)
 class Choice:
     value: str
-    # Dim text after the value, for example the way to a host.
+    # Dim text after the label, for example the way to a host.
     note: str = ""
+    # The text that shows for the choice. Empty: the value.
+    label: str = ""
 
 
 @dataclass(frozen=True)
@@ -45,11 +47,18 @@ class Question:
 class Row:
     value: str
     note: str
-    # The characters of the value that match the typed text.
+    # The characters of the label that match the typed text. A position after
+    # the label is in the note, after the two spaces that come before it.
     positions: tuple[int, ...] = ()
     # True for the typed path and for completions: `Question.typed` checks
     # them.
     check: bool = False
+    label: str = ""
+
+    @property
+    def text(self) -> str:
+        """The label, else the value."""
+        return self.label or self.value
 
 
 def is_path(text: str) -> bool:
@@ -88,6 +97,19 @@ def fuzzy(text: str, value: str) -> tuple[int, tuple[int, ...]] | None:
             gap = p - positions[i - 1] - 1
             score += 8 if gap == 0 else -min(gap + 2, 10)
     return score, tuple(positions)
+
+
+def match(text: str, row: Row) -> tuple[int, tuple[int, ...]] | None:
+    """The match of `text` in the label of `row`, else in its note. Thus the
+    user can find a choice by its title or by its id."""
+    m = fuzzy(text, row.text)
+    if m is not None or not row.note:
+        return m
+    m = fuzzy(text, row.note)
+    if m is None:
+        return None
+    start = len(row.text) + 2
+    return m[0], tuple(start + p for p in m[1])
 
 
 def directories(text: str) -> list[str]:
@@ -131,18 +153,18 @@ class Typeahead:
 
     def _match(self) -> None:
         q = self.question
-        candidates = [Row(c.value, c.note) for c in q.choices]
+        candidates = [Row(c.value, c.note, label=c.label) for c in q.choices]
         path = q.typed is not None and is_path(self.text)
         if path and q.complete is not None:
             candidates += [Row(p, "", check=True) for p in q.complete(self.text)]
         found: list[tuple[int, int, Row]] = []
         seen: set[str] = set()
         for i, r in enumerate(candidates):
-            m = fuzzy(self.text, r.value)
+            m = match(self.text, r)
             if r.value in seen or m is None:
                 continue
             seen.add(r.value)
-            found.append((-m[0], i, Row(r.value, r.note, m[1], r.check)))
+            found.append((-m[0], i, Row(r.value, r.note, m[1], r.check, r.label)))
         found.sort(key=lambda f: f[:2])
         self.rows = [r for _, _, r in found]
         # A typed path is the first row, so that Enter gives what the user
@@ -204,11 +226,11 @@ class Typeahead:
         """Put the selected row in the text, or the first match if the
         selected row is the typed path. A path gets a slash at the end, so
         that the next completion shows the directories in it."""
-        rows = [r for r in self.rows if r.value != self.text]
+        rows = [r for r in self.rows if r.text != self.text]
         if not rows:
             return
         row = self.rows[self.at] if self.rows[self.at] in rows else rows[0]
-        text = row.value
+        text = row.text
         if self.question.typed is not None and is_path(text):
             text = text.rstrip("/") + "/"
         self._set(text)
@@ -233,11 +255,15 @@ def draw(win: Any, state: Typeahead) -> None:
         selected = i == state.at
         base = curses.A_REVERSE if selected else 0
         x = _put(win, y, 0, "> " if selected else "  ", base, width)
-        for j, c in enumerate(row.value):
+        for j, c in enumerate(row.text):
             bold = curses.A_BOLD if j in row.positions else 0
             x = _put(win, y, x, printable(c), base | bold, width)
         if row.note:
-            _put(win, y, x, f"  {printable(row.note)}", base | curses.A_DIM, width)
+            x = _put(win, y, x, "  ", base | curses.A_DIM, width)
+            start = len(row.text) + 2
+            for j, c in enumerate(row.note, start=start):
+                bold = curses.A_BOLD if j in row.positions else 0
+                x = _put(win, y, x, printable(c), base | curses.A_DIM | bold, width)
     if not state.rows:
         _put(win, 2, 2, "no match", curses.A_DIM, width)
     _put(win, height - 2, 0, printable(state.error), curses.A_BOLD, width)

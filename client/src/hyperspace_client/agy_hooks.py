@@ -196,6 +196,9 @@ class _Hook:
     def _session_start(self, state: State) -> str:
         """A new conversation: its first prompt (P-2). The turn start that
         follows does the status."""
+        # Before the first sync, so that it writes the project that the user
+        # selected in `attach --new`.
+        projects.claim_process_project(state, HARNESS, self.pid, self.started, self.sid)
         self._process_start(unlock=True)
         self._checkpoint(unlock=True)
         state.put(_BRIEFED.format(self.sid), self._process())

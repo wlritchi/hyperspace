@@ -29,6 +29,10 @@ log = logging.getLogger("hyperspace")
 # the first upload: a direct launch and `attach --new` have no launch record
 # on the server.
 _PENDING = "launch_project:{}:{}"
+# The state key of the project of a new process whose session id is not
+# known yet: an agy process of `attach --new` has no conversation before the
+# first message. The key holds the pid.
+_PROCESS = "process_project:{}:"
 
 
 def save_project(
@@ -44,6 +48,64 @@ def save_project(
     if source_session and source_session != sid:
         body["source_session"] = source_session
     state.put(_PENDING.format(harness, sid), json.dumps(body))
+
+
+def drop_project(state: State, harness: str, sid: str) -> None:
+    """Remove the saved project of a session that the server never gets."""
+    state.delete(_PENDING.format(harness, sid))
+
+
+def save_process_project(
+    state: State, harness: str, pid: int, started: str, project: str
+) -> None:
+    """Save the project that the user selected for the new process `pid`,
+    which started at `started` (a value of `process_start`). The first
+    session of the process gets it (`claim_process_project`)."""
+    body = {"started": started, "project": project}
+    state.put(_PROCESS.format(harness) + str(pid), json.dumps(body))
+
+
+def claim_process_project(
+    state: State, harness: str, pid: int, started: str, sid: str
+) -> bool:
+    """Save the project of the process `pid` for its session `sid`. Return
+    True if the process had a project. A different `started` is a different
+    process with the same pid: its project is removed."""
+    key = _PROCESS.format(harness) + str(pid)
+    saved = state.get(key)
+    if not saved:
+        return False
+    state.delete(key)
+    try:
+        body = json.loads(saved)
+    except ValueError:
+        return False
+    if body.get("started") != started:
+        return False
+    save_project(state, harness, sid, body["project"], "user", None)
+    return True
+
+
+def drop_process_project(state: State, harness: str, pid: int) -> None:
+    """Remove the saved project of a process that stopped with no
+    session."""
+    state.delete(_PROCESS.format(harness) + str(pid))
+
+
+def drop_gone_process_projects(
+    state: State, harness: str, started: Callable[[int], str]
+) -> None:
+    """Remove the saved project of each process that stopped. `started`
+    gives the start time of a pid now, as `process_start`."""
+    prefix = _PROCESS.format(harness)
+    for key, saved in state.items(prefix):
+        pid = key[len(prefix) :]
+        try:
+            body = json.loads(saved)
+        except ValueError:
+            body = {}
+        if not pid.isdigit() or body.get("started") != started(int(pid)):
+            state.delete(key)
 
 
 def send_project(api: Api, state: State, harness: str, sid: str) -> None:

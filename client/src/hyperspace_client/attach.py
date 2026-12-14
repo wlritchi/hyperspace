@@ -31,6 +31,7 @@ import httpx
 
 from hyperspace_client import projects, typeahead
 from hyperspace_client.adapters.agy import HARNESS as AGY
+from hyperspace_client.adapters.agy import process_start
 from hyperspace_client.adapters.claude_code import HARNESS as CLAUDE_CODE
 from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
 from hyperspace_client.agy_driver import AgyDriver, session_name
@@ -692,12 +693,8 @@ class Actions:
                 None,
             )
         if harness == AGY:
-            shown, sid = self._new_agy(workspace)
-        else:
-            shown, sid = self._new_here(workspace)
-        if sid is not None and project is not None:
-            projects.save_project(self.ctx.state, harness, sid, project, "user", None)
-        return shown, sid
+            return self._new_agy(workspace, project)
+        return self._new_here(workspace, project)
 
     def _harnesses_of(self, host: str, remotes: Mapping[str, Remote]) -> list[str]:
         """The harnesses that `host` can start, in the sequence of
@@ -794,12 +791,21 @@ class Actions:
         complete = directories if here else None
         return self.choose(Question(f"workspace on {host}", choices, typed, complete))
 
-    def _new_here(self, workspace: str) -> tuple[str | None, str | None]:
+    def _new_here(
+        self, workspace: str, project: str | None
+    ) -> tuple[str | None, str | None]:
         self.tell(f"Starting a session in {workspace} on {self.ctx.host}…")
         result = self.launcher.start_idle(workspace)
         if result.session is None or result.job is None:
             job = f" (job {result.job})" if result.job else ""
             return f"not started{job}: {result.reason}", None
+        if project is not None:
+            # Save the project before the attach. The sync of the first
+            # upload can run while the user is attached, and it writes the
+            # project. `drop_empty` removes the project with the job.
+            projects.save_project(
+                self.ctx.state, CLAUDE_CODE, result.session, project, "user", None
+            )
         try:
             code = self.run([self.claude, "attach", result.job], workspace)
         except KeyboardInterrupt:
@@ -814,7 +820,9 @@ class Actions:
             return None, None
         return None, result.session
 
-    def _new_agy(self, workspace: str) -> tuple[str | None, str | None]:
+    def _new_agy(
+        self, workspace: str, project: str | None
+    ) -> tuple[str | None, str | None]:
         """Start agy in the driver's tmux server, attach to it, and settle
         its tmux session when the attach ends (see the attach new harness
         spec)."""
@@ -825,6 +833,12 @@ class Actions:
         started = agy.start_new(workspace)
         if started.name is None or started.pid is None:
             return f"not started: {started.reason}", None
+        if project is not None:
+            # agy has no conversation before the first message. The hook of
+            # the first conversation, or the settle, gives it the project.
+            projects.save_process_project(
+                self.ctx.state, AGY, started.pid, process_start(started.pid), project
+            )
         try:
             code = self.run(agy.tmux.attach_argv(started.name), workspace)
         except KeyboardInterrupt:
@@ -1013,6 +1027,12 @@ TREE_FOOTER = (
 
 def _in_thread(work: Callable[[], None]) -> None:
     threading.Thread(target=work, name="attach-load", daemon=True).start()
+
+
+def _session_choice(sid: str, title: str) -> Choice:
+    """A session as a choice: its title, else its short id."""
+    short = sid[:8]
+    return Choice(sid, short, title) if title else Choice(sid, label=short)
 
 
 @dataclass
@@ -1372,20 +1392,19 @@ class Picker:
         self.status = shown or ""
 
     def _project_choices(self, current: Row | None) -> list[Choice]:
-        """The choices of the project of a new session: the shown project
-        of the selected row (the default), the selected row, and `root`."""
+        """The choices of the project of a new session: the selected row (the
+        default), its shown project, and `root`."""
         if not self.tree_mode or current is None:
             return []
         out: list[Choice] = []
         state = current.summary["state"]
-        if projects.is_root(state):
-            out.append(Choice(ROOT, "the root session"))
-        else:
+        if not projects.is_root(state):
+            out.append(_session_choice(current.session_id, current.title))
             shown = state.get("shown_under")
             if shown is not None:
-                out.append(Choice(shown["session_id"], projects.ref_label(shown)))
-            out.append(Choice(current.session_id, current.title))
-            out.append(Choice(ROOT, "the root session"))
+                title = shown.get("title") or ""
+                out.append(_session_choice(shown["session_id"], title))
+        out.append(Choice(ROOT, "the root session"))
         seen: set[str] = set()
         return [c for c in out if not (c.value in seen or seen.add(c.value))]
 

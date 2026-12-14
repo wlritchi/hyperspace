@@ -182,14 +182,27 @@ def test_n_offers_the_projects(state: State) -> None:
     screen = Screen(curses.KEY_RIGHT, curses.KEY_DOWN, ord("n"), ord("q"))
     assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
     choices: list[Any] = recorder.project_choices  # type: ignore[attr-defined]
-    assert [(c.value, c.note) for c in choices] == [
-        (s["p"]["session_id"], "a project"),
-        (s["t2"]["session_id"], "task two"),
-        ("root", "the root session"),
+    # The selected row is the default. A choice shows the title, and the
+    # short id in grey.
+    t2, project = s["t2"]["session_id"], s["p"]["session_id"]
+    assert [(c.value, c.label, c.note) for c in choices] == [
+        (t2, "task two", t2[:8]),
+        (project, "a project", project[:8]),
+        ("root", "", "the root session"),
     ]
+    # A project row at the top level: the row first, then the root session.
+    p.selected = project
+    choices = p._project_choices(p._current(p.visible()))  # pyright: ignore[reportPrivateUsage]
+    assert [c.value for c in choices] == [project, s["root"]["session_id"], "root"]
     p.selected = s["root"]["session_id"]
     choices = p._project_choices(p._current(p.visible()))  # pyright: ignore[reportPrivateUsage]
     assert [c.value for c in choices] == ["root"]
+
+
+def test_a_session_with_no_title_shows_its_short_id() -> None:
+    sid = "4edc2eb2-7005-4742-a939-64889d702093"
+    choice = attach._session_choice(sid, "")  # pyright: ignore[reportPrivateUsage]
+    assert (choice.value, choice.label, choice.note) == (sid, "4edc2eb2", "")
 
 
 def test_a_server_without_projects_keeps_the_groups(state: State) -> None:

@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 
 from _hs import Server, make_server
-from hyperspace_client import agy_turns, attach, cli
+from hyperspace_client import agy_turns, attach, cli, projects
 from hyperspace_client.adapters.agy import Agy
 from hyperspace_client.agy_driver import (
     NEW_PREFIX,
@@ -721,6 +721,99 @@ def test_attach_new_asks_for_the_harness_and_starts_agy(
     assert choose.asked[0] == ("harness of the new session", ["agy", "claude-code"])
     assert "The new session got no message, so agy is stopped." in said
     assert list(tmux.sessions()) == [session_name(sid)]
+
+
+def type_first_message(driver: AgyDriver, tmux: Tmux, name: str, pid: int) -> str:
+    """Type a message into a new agy session, and return the id of its
+    conversation."""
+    type_line(tmux, name, "hello")
+    wait_for(lambda: any(r.pid == pid for r in driver.live().values()))
+    [sid] = [s for s, r in driver.live().items() if r.pid == pid]
+    wait_for(lambda: driver.adapter.log_path(sid).is_file())
+    return sid
+
+
+def agy_actions(ctx: Context, driver: AgyDriver, workspace: str) -> attach.Actions:
+    return attach.Actions(
+        ctx,
+        cli.ClaudeCode(Path(workspace) / "no-claude"),
+        None,  # type: ignore[arg-type]
+        "claude",
+        workspace,
+        say=lambda _: None,
+        run=lambda argv, cwd: 0,
+        agy=driver,
+        harnesses=("agy",),
+    )
+
+
+def project_session(driver: AgyDriver, tmux: Tmux, workspace: str) -> str:
+    """A conversation on the server, as the project of a new session."""
+    new = driver.start_new(workspace)
+    assert new.name is not None and new.pid is not None
+    sid = type_first_message(driver, tmux, new.name, new.pid)
+    assert driver.finish(new.pid) == Settled(session=sid)
+    return sid
+
+
+def server_project(ctx: Context, sid: str) -> str | None:
+    found = ctx.api.state("agy", sid).get("project")
+    return found["project"] if found and found["rule"] == "event" else None
+
+
+def test_a_new_agy_session_gets_its_project_while_the_user_is_attached(
+    ctx: Context, driver: AgyDriver, workspace: str, tmux: Tmux
+) -> None:
+    project = project_session(driver, tmux, workspace)
+    during: list[str | None] = []
+
+    def attach_and_type(argv: list[str], cwd: str) -> int:
+        name = argv[-1].removeprefix("=")
+        sid = type_first_message(driver, tmux, name, tmux.sessions()[name])
+        # The tick of the launcher, while the user is attached.
+        driver.tick()
+        during.append(server_project(ctx, sid))
+        return 0
+
+    a = agy_actions(ctx, driver, workspace)
+    a.run = attach_and_type
+    message, sid = a.new(list, ctx.host, workspace, "agy", project)
+    assert message is None and sid is not None
+    assert during == [project]
+    assert ctx.state.items("process_project:") == []
+    assert ctx.state.items("launch_project:") == []
+
+
+def test_a_new_agy_session_gets_its_project_after_a_failed_attach(
+    ctx: Context, driver: AgyDriver, workspace: str, tmux: Tmux
+) -> None:
+    project = project_session(driver, tmux, workspace)
+    typed: list[str] = []
+
+    def attach_type_and_fail(argv: list[str], cwd: str) -> int:
+        name = argv[-1].removeprefix("=")
+        typed.append(type_first_message(driver, tmux, name, tmux.sessions()[name]))
+        return 1
+
+    a = agy_actions(ctx, driver, workspace)
+    a.run = attach_type_and_fail
+    message, _ = a.new(list, ctx.host, workspace, "agy", project)
+    assert message is not None and "exited with status 1" in message
+    [sid] = typed
+    assert server_project(ctx, sid) == project
+
+
+def test_a_new_agy_session_with_no_message_leaves_no_project(
+    ctx: Context, driver: AgyDriver, workspace: str, tmux: Tmux
+) -> None:
+    project = project_session(driver, tmux, workspace)
+    a = agy_actions(ctx, driver, workspace)
+    assert a.new(list, ctx.host, workspace, "agy", project) == (None, None)
+    assert ctx.state.items("process_project:") == []
+    # A saved project of a process that is gone goes at the next settle.
+    projects.save_process_project(ctx.state, "agy", 2**22 + 1, "1", project)
+    driver.settle(EMPTY_JOB_AGE)
+    assert ctx.state.items("process_project:") == []
 
 
 def cleared(driver: AgyDriver, tmux: Tmux, name: str, old: str) -> str:

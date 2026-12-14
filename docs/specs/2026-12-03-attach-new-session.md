@@ -131,6 +131,10 @@ with no text selects this host or the current directory.
   as in fzf. Lower case text matches either case. The rows with adjacent
   characters and with characters at the start of a word or a path part show
   first. Rows with the same score keep the sequence of step 1 or step 2.
+- A row can have a note in grey after its text, for example `this host`. If
+  the text does not match the row, it can match the note. A session row shows
+  the title of the session, and its short id as the note (projects spec, "The
+  attach list").
 - For the workspace, text that starts with `/` or `~` is a path. The typed
   path is then the first row, so that Enter selects what the user typed. The
   matches follow it. On this host, the directories that start with the path

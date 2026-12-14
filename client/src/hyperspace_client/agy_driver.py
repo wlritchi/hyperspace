@@ -23,7 +23,7 @@ from typing import Literal
 
 import httpx
 
-from hyperspace_client import agy_install, agy_turns
+from hyperspace_client import agy_install, agy_turns, projects
 from hyperspace_client.adapters import LocalSession
 from hyperspace_client.adapters.agy import HARNESS, Agy, process_start
 from hyperspace_client.adapters.claude_code import without_option
@@ -927,6 +927,15 @@ class AgyDriver:
                 log.error("launch %s: conflicting session link: %s", lid, exc)
         return False
 
+    def _send_project(self, sid: str) -> None:
+        """Send the saved project of a session. The hook of the first message
+        can upload the conversation before the settle, and the sync sends the
+        project only with an upload."""
+        try:
+            projects.send_project(self.ctx.api, self.ctx.state, HARNESS, sid)
+        except (ApiError, httpx.HTTPError) as exc:
+            log.warning("%s: project: %s", sid, exc)
+
     def _sync_new(self, sid: str) -> None:
         """Sync a new conversation, if agy wrote its first step."""
         path = self.adapter.log_path(sid)
@@ -1033,6 +1042,7 @@ class AgyDriver:
         for name, pane in panes.items():
             if name.startswith((AGY_PREFIX, NEW_PREFIX)):
                 self._settle(name, pane, min_age, set(panes))
+        projects.drop_gone_process_projects(self.ctx.state, HARNESS, process_start)
 
     def _settle(
         self, name: str, pane: Pane, min_age: float, names: set[str]
@@ -1059,7 +1069,16 @@ class AgyDriver:
                 log.warning("%s: tmux session %s keeps its name", sid, name)
             if os.path.isabs(pane.path) and os.path.isdir(pane.path):
                 self._record_workspace(sid, pane.path)
+            # Without the plugin's hooks, the settle gives the conversation
+            # the project that the user selected in `attach --new`.
+            state = self.ctx.state
+            started = process_start(pane.pid)
+            claimed = projects.claim_process_project(
+                state, HARNESS, pane.pid, started, sid
+            )
             self._sync_new(sid)
+            if claimed:
+                self._send_project(sid)
             return Settled(session=sid)
         if own is not None:
             if not held:
@@ -1076,6 +1095,7 @@ class AgyDriver:
         if pane.attached or self.wall() - pane.created < min_age:
             return Settled()
         self.tmux.kill(name)
+        projects.drop_process_project(self.ctx.state, HARNESS, pane.pid)
         log.info("agy: stopped %s: agy has no conversation with a message", name)
         return Settled(stopped=True)
 

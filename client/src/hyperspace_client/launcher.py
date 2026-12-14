@@ -36,6 +36,7 @@ from typing import Any, Literal, cast
 
 import httpx
 
+from hyperspace_client import projects
 from hyperspace_client.adapters.claude_code import (
     ClaudeCode,
     Job,
@@ -1390,6 +1391,7 @@ class Launcher:
             )
             return False
         state.delete(key)
+        projects.drop_project(state, adapter.harness, sid)
         log.info("%s: removed the job %s: the new session got no message", sid, short)
         return True
 

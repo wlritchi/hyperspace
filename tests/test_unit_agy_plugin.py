@@ -13,7 +13,7 @@ from typing import Any, cast
 
 import pytest
 
-from hyperspace_client import agy_hooks, agy_install, agy_turns, cli
+from hyperspace_client import agy_hooks, agy_install, agy_turns, cli, projects
 from hyperspace_client.adapters.agy import LOG, Agy, process_start
 from hyperspace_client.agy_driver import AgyDriver, Live, Tmux, TmuxError
 from hyperspace_client.config import Config, load
@@ -470,6 +470,29 @@ def test_session_start_gives_the_brief_once(cfg: Config, tmp_path: Path) -> None
             "PreInvocation",
         ]
     ]
+
+
+def test_session_start_claims_the_project_of_the_process(
+    cfg: Config, tmp_path: Path
+) -> None:
+    """The project that the user selected in `attach --new` for the agy
+    process goes to its first conversation, before the first sync."""
+    write_log(tmp_path, SID, TURNS[:1])
+    # With no presence lock, the hook takes its parent as the agy process.
+    pid = os.getppid()
+    state = State(cfg.state_dir)
+    try:
+        projects.save_process_project(state, "agy", pid, process_start(pid), "p1")
+    finally:
+        state.close()
+    act(cfg, payload(tmp_path, "SessionStart"))
+    state = State(cfg.state_dir)
+    try:
+        saved = state.get(f"launch_project:agy:{SID}")
+        assert saved is not None and json.loads(saved)["project"] == "p1"
+        assert state.items("process_project:") == []
+    finally:
+        state.close()
 
 
 def test_first_turn_of_a_process_gets_the_brief(cfg: Config, tmp_path: Path) -> None:
