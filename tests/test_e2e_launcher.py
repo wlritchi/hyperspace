@@ -27,6 +27,7 @@ import httpx
 import pytest
 
 from _hs import FakeClaude, Server, make_server, prompt, text_reply
+from hyperspace_client import launch_common
 from hyperspace_client import launcher as launcher_mod
 from hyperspace_client.adapters import claude_code as claude_code_mod
 from hyperspace_client.adapters.claude_code import (
@@ -37,7 +38,7 @@ from hyperspace_client.adapters.claude_code import (
     timer_change,
 )
 from hyperspace_client.api import Api, ApiError
-from hyperspace_client.backfill import Runner, RunResult
+from hyperspace_client.backfill import Runner
 from hyperspace_client.cli import (
     _hook_heartbeat,
     _print_status_table,
@@ -47,10 +48,9 @@ from hyperspace_client.cli import (
 from hyperspace_client.config import Config, ConfigError, check_claude_args, load
 from hyperspace_client.drivers import Group
 from hyperspace_client.hooks import handle
-from hyperspace_client.launcher import (
+from hyperspace_client.launch_common import (
     FOREIGN_LAUNCH,
     IDLE_STOP,
-    IDLE_STOP_OPEN,
     LOCK_FD_ENV,
     MAX_RESUMES,
     RECHECK,
@@ -58,24 +58,28 @@ from hyperspace_client.launcher import (
     RESUME_WAITING,
     RESUME_WAKE,
     RESUME_WORKING,
-    START_CHECK,
     START_RETRY,
+    RunResult,
+    host_lock,
+    needs_process,
+    reexec,
+    running_limit,
+    save_launch_links,
+    takeover_waits,
+)
+from hyperspace_client.launcher import (
+    IDLE_STOP_OPEN,
+    START_CHECK,
     Launcher,
     close_after_exit,
     close_job,
-    host_lock,
     launch_argv,
     launch_job_id,
     launch_session,
     load_unclosed,
-    needs_process,
     record_refusal,
-    reexec,
     run_bg,
     run_rm,
-    running_limit,
-    save_launch_links,
-    takeover_waits,
 )
 from hyperspace_client.notices import session_start_notice
 from hyperspace_client.state import State
@@ -376,7 +380,7 @@ def test_reexec_keeps_the_lock_and_drops_unlock(
 def test_new_process_takes_over_the_lock(tmp_path: Path) -> None:
     child = (
         "import os, sys; from pathlib import Path\n"
-        "from hyperspace_client.launcher import LOCK_FD_ENV, host_lock\n"
+        "from hyperspace_client.launch_common import LOCK_FD_ENV, host_lock\n"
         "with host_lock(Path(sys.argv[1]), 'laptop', Path(sys.argv[1]) / 'a') as fd:\n"
         "    print(fd is not None, LOCK_FD_ENV in os.environ)\n"
     )
@@ -408,7 +412,7 @@ def test_new_process_takes_over_the_lock(tmp_path: Path) -> None:
 def test_reexec_starts_the_same_command_with_the_lock(tmp_path: Path) -> None:
     child = (
         "import os, sys; from pathlib import Path\n"
-        "from hyperspace_client.launcher import LOCK_FD_ENV, host_lock, reexec\n"
+        "from hyperspace_client.launch_common import LOCK_FD_ENV, host_lock, reexec\n"
         "again = LOCK_FD_ENV in os.environ\n"
         "with host_lock(Path(sys.argv[1]), 'laptop', Path(sys.argv[1])) as fd:\n"
         "    assert fd is not None\n"
@@ -901,7 +905,7 @@ def test_single_instance_lock(tmp_path: Path) -> None:
 def test_stay_launcher_takes_over_the_lock(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(launcher_mod, "TAKEOVER_POLL", 0.01)
+    monkeypatch.setattr(launch_common, "TAKEOVER_POLL", 0.01)
     got: list[int | None] = []
     with host_lock(tmp_path, "laptop", tmp_path / "a") as hook:
         assert hook is not None
@@ -939,7 +943,7 @@ def test_stay_launcher_does_not_wait_for_a_stay_launcher(
 def test_running_limit_is_the_limit_of_the_lock_holder(tmp_path: Path) -> None:
     child = (
         "import sys; from pathlib import Path\n"
-        "from hyperspace_client.launcher import host_lock\n"
+        "from hyperspace_client.launch_common import host_lock\n"
         "d = Path(sys.argv[1])\n"
         "with host_lock(d, 'laptop', d / 'a', max_sessions=25) as fd:\n"
         "    print(fd is not None, flush=True)\n"
@@ -1154,7 +1158,7 @@ def test_launcher_restart_keeps_the_host_lock(
         finally:
             os.close(other)
 
-    monkeypatch.setattr("hyperspace_client.launcher.reexec", fake_reexec)
+    monkeypatch.setattr("hyperspace_client.launch_common.reexec", fake_reexec)
     code, _, ran = start_launcher(
         monkeypatch, server, tmp_path, ["--stay"], result=RESTART
     )
@@ -1239,7 +1243,7 @@ def test_launcher_start_fails_at_once_for_a_local_error(
     ],
 )
 def test_temporary_errors(error: Exception, expected: bool) -> None:
-    assert launcher_mod.temporary(error) is expected
+    assert launch_common.temporary(error) is expected
 
 
 _SOCKS_FAIL = b"\x05%c\x00\x01\x00\x00\x00\x00\x00\x00"
@@ -1354,7 +1358,7 @@ def test_temporary_proxy_errors_from_the_transport(
 ) -> None:
     error = proxy_error(proxy, "https://127.0.0.1:1/", replies)
     assert str(error) == message
-    assert launcher_mod.temporary(error) is expected
+    assert launch_common.temporary(error) is expected
 
 
 def test_workstation_launcher_start_does_not_wait(
@@ -3696,7 +3700,7 @@ def _direct_cli(
     calls: list[tuple[list[str], str]] = []
     original = Launcher.launch_direct
 
-    def start(run: Launcher, item: LaunchRequest) -> launcher_mod.DirectLaunch:
+    def start(run: Launcher, item: LaunchRequest) -> launch_common.DirectLaunch:
         def bg(
             argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
         ) -> RunResult:
@@ -3772,12 +3776,12 @@ def test_direct_launch_cli_uses_the_running_limit(
 ) -> None:
     calls = _direct_cli(server, fake, tmp_path, monkeypatch)
     monkeypatch.setattr(
-        launcher_mod, "running_limit", lambda state_dir, host, config_dir: 7
+        launch_common, "running_limit", lambda state_dir, host, config_dir: 7
     )
     seen: list[int] = []
     wrapped = Launcher.launch_direct
 
-    def record(run: Launcher, item: LaunchRequest) -> launcher_mod.DirectLaunch:
+    def record(run: Launcher, item: LaunchRequest) -> launch_common.DirectLaunch:
         seen.append(run.max_sessions)
         return wrapped(run, item)
 
@@ -4028,9 +4032,9 @@ def test_launch_marker_child_environment(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("HYPERSPACE_LAUNCH", "l_one")
     monkeypatch.setenv("HYPERSPACE_LAUNCH_PARENT", "parent")
     monkeypatch.setenv("HYPERSPACE_LAUNCH_ORIGIN", "origin")
-    assert "HYPERSPACE_LAUNCH" not in launcher_mod.child_env()
-    assert "HYPERSPACE_LAUNCH_PARENT" not in launcher_mod.child_env()
-    assert "HYPERSPACE_LAUNCH_ORIGIN" not in launcher_mod.child_env()
+    assert "HYPERSPACE_LAUNCH" not in launch_common.child_env()
+    assert "HYPERSPACE_LAUNCH_PARENT" not in launch_common.child_env()
+    assert "HYPERSPACE_LAUNCH_ORIGIN" not in launch_common.child_env()
     assert (
         ClaudeCode.launch_marker(
             "startup",
@@ -4245,7 +4249,7 @@ def test_launch_cli_local_limit(
         looked.append((name, config_dir))
         return running
 
-    monkeypatch.setattr(launcher_mod, "running_limit", limit)
+    monkeypatch.setattr(launch_common, "running_limit", limit)
     host.live = ["a", "b"] if running else ["a", "b", "c", "d", "e"]
     assert main(["launch", "--json", "hi"]) == 1
     captured = capsys.readouterr()

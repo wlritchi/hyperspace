@@ -31,12 +31,11 @@ import httpx
 
 from hyperspace_client import projects, typeahead
 from hyperspace_client.adapters.agy import HARNESS as AGY
-from hyperspace_client.adapters.agy import process_start
 from hyperspace_client.adapters.claude_code import HARNESS as CLAUDE_CODE
 from hyperspace_client.adapters.claude_code import ClaudeCode, LocalRun
 from hyperspace_client.agy_driver import AgyDriver, session_name
 from hyperspace_client.api import ApiError
-from hyperspace_client.backfill import RunResult, child_env
+from hyperspace_client.launch_common import RunResult, child_env, process_start
 from hyperspace_client.launcher import Launcher, launch_job_id, run_bg
 from hyperspace_client.reach import Remote, Way, argv, new_argv, pin, workspace_ok
 from hyperspace_client.state import State

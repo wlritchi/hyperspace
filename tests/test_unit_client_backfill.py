@@ -21,7 +21,6 @@ from hyperspace_client.backfill import (
     MESSAGE,
     RESTRICTIONS,
     Candidate,
-    RunResult,
     attempt_key,
     command,
     parse_age,
@@ -30,6 +29,7 @@ from hyperspace_client.backfill import (
     run_turn,
 )
 from hyperspace_client.cli import build_parser
+from hyperspace_client.launch_common import RunResult
 from hyperspace_client.launcher import run_bg
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context

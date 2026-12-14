@@ -41,9 +41,9 @@ from hyperspace_client.attach import (
     Row,
     rows,
 )
-from hyperspace_client.backfill import RunResult
 from hyperspace_client.cli import status_row
 from hyperspace_client.config import Config
+from hyperspace_client.launch_common import RunResult
 from hyperspace_client.launcher import Launcher
 from hyperspace_client.reach import SSH, Remote, Way
 from hyperspace_client.sync import Context, Syncer, register_host

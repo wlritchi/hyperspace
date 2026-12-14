@@ -28,11 +28,12 @@ from typing import Any
 
 import httpx
 
-from hyperspace_client import agy_turns, backfill, launcher, projects
+from hyperspace_client import agy_turns, launch_common, projects
 from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.agy import ASK_TOOL, HARNESS, Agy, process_start
+from hyperspace_client.adapters.agy import ASK_TOOL, HARNESS, Agy
 from hyperspace_client.api import Api, ApiError
 from hyperspace_client.config import Config, ConfigError
+from hyperspace_client.launch_common import process_start
 from hyperspace_client.notices import check_resume, mark_resumed
 from hyperspace_client.state import State
 from hyperspace_client.status import on_agy_hook
@@ -118,7 +119,9 @@ def agy_process(adapter: Agy, session_id: str) -> int:
 
 
 def handle(
-    payload: dict[str, Any], cfg: Config, start: launcher.Detach = launcher.detach
+    payload: dict[str, Any],
+    cfg: Config,
+    start: launch_common.Detach = launch_common.detach,
 ) -> str:
     """Act on one agy hook event. Return the text for the hook's stdout."""
     event = _str(payload, "hookEventName")
@@ -151,7 +154,7 @@ class _Hook:
         event: str,
         pid: int,
         started: str,
-        start: launcher.Detach,
+        start: launch_common.Detach,
     ) -> None:
         self.cfg = cfg
         self.adapter = adapter
@@ -258,7 +261,7 @@ class _Hook:
         agy driver if none runs."""
         extra = ["--unlock"] if unlock else []
         self.start(["--quiet", "sync", "--all", "--if-stale", SWEEP_EVERY, *extra])
-        if not launcher.off():
+        if not launch_common.off():
             self.start(
                 ["--quiet", "launcher", "--if-absent", "--harness", HARNESS, *extra]
             )
@@ -266,7 +269,7 @@ class _Hook:
     def _brief(self, state: State) -> str:
         """The session brief, or "" if the setting `brief` is off, if
         `exclude_cwd` excludes the workspace, or in a backfill turn."""
-        if not self.cfg.brief or os.environ.get(backfill.SELF_ONLY_ENV) == "1":
+        if not self.cfg.brief or os.environ.get(launch_common.SELF_ONLY_ENV) == "1":
             return ""
         workspace = (
             _str(self.payload, "cwd") or state.session(HARNESS, self.sid).workspace

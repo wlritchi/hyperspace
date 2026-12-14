@@ -4,7 +4,7 @@ import io
 
 import pytest
 
-from hyperspace_client import cli, launcher
+from hyperspace_client import cli, launch_common
 
 
 @pytest.mark.parametrize(("version", "shown"), [("1.2.3", "1.2.3"), (None, "unknown")])
@@ -14,7 +14,7 @@ def test_version(
     version: str | None,
     shown: str,
 ) -> None:
-    monkeypatch.setattr(launcher, "installed_version", lambda: version)
+    monkeypatch.setattr(launch_common, "installed_version", lambda: version)
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0

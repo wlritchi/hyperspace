@@ -38,7 +38,7 @@ from typing import Any
 
 import httpx
 
-from hyperspace_client import backfill, launcher, projects
+from hyperspace_client import launch_common, projects
 from hyperspace_client.adapters import LocalSession
 from hyperspace_client.adapters.claude_code import (
     ClaudeCode,
@@ -82,7 +82,9 @@ def _str(payload: dict[str, Any], key: str) -> str | None:
 
 
 def handle(
-    payload: dict[str, Any], cfg: Config, start: launcher.Detach = launcher.detach
+    payload: dict[str, Any],
+    cfg: Config,
+    start: launch_common.Detach = launch_common.detach,
 ) -> str:
     """Act on one hook event. Return the text for the hook's stdout."""
     event = _str(payload, "hook_event_name")
@@ -113,7 +115,7 @@ def handle(
     if marker:
         state = State(cfg.state_dir)
         try:
-            launcher.save_launch_links(
+            launch_common.save_launch_links(
                 state, session.harness, session.session_id, *marker
             )
         finally:
@@ -157,7 +159,7 @@ def handle(
         start(sweep + ["--unlock"] if unlock else sweep)
         # Also on a runner: a launcher with `--stay` takes the lock from this
         # one (see "The launcher lock" in the session status spec).
-        if not launcher.off():
+        if not launch_common.off():
             run = ["--quiet", "launcher", "--if-absent"]
             start(run + ["--unlock"] if unlock else run)
         state = State(cfg.state_dir)
@@ -217,7 +219,7 @@ def _brief(
     """The session brief for the SessionStart hook, or "" if the setting
     `brief` is off, if `exclude_cwd` excludes the workspace, or in a backfill
     turn."""
-    if not cfg.brief or os.environ.get(backfill.SELF_ONLY_ENV) == "1":
+    if not cfg.brief or os.environ.get(launch_common.SELF_ONLY_ENV) == "1":
         return ""
     workspace = cwd or state.session(session.harness, session.session_id).workspace
     if workspace and cfg.excludes(workspace):
@@ -315,13 +317,15 @@ def _drop_stale_timers(
         state.close()
 
 
-def _close_if_done(cfg: Config, adapter: ClaudeCode, start: launcher.Detach) -> None:
+def _close_if_done(
+    cfg: Config, adapter: ClaudeCode, start: launch_common.Detach
+) -> None:
     """At the end of a background job whose session is `done`, close the
     job when its process stops. Claude Code sets `CLAUDE_JOB_DIR` only in
     a background job. Only a job whose session is beyond doubt closes (see
     `Job`)."""
     job_dir = os.environ.get("CLAUDE_JOB_DIR")
-    if not job_dir or launcher.off():
+    if not job_dir or launch_common.off():
         return
     short = Path(job_dir).name
     harness = adapter.harness
@@ -332,7 +336,7 @@ def _close_if_done(cfg: Config, adapter: ClaudeCode, start: launcher.Detach) -> 
         if sid is None:
             return
         status = state.session(harness, sid).status
-        reopened = launcher.queued_reopen(state, harness, sid)
+        reopened = launch_common.queued_reopen(state, harness, sid)
     finally:
         state.close()
     if status is not None and status.get("status") == "done" and not reopened:

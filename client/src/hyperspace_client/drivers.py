@@ -20,7 +20,7 @@ from typing import Protocol
 import httpx
 
 from hyperspace_client.api import ApiError
-from hyperspace_client.launcher import (
+from hyperspace_client.launch_common import (
     MAX_SESSIONS,
     RESTART,
     drop_inherited_locks,

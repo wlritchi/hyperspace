@@ -12,9 +12,9 @@ from typing import Any
 import pytest
 
 from hyperspace_client.adapters.claude_code import ClaudeCode
-from hyperspace_client.backfill import SELF_ONLY_ENV
 from hyperspace_client.config import Config, ConfigError, load
 from hyperspace_client.hooks import handle, notices
+from hyperspace_client.launch_common import SELF_ONLY_ENV
 from hyperspace_client.state import State
 
 SID = "11111111-1111-1111-1111-111111111111"

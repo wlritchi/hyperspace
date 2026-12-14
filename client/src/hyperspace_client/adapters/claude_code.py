@@ -370,20 +370,6 @@ def _replace(path: Path, data: bytes, seen: tuple[int, int, int]) -> bool:
         raise
 
 
-def without_option(args: list[str], option: str) -> list[str]:
-    """`args` without `<option> <value>` and `<option>=<value>`."""
-    out: list[str] = []
-    skip = False
-    for arg in args:
-        if skip:
-            skip = False
-        elif arg == option:
-            skip = True
-        elif not arg.startswith(f"{option}="):
-            out.append(arg)
-    return out
-
-
 def _option_groups(args: list[str]) -> list[tuple[str, tuple[str, ...]]]:
     """`args` as options with their values. The values of an option are the
     arguments after it up to the next option, because an option can take a

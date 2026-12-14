@@ -30,6 +30,7 @@ from hyperspace_client import (
     backfill,
     credentials,
     drivers,
+    launch_common,
     launcher,
     projects,
     reach,
@@ -314,7 +315,7 @@ def cmd_sync(args: argparse.Namespace, cfg: Config) -> int:
 def _hook_heartbeat(cfg: Config, ctx: Context, session_id: str, event: str) -> None:
     """Send a heartbeat at once, so that a start or an end shows with no
     wait for the launcher's next tick."""
-    if launcher.off() or not isinstance(ctx.adapter, ClaudeCode):
+    if launch_common.off() or not isinstance(ctx.adapter, ClaudeCode):
         return
     try:
         if not ctx.api.has_capability(CAP_LIVENESS):
@@ -450,7 +451,7 @@ def cmd_logout(args: argparse.Namespace, cfg: Config) -> int:
 def cmd_agy_plugin(args: argparse.Namespace, cfg: Config) -> int:
     """Install or update the Hyperspace plugin of agy now, also if the
     setting `agy_plugin` is off or the user disabled the plugin."""
-    client = launcher.installed_version()
+    client = launch_common.installed_version()
     if client is None:
         raise Exit(1, "the version of this client is not known")
     try:
@@ -854,7 +855,9 @@ def _targets(
     if current is ...:
         current = _current()
     sids = [_target(s) for s in sessions] or [_target(None, current)]
-    if os.environ.get(backfill.SELF_ONLY_ENV) == "1" and (by_user or sids != [current]):
+    if os.environ.get(launch_common.SELF_ONLY_ENV) == "1" and (
+        by_user or sids != [current]
+    ):
         raise Exit(
             2,
             "in a backfill turn, set only the status of this session, "
@@ -1610,7 +1613,7 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         )
         actions.launcher.drop_empty_jobs()
         if agy is not None:
-            agy.settle(launcher.EMPTY_JOB_AGE)
+            agy.settle(launch_common.EMPTY_JOB_AGE)
         if args.new:
             if not attach.on_terminal():
                 raise Exit(2, "--new needs a terminal")
@@ -1880,7 +1883,7 @@ def _local_limit(cfg: Config, config_dir: Path) -> tuple[int, str]:
     directory. If none runs, use the limit in this command's configuration.
     So a limit in the environment of a launcher service also applies to a
     local launch."""
-    found = launcher.running_limit(cfg.state_dir, cfg.host, config_dir)
+    found = launch_common.running_limit(cfg.state_dir, cfg.host, config_dir)
     if found is not None:
         return found, "the running launcher"
     return cfg.launcher_max_sessions, "the client configuration"
@@ -1947,10 +1950,10 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
 
 
 def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
-    if launcher.off():
+    if launch_common.off():
         return 0
     # Before the wait for the server, which can be long.
-    version = launcher.installed_version()
+    version = launch_common.installed_version()
     state = State(cfg.state_dir)
     adapter = ClaudeCode()
     try:
@@ -1974,7 +1977,7 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             return 0
         if names != [ClaudeCode.harness]:
             return _run_drivers(args, cfg, state, names, stay, version)
-        with launcher.host_lock(
+        with launch_common.host_lock(
             cfg.state_dir,
             cfg.host,
             adapter.config_dir,
@@ -1986,21 +1989,21 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                     raise Exit(1, "a launcher already runs for this host")
                 return 0
             ctx = _context(cfg, state)
-            ctx.api.list_timeout = launcher.LIST_TIMEOUT
+            ctx.api.list_timeout = launch_common.LIST_TIMEOUT
             _warn_removed(cfg)
 
             def before_tick() -> None:
                 _refresh_token(cfg, ctx)
 
             def takeover() -> bool:
-                return launcher.takeover_waits(
+                return launch_common.takeover_waits(
                     cfg.state_dir, cfg.host, adapter.config_dir
                 )
 
             try:
                 # A runner's main process must not stop when the server is
                 # not available for a short time at its start.
-                if not launcher.connect(
+                if not launch_common.connect(
                     ctx,
                     retry=stay,
                     advertised=reach.advertised(cfg.reach),
@@ -2027,10 +2030,10 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
                 ).run()
             finally:
                 ctx.api.close()
-            if code == launcher.RESTART:
+            if code == launch_common.RESTART:
                 # The new process opens the state database again.
                 state.close()
-                launcher.reexec(lock)
+                launch_common.reexec(lock)
             return code
     finally:
         state.close()
@@ -2091,7 +2094,7 @@ def _run_drivers(
     """Run a launcher with the drivers of `names` (see "Harness drivers in
     the launcher" in the agy sessions spec)."""
     ctx = _context(cfg, state)
-    ctx.api.list_timeout = launcher.LIST_TIMEOUT
+    ctx.api.list_timeout = launch_common.LIST_TIMEOUT
     _warn_removed(cfg)
     cwd = str(Path.cwd().resolve())
     resume_held = args.resume_held or args.runner
@@ -2163,7 +2166,7 @@ def _run_drivers(
         version=version,
     )
     try:
-        if not launcher.connect(
+        if not launch_common.connect(
             ctx,
             retry=stay,
             advertised=reach.advertised(cfg.reach),
@@ -2180,10 +2183,10 @@ def _run_drivers(
                     "or the host has no harness",
                 )
             return 0
-        if code == launcher.RESTART:
+        if code == launch_common.RESTART:
             ctx.api.close()
             state.close()
-            launcher.reexec(group.locks)
+            launch_common.reexec(group.locks)
         return code
     finally:
         ctx.api.close()
@@ -2351,7 +2354,7 @@ class _Version(argparse.Action):
         values: object,
         option_string: str | None = None,
     ) -> None:
-        print(f"{parser.prog} {launcher.installed_version() or 'unknown'}")
+        print(f"{parser.prog} {launch_common.installed_version() or 'unknown'}")
         parser.exit()
 
 

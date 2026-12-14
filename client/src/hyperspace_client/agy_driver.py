@@ -25,11 +25,9 @@ import httpx
 
 from hyperspace_client import agy_install, agy_turns, projects
 from hyperspace_client.adapters import LocalSession
-from hyperspace_client.adapters.agy import HARNESS, Agy, process_start
-from hyperspace_client.adapters.claude_code import without_option
+from hyperspace_client.adapters.agy import HARNESS, Agy
 from hyperspace_client.api import ApiError
-from hyperspace_client.backfill import child_env
-from hyperspace_client.launcher import (
+from hyperspace_client.launch_common import (
     EMPTY_JOB_AGE,
     FOREIGN_LAUNCH,
     IDLE_STOP,
@@ -39,11 +37,14 @@ from hyperspace_client.launcher import (
     RESTORE_RETRY_MAX,
     RESUME_WINDOW,
     DirectLaunch,
+    child_env,
     installed_version,
     needs_process,
+    process_start,
     queued_reopen,
     save_launch_links,
     source_id,
+    without_option,
 )
 from hyperspace_client.notices import after_sync
 from hyperspace_client.status import printable

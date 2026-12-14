@@ -25,7 +25,7 @@ import httpx
 import pytest
 
 from _hs import FakeClaude, Server, context, make_server, prompt, tool_call
-from hyperspace_client import backfill
+from hyperspace_client import backfill, launch_common
 from hyperspace_client import launcher as launcher_module
 from hyperspace_client.adapters.claude_code import (
     STUB_MAX,
@@ -34,7 +34,6 @@ from hyperspace_client.adapters.claude_code import (
     is_stub,
 )
 from hyperspace_client.api import Api
-from hyperspace_client.backfill import RunResult
 from hyperspace_client.cli import (
     SESSION_ENV,
     Exit,
@@ -50,6 +49,7 @@ from hyperspace_client.cli import (
 )
 from hyperspace_client.config import Config
 from hyperspace_client.hooks import handle, notices
+from hyperspace_client.launch_common import RunResult
 from hyperspace_client.launcher import Launcher
 from hyperspace_client.state import LEASE_FIELDS, SessionRecord, State
 from hyperspace_client.status import end_continued
@@ -807,7 +807,7 @@ def test_the_cli_acts_on_the_session_that_a_job_writes(
     assert set_status(ctx, s.stem, request) is not None
     assert ctx.state.session(H, s.stem).declared == request
     # A backfill turn accepts exactly the resolved session.
-    monkeypatch.setenv(backfill.SELF_ONLY_ENV, "1")
+    monkeypatch.setenv(launch_common.SELF_ONLY_ENV, "1")
     assert _targets([], by_user=False) == [s.stem]
     assert _targets([s.stem], by_user=False) == [s.stem]
     with pytest.raises(Exit):
@@ -1466,9 +1466,9 @@ def test_a_launch_from_a_job_has_the_session_of_the_job_as_its_origin(
     )
     items: list[LaunchRequest] = []
 
-    def direct(run: Launcher, item: LaunchRequest) -> launcher_module.DirectLaunch:
+    def direct(run: Launcher, item: LaunchRequest) -> launch_common.DirectLaunch:
         items.append(item)
-        return launcher_module.DirectLaunch(session=str(uuid.uuid4()))
+        return launch_common.DirectLaunch(session=str(uuid.uuid4()))
 
     monkeypatch.setattr(Launcher, "launch_direct", direct)
     argv = ["launch", "follow up"]

@@ -35,7 +35,7 @@ from hyperspace_client.agy_driver import (
     trust_reason,
 )
 from hyperspace_client.drivers import Group, Slot
-from hyperspace_client.launcher import EMPTY_JOB_AGE, RESUME_WAKE, host_lock
+from hyperspace_client.launch_common import EMPTY_JOB_AGE, RESUME_WAKE, host_lock
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, register_host
 from hyperspace_client.typeahead import Question, Typeahead

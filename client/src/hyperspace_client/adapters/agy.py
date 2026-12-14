@@ -160,17 +160,6 @@ def _tail_steps(path: Path) -> list[dict[str, Any]]:
     return _steps(data)
 
 
-def process_start(pid: int) -> str:
-    """The start time of a process (field 22 of /proc/<pid>/stat), so that
-    a reused pid is not the same process. "" if it cannot be read, for
-    example off Linux."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        return stat[stat.rfind(")") + 2 :].split()[19]
-    except (OSError, IndexError):
-        return ""
-
-
 def _uri_path(uri: object) -> str | None:
     """The absolute path of a `file://` URI, or None."""
     if not isinstance(uri, str):

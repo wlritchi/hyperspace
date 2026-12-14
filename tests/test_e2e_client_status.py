@@ -23,8 +23,8 @@ from _hs import (
     text_reply,
     tool_call,
 )
-from hyperspace_client import backfill
 from hyperspace_client import cli as cli_mod
+from hyperspace_client import launch_common
 from hyperspace_client.api import Api
 from hyperspace_client.cli import (
     SESSION_ENV,
@@ -563,7 +563,7 @@ def test_backfill_turn_sets_only_its_own_status(
     other = "22222222-2222-2222-2222-222222222222"
     monkeypatch.setenv(SESSION_ENV, own)
     assert _targets([other], by_user=True) == [other]
-    monkeypatch.setenv(backfill.SELF_ONLY_ENV, "1")
+    monkeypatch.setenv(launch_common.SELF_ONLY_ENV, "1")
     assert _targets([], by_user=False) == [own]
     assert _targets([own], by_user=False) == [own]
     for sessions, by_user in (

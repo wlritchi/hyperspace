@@ -21,7 +21,7 @@ from pathlib import Path
 from hyperspace_client.adapters import LocalSession
 from hyperspace_client.adapters.claude_code import ClaudeCode
 from hyperspace_client.api import NotFound
-from hyperspace_client.config import SESSION_VARS
+from hyperspace_client.launch_common import SELF_ONLY_ENV, RunResult, child_env
 from hyperspace_client.sync import Context
 
 log = logging.getLogger(__name__)
@@ -53,10 +53,6 @@ RESTRICTIONS = (
     "--permission-mode",
     "dontAsk",
 )
-# Set for a backfill turn: `hyperspace status`, `done` and `reopen` then act
-# only on the session of the turn, and not as the user. The allow rules
-# permit the commands with any arguments.
-SELF_ONLY_ENV = "HYPERSPACE_STATUS_SELF_ONLY"
 _AGE = re.compile(r"(\d+(?:\.\d+)?)([smhdw])")
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86_400, "w": 604_800}
 # After a timeout, the time that the process group gets to stop after SIGTERM.
@@ -89,31 +85,7 @@ class Selection:
     skipped: Counter[str] = field(default_factory=Counter[str])
 
 
-@dataclass(frozen=True)
-class RunResult:
-    # None after a timeout.
-    returncode: int | None
-    output: str
-
-
 Runner = Callable[[list[str], str, float], RunResult]
-
-
-def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment for a `claude` that this client starts."""
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k
-        not in (
-            *SESSION_VARS,
-            "HYPERSPACE_LAUNCH",
-            "HYPERSPACE_LAUNCH_PARENT",
-            "HYPERSPACE_LAUNCH_ORIGIN",
-        )
-    }
-    env.update(extra or {})
-    return env
 
 
 def run_turn(argv: list[str], cwd: str, timeout: float) -> RunResult:
