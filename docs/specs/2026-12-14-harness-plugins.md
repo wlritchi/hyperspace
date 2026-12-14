@@ -1,0 +1,558 @@
+# Hyperspace: harness plugins, and Codex as the proof
+
+Status: draft. Date: 2026-12-14. This spec uses the terms of the
+[main spec](2026-10-12-hyperspace.md), the
+[status spec](2026-10-15-session-status.md), the
+[wake spec](2026-10-28-wake.md), the [launch spec](2026-11-10-launch.md), the
+[attach spec](2026-11-29-attach.md) and the
+[agy sessions spec](2026-12-11-agy-sessions.md).
+
+## Problem
+
+The client knows two harnesses, `claude-code` and `agy`. The knowledge of each
+harness is in many core modules, not only in its adapter:
+
+- `cli.py` makes the adapter, the restorer and the driver of each harness by
+  name (`_context`, `_restorer`, `_run_drivers`, `new_harnesses`, `_TAILS`,
+  `current_harness`).
+- `hooks.py` and `agy_hooks.py` are two copies of the hook handling, and
+  `status.py` has two state machines, one for each harness.
+- `launcher.py` is the Claude Code driver and also the module of the shared
+  launcher code. `agy_driver.py` copies parts of it (the heartbeat, the tick).
+- `attach.py` compares `row.harness` with `AGY` to select the attach command,
+  the labels and the refusals.
+- `config.py` has a fixed list `HARNESSES` and settings for each harness.
+- `children.py`, `backfill.py`, `notices.py` and the session brief know only
+  Claude Code.
+
+Thus a new harness needs changes in the core. A person who runs Hyperspace
+with a harness that this repository does not support cannot add it.
+
+The server and the protocol do not have this problem. A harness name is an
+opaque string that `validate_harness` checks for its form only.
+
+## Goals
+
+- A harness plugin is a Python distribution that registers a harness. When it
+  is installed next to the client, the client backs up, shows, launches,
+  wakes, attaches, restores, teleports and forks the sessions of that harness,
+  to the level of the parts that the plugin gives.
+- The core has no code for a specific harness. `claude-code` and `agy` become
+  built-in plugins that register in the same way.
+- Codex (the OpenAI Codex CLI) gets full support from a plugin, with no Codex
+  code in the core. This proves the interface. The plugin can later ship in
+  the client as a third built-in plugin, with no change to the core.
+- No change to the behavior of `claude-code` and `agy` sessions, and no change
+  to the server or the protocol.
+
+## Non-goals
+
+- Plugins in other languages. A plugin that forwards to a program in another
+  language is possible, but this spec does not define a wire protocol for it.
+- A stable interface for plugins outside this repository before the Codex
+  plugin works. The interface has a version (see "The interface version"), and
+  it can change between versions until then.
+- Harnesses that write the files of a different harness (two flavors for one
+  harness). The agy sessions spec keeps this for a later spec.
+- Codex sessions of `codex exec`, of the IDE extensions and of the desktop
+  app. Hyperspace backs them up if they are in the sessions directory, but it
+  does not start them.
+
+## Facts about Codex
+
+The facts are for `codex-cli` 0.177.4. A probe on 2026-12-14 checked each fact
+that has "(probe)".
+
+- **X-1.** Each thread has one rollout file,
+  `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<local time>-<thread id>.jsonl`.
+  `CODEX_HOME` is `~/.codex` by default. Thread ids are UUIDs. Each line is a
+  JSON record `{timestamp, type, payload}`. The first record is
+  `session_meta`, with `id`, `cwd`, `cli_version`, `source`, and for a
+  subagent `parent_thread_id`. Codex only appends to a live file (probe).
+- **X-2.** A background worker compresses a rollout that had no change for 7
+  days to `.jsonl.zst`, and removes the `.jsonl`. An append to it makes the
+  plain file again. No setting changes this.
+- **X-3.** A revert of a thread starts a new file,
+  `rollout-<time>-<thread id>_<rollout id>.jsonl`. The old file stays.
+- **X-4.** New threads have `history_mode: paginated`. A fork is a new file
+  with `forked_from_id` and
+  `history_base {thread_id, end_byte_offset, end_ordinal_exclusive}`. It has
+  no copy of the parent's records: it points into the parent's file (probe).
+- **X-5.** `state_5.sqlite` (WAL mode) is an index. Its `threads` table has
+  `rollout_path`, `title` (the first prompt) and `name`. A rename writes
+  `name` and appends a line to `session_index.jsonl`. It does not write the
+  rollout (probe).
+- **X-6.** A rollout file copied into the sessions directory of a different
+  `CODEX_HOME`, with no index row, resumes. Codex appends to the same file and
+  keeps its bytes (probe).
+- **X-7.** By default the TUI connects to a daemon, which runs the threads.
+  There is one daemon for each `CODEX_HOME`. Its socket is
+  `$CODEX_HOME/app-server-control/app-server-control.sock`, and the protocol
+  is JSON-RPC over a WebSocket on that socket. `codex app-server daemon start`
+  and `stop` control it. The daemon stays when no client is connected. The TUI
+  does not use the daemon if it gets `--profile`, `-c` (other than feature
+  flags), `--strict-config` or `--dangerously-bypass-hook-trust` (probe).
+- **X-8.** The daemon keeps the environment of the process that started it,
+  and gives it to the agent's commands (probe).
+- **X-9.** RPC `thread/start {cwd, ...}` gives a new thread id, and
+  `turn/start {threadId, input}` starts a turn. The turn continues when the
+  client disconnects (probe).
+- **X-10.** `codex queue --thread <id> --message <text>` runs a turn at once
+  in a thread that the daemon has loaded. With `--resume`, the daemon first
+  loads a thread that it has not loaded. Without `--resume`, the message waits
+  for the next load (probe).
+- **X-11.** While the daemon has a thread loaded, it holds a `flock` on
+  `$CODEX_HOME/thread-writer-locks/<id>.lock`. RPC `thread/read` gives the
+  status `notLoaded`, `idle`, `active` or `systemError` (probe).
+- **X-12.** The daemon unloads a thread when no client is connected to it and
+  `thread_unload_delay_secs` (default 60) go by with no activity. Then it runs
+  the `SessionEnd` hook. A graceful daemon stop lets a turn end first (probe).
+- **X-13.** `codex resume -C <dir> <id>` connects the TUI to the thread, also
+  during a turn. Without `-C`, from a directory that is not the thread's
+  directory, it asks which directory to use. RPC `thread/resume {cwd}` changes
+  the directory of the thread (probe).
+- **X-14.** Ctrl+Z stops the TUI process with `kill(0, SIGTSTP)`. When the TUI
+  is in a process group of its own, as `attach.run_attach` starts it, the
+  group stops. A `SIGKILL` of that group does not stop the turn in the daemon
+  (probe).
+- **X-15.** The commands of the agent get `CODEX_THREAD_ID`,
+  `CODEX_SESSION_ID` (the same id for a root thread), `CODEX_TOOL_CALL_ID` and
+  `CODEX_HOME`. Their parent pid is 1 (probe).
+- **X-16.** Hooks: `SessionStart` (`source`: `startup`, `resume`, `clear`,
+  `compact` or `fork`), `UserPromptSubmit` (`prompt`, `turn_id`), `PreToolUse`
+  and `PostToolUse` (`tool_name`), `PermissionRequest`, `Stop`, `SessionEnd`,
+  `SubagentStart`, `SubagentStop`, `PreCompact` and `PostCompact`. Each
+  payload has `session_id`, `transcript_path` and `cwd`. The daemon runs the
+  hooks, also for a turn with no TUI (probe). A hook adds context with
+  `hookSpecificOutput.additionalContext`. The question tool of the agent is
+  `request_user_input`.
+- **X-17.** Codex runs a hook only after the user trusts it. The trust is the
+  hash of the hook, in `[hooks.state."<key>"] trusted_hash` of `config.toml`.
+  RPC `hooks/list` gives the key and the current hash of each hook. A program
+  can write the trust, and the daemon reads it with no restart (probe).
+- **X-18.** A Codex plugin is a directory with `.codex-plugin/plugin.json`,
+  and it can have `hooks/hooks.json` and `skills/`.
+
+## Terms
+
+- **Harness plugin.** A Python object that gives one harness to the client.
+  Its entry point is in the group `hyperspace.harnesses`.
+- **Part.** A group of operations of a harness plugin (see "Parts"). Only the
+  first part is necessary.
+- **Harness API.** The module `hyperspace_client.harness_api`: the protocols,
+  the data types and the kits that a plugin can use. A plugin imports nothing
+  else from `hyperspace_client`.
+- **Kit.** Shared code in the harness API for a mechanism that more than one
+  harness uses, for example the liveness from `/proc/locks`.
+
+## The registry
+
+At start, the client loads the entry points of the group
+`hyperspace.harnesses`. Each entry point gives a `Harness` object. The name of
+the entry point is the harness name, and it must be equal to `Harness.name`.
+
+The client distribution registers its built-in plugins in the same group:
+
+```toml
+[project.entry-points."hyperspace.harnesses"]
+claude-code = "hyperspace_client.builtin.claude_code:HARNESS"
+agy = "hyperspace_client.builtin.agy:HARNESS"
+```
+
+Rules:
+
+- The client loads an entry point only when it needs that harness, and it
+  loads all of them only for commands that list harnesses (`launcher`,
+  `attach`, `sync` with no session). A hook loads one.
+- If two distributions register the same name, the client uses neither. It
+  logs the two distributions. A built-in name does not win: the user must
+  remove one.
+- If an entry point fails to load, the client logs the error once for each
+  command and continues without that harness.
+- The client loads only installed distributions. It never loads code from the
+  workspace, from the current directory or from the server.
+
+The setting `harnesses` limits the drivers of a launcher, as today. Its value
+can name any registered harness.
+
+### The interface version
+
+`harness_api.API_VERSION` is an integer. Each `Harness` gives `api_version`.
+The client uses a plugin only if the two are equal. Until the Codex plugin has
+full support, a change to the interface increments the version, and the
+plugins in this repository change with it. After that, a change that is not
+compatible increments it.
+
+## Parts
+
+A `Harness` object has these attributes and parts. The client checks which
+parts a plugin gives, and refuses an operation that needs a missing part with
+a message that names the harness and the part.
+
+| Attribute or part | Necessary | What it gives                                                                          |
+| ----------------- | --------- | -------------------------------------------------------------------------------------- |
+| `name`            | yes       | The harness name of the protocol                                                       |
+| `display_name`    | yes       | The name for persons, for example `Codex CLI`                                          |
+| `settings`        | no        | The settings of the harness (see "Settings")                                           |
+| `current_session` | no        | The session that runs this command, from the environment (see "The current session")   |
+| `files`           | yes       | The `Adapter` of today, with the changes below                                         |
+| `restorer`        | no        | The `Restorer` of today, with the changes below                                        |
+| `hooks`           | no        | The translation of the harness's hook payloads into events, and of replies into output |
+| `driver`          | no        | The primitives of the launcher and of attach (see "Drivers")                           |
+| `integration`     | no        | The install of the harness-side plugin, and the words of the brief and the skills      |
+| `tail`            | no        | The prompts and the format of `hyperspace tail`                                        |
+
+Each part is a factory that takes a `HarnessContext`: the client settings of
+the harness, the state directory, and a logger. The core makes each part once
+for each command.
+
+### Changes to the adapter
+
+- `read(file: LocalFile) -> bytes`. The bytes of a session file. The default
+  reads `file.path`. A plugin uses it when the file on disk is not the bytes
+  of the log, for example a compressed file (X-2). The sync reads files only
+  with this method.
+- `parent(session: LocalSession) -> str | None`. The id of the parent session,
+  for a child session. This replaces the Claude Code code in `children.py`;
+  the classification of children that only Claude Code has (security-review
+  prompts) moves into its plugin.
+- `depends_on(metadata) -> list[SessionRef]`. Other sessions whose files a
+  restore of this session also needs, for example the parent of a Codex fork
+  (X-4). The restore restores them first, if the host has no copy. Default:
+  none.
+- `session_brief` moves to the `integration` part.
+
+### Changes to the restorer
+
+- `transcript_rel` becomes `main_log(metadata) -> str`, because the main log
+  of a Codex thread changes at a revert (X-3).
+- `after_restore(session_id, workspace) -> None`. An action in the harness
+  after the files are in place and the lease is held, for example a change of
+  the directory of a Codex thread (X-13). Default: nothing.
+- The text of a stub refusal (today "Claude Code background job") comes from
+  the plugin.
+
+## Hook events
+
+All hooks of all harnesses call one command:
+`hyperspace hook --harness <name> [<event>]`, with the payload on stdin. The
+`--harness` default stays `claude-code`, for the Claude Code plugin of today.
+
+The `hooks` part has two functions:
+
+- `translate(event, payload, env) -> list[HookEvent]`. It turns one payload
+  into zero or more events of the vocabulary below. It does not write state.
+- `render(event, reply) -> bytes`. It turns the reply of the core into the
+  output that the harness reads.
+
+The vocabulary:
+
+| Event          | Fields                                     | Claude Code                                     | agy                             | Codex                                                     |
+| -------------- | ------------------------------------------ | ----------------------------------------------- | ------------------------------- | --------------------------------------------------------- |
+| `SessionStart` | `source` (`startup`, `resume`, `clear`, …) | `SessionStart`                                  | `SessionStart`                  | `SessionStart`                                            |
+| `TurnStart`    | `by_user`, `prompt`                        | `UserPromptSubmit`                              | first `PreInvocation` of a turn | `UserPromptSubmit`                                        |
+| `Activity`     | `tool`                                     | `PreToolUse`                                    | `PreToolUse`                    | `PreToolUse`                                              |
+| `AskStart`     | `kind` (`question`, `permission`)          | `PreToolUse` of AskUserQuestion, `Notification` | `PreToolUse` of `ask_question`  | `PreToolUse` of `request_user_input`, `PermissionRequest` |
+| `AskEnd`       |                                            | `PostToolUse` after an ask                      | `PostToolUse` after an ask      | `PostToolUse` after an ask                                |
+| `TurnEnd`      | `pending` (background work remains)        | `Stop`                                          | `Stop`                          | `Stop`                                                    |
+| `Compact`      | `phase` (`pre`, `post`)                    | `PreCompact`, `PostCompact`                     |                                 | `PreCompact`, `PostCompact`                               |
+| `ChildStart`   | `child_id`                                 |                                                 |                                 | `SubagentStart`                                           |
+| `ChildEnd`     | `child_id`                                 | `SubagentStop`                                  |                                 | `SubagentStop`                                            |
+| `SessionEnd`   | `reason`                                   | `SessionEnd`                                    |                                 | `SessionEnd`                                              |
+
+Each event also has the session id, the transcript path, the working directory
+and `subagent` (true for an event of a subagent in the session of its parent;
+such an event does not change the status).
+
+The core does the work for each event, as `hooks.py` does today: the status
+write, the sync and the checkpoint, the brief and the notices at
+`SessionStart`, the block of a prompt at `TurnStart`, the start of the
+launcher, and the heartbeat. One state machine in `status.py` replaces
+`transition` and `agy_transition`. It gives the same writes for the same
+events, and the tests of the two machines of today run against it.
+
+`by_user` is false for a prompt that is a message, a task notification or a
+wake. The plugin decides it from the payload. The core also sets it to false
+for a prompt that starts with the wake prefix of the wake spec, so that each
+plugin gets this case with no work.
+
+A plugin can also give `extra(event, payload) -> Reply | None` for work that
+the vocabulary does not have, for example the notice flag of agy at
+`PreInvocation`. The core calls it after the events.
+
+## The current session
+
+`hyperspace status`, `done`, `launch` and other commands act on the current
+session: the session whose agent runs the command. Today `cli.py` reads
+`CLAUDE_CODE_SESSION_ID` and `ANTIGRAVITY_CONVERSATION_ID`.
+
+Each plugin gives `current_session(env) -> Current | None`. `Current` has the
+session id and `direct`: true if a variable shows that the harness started
+this command itself, not only an ancestor of it. Codex sets
+`CODEX_TOOL_CALL_ID` for each command (X-15), so its result is direct.
+
+Because a daemon can give its environment to the agent's commands (X-8), more
+than one plugin can find a session. The core selects:
+
+1. the only direct result, if there is exactly one;
+2. else, if there is one result, that result;
+3. else, the result of the first harness in the order of today (`claude-code`,
+   then `agy`), then other harnesses by name.
+
+`--session` and `--harness` on the command always win.
+
+The child environment of the launcher removes the session variables of all
+plugins. Each plugin gives them in `session_vars`. This replaces
+`config.SESSION_VARS`.
+
+## Drivers
+
+The `Driver` protocol of `drivers.py` has only `tick` today, and each driver
+has its own tick. In this spec the core owns the tick, and a driver gives
+primitives.
+
+The core tick does, for each driver: the heartbeat (one builder, from
+`launcher.py`), the restore of held sessions, the resume of sessions that need
+a process (wake spec), the pending launches and the refusal of launches for a
+different host, the close of `done` sessions, the process cap and the rate
+limits of resumes. These stay as they are for Claude Code and agy.
+
+The primitives:
+
+| Primitive                          | What it does                                                                                   |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `unavailable() -> str \| None`     | Why the host cannot run the harness now                                                        |
+| `config_dir`                       | The directory of the host lock and of the heartbeat source                                     |
+| `live() -> dict[str, Live]`        | The live sessions: the pid, `managed` (the driver started it), and a label for attach          |
+| `resume(sid, prompt, workspace)`   | Give the session a process, with an optional first prompt. Return when the session is live     |
+| `launch(item, env) -> Started`     | Start a new session with the launch's prompt. Return the new session id                        |
+| `start_new(workspace) -> NewStart` | Start a new session with no prompt, for `attach --new`                                         |
+| `attach_argv(sid, live) -> argv`   | The command that connects this terminal to a live session. The core runs it with `run_attach`  |
+| `settle(started)`                  | The cleanup after an attach of a new session, for example of a session that got no message     |
+| `stop(sid)`                        | Stop the process of a session and keep the session                                             |
+| `idle_stop`                        | The idle-stop rule of the driver, or None if the harness stops idle sessions itself            |
+| `maintain(live)`                   | Other work of each tick that only this harness has, for example the job records of Claude Code |
+
+Two kinds of driver use these primitives:
+
+- **The harness keeps the sessions in the background.** Claude Code
+  (`claude --bg` jobs) and Codex (the daemon, X-7). `attach_argv` is the
+  harness's command (`claude attach <short>`, `codex resume -C <dir> <id>`).
+- **Hyperspace keeps the sessions in tmux.** agy. The tmux code of
+  `agy_driver.py` becomes a kit.
+
+`attach.py` uses only the primitives, the `display_name` and the label of
+`Live`. The agy refusals of today ("cannot restore agy sessions") become the
+general refusal for a missing `restorer` part.
+
+## Settings
+
+Each plugin gives a list of settings: name, type, default and an optional
+check. The settings of a harness are in the table `[harness.<name>]` of the
+client config file, and in the variables `HYPERSPACE_<NAME>_<SETTING>`, with
+`-` in the name as `_`.
+
+The settings of today stay as aliases, so that no config file changes:
+`claude_bin` and `launcher_claude_args` for `[harness.claude-code]`, and
+`agy_bin`, `launcher_agy_args`, `agy_idle_stop_minutes` and `agy_plugin` for
+`[harness.agy]`. If a file has both, the client uses the table and logs the
+conflict.
+
+## Integration
+
+The `integration` part gives:
+
+- `install() -> None` and `check() -> None`.
+  `hyperspace harness install <name>` runs `install`, and the launcher runs
+  `check` every 600 seconds, as it does for agy today.
+  `hyperspace agy-plugin install` stays as an alias.
+- `vocabulary`: the words of the brief and of the skills for this harness. The
+  core has one text of the brief and of each skill, with fields: `ask_tool`
+  (`AskUserQuestion`, `ask_question`, `request_user_input`), `skill_verb`
+  (`Load`, `Read`, …), `wait_hint` (how the agent waits for a local event),
+  `session_var`, and optional extra lines (for example the `BypassSandbox`
+  line of agy).
+
+A kit installs a plugin directory: it copies the files to the state directory,
+writes `hooks/cli-path`, and gives a version from the client version and a
+hash of the content. The agy install of today becomes this kit.
+
+## The Codex plugin
+
+The distribution `hyperspace-harness-codex` is in `harnesses/codex/` of this
+repository, with its own `pyproject.toml`. It depends on `hyperspace-client`
+and on a WebSocket client library. It registers the harness `codex`. The name
+`codex` is the harness name and the flavor name.
+
+Install for the tests:
+`uv tool install hyperspace-client --with ./harnesses/codex`.
+
+### Files
+
+- The plugin finds sessions in `$CODEX_HOME/sessions/` and in
+  `$CODEX_HOME/archived_sessions/`. A session is a thread. The session id is
+  the thread id.
+- Each rollout file of a thread is a log. Its session file path is
+  `rollouts/<file name without .zst>`. `read` decompresses a `.jsonl.zst`
+  file. The bytes are equal to the plain file, so the log stays append-only
+  (X-2).
+- After a revert the thread has two logs (X-3). `main_log` is the log that the
+  index gives in `rollout_path`, else the newest log.
+- The commit boundary is the end of the last line that ends with `\n`. The
+  activity count is the number of `response_item` and `event_msg` records.
+- Metadata: the working directory from `session_meta`, the Codex version, the
+  model from `turn_context`, and the title from the index: `name` if it is
+  set, else `title` (X-5). The plugin reads the index read-only, and it skips
+  the title if the schema is not known.
+- `parent` is `parent_thread_id` of a subagent.
+- `depends_on` gives the thread of `history_base` (X-4). The server metadata
+  of the session gets `history_base: {thread_id}`, so that a host with no copy
+  knows the dependency before it downloads the files.
+- `is_stub`: a log with only `session_meta` and no `response_item`.
+
+### Restorer
+
+- The restore writes each log to `$CODEX_HOME/sessions/<date>/<file name>`,
+  with the date from the file name. It does not write the index. Codex finds
+  the file by its name (X-6).
+- `after_restore`: if the workspace differs from the `cwd` of the thread, the
+  plugin calls RPC `thread/resume {threadId, cwd}` (X-13).
+- `fork_log`: a Hyperspace fork writes a new `session_meta` with the new id
+  and `forked_from_id`, and keeps the other records. If the source has
+  `history_base`, the fork keeps it, and `depends_on` brings the parent.
+- `move_aside` renames the logs of the thread with the surrendered suffix, so
+  that Codex does not find them. A thread that the daemon has loaded is
+  running: the plugin refuses the move until the thread unloads.
+- `restores_children` is false. A subagent thread is a session of its own.
+
+### Hooks
+
+The plugin directory has `.codex-plugin/plugin.json`, a skills directory, and
+`hooks/hooks.json` with a command for each event of X-16. Each command is
+`hooks/codex-hook.sh <event>`, which runs
+`hyperspace hook --harness codex <event>` as `agy-hook.sh` does.
+
+`translate` uses the table in "Hook events". `by_user` of a `TurnStart` is
+true, except for the prompts of a wake (the wake prefix) and of a message that
+a plugin of a different program delivered (see "Open questions"). `render`
+gives
+`{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}` for
+context, and `{"decision": "block", "reason": ...}` to block a prompt.
+
+### Install and trust
+
+`install` installs the plugin directory with the `codex plugin` command. Then
+it calls RPC `hooks/list`, and for each hook of the Hyperspace plugin it
+writes `[hooks.state."<key>"] trusted_hash = "<hash>"` to `config.toml`
+(X-17). The user decided on 2026-12-14 that the install of the plugin is the
+consent to its hooks, also after an update. The install changes only the keys
+of the Hyperspace plugin's hooks. It writes the file with an atomic rename,
+and it keeps all other content and comments.
+
+### Driver
+
+The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
+
+- `unavailable`: `codex` is not on the `PATH`, or `/proc/locks` does not
+  exist.
+- `config_dir` is `$CODEX_HOME`.
+- **The daemon.** Before an RPC or a `codex queue`, the driver runs
+  `codex app-server daemon start` with the child environment of the launcher,
+  so that the daemon does not get the variables of a session (X-8). If a
+  daemon already runs, the driver reads `/proc/<pid>/environ` of the daemon.
+  If it has session variables of any plugin, the driver logs a warning once:
+  the agent's commands in that daemon get them. `current_session` still
+  selects Codex (its result is direct).
+- `live`: the threads whose lock file a process holds in `/proc/locks` (X-11),
+  with the kit of agy. The label for attach is `loaded`.
+- `resume(sid, prompt, workspace)`: with a prompt,
+  `codex queue --thread <sid> --message <prompt> --resume` (X-10). With no
+  prompt, nothing: the attach command loads the thread. The driver then waits
+  for the lock, as the agy driver does, with the same 120-second limit.
+- `launch`: RPC `thread/start {cwd}`, then `turn/start` with the prompt (X-9).
+  The model and the effort of the launch go to `thread/start`.
+- `start_new`: `attach` runs `codex -C <workspace>` with `run_attach`. The
+  driver finds the new thread from the `SessionStart` hook, as the agy driver
+  does after `/clear`.
+- `attach_argv`: `codex resume -C <workspace> <sid>`, plus the setting `args`.
+  Ctrl+Z goes back to the list, and the turn continues (X-14).
+- `stop(sid)`: an RPC that unloads the thread (see "Open questions").
+  `idle_stop` is None: the daemon unloads idle threads itself (X-12).
+- Settings: `bin` (default `codex`), `args` (options of the TUI). The check
+  refuses the options that make the TUI not use the daemon (X-7), and
+  `resume`, `-C` and their aliases.
+
+### Integration and current session
+
+- `vocabulary`: `ask_tool` is `request_user_input`.
+- `current_session` reads `CODEX_THREAD_ID`. It is direct if
+  `CODEX_TOOL_CALL_ID` is set (X-15).
+- `session_vars`: `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CODEX_TOOL_CALL_ID`.
+
+## Proof of the boundary
+
+- A test reads the imports of each core module. A core module must not import
+  `hyperspace_client.builtin` or a plugin. Only the registry loads them.
+- A test fails if a core module has the words `claude`, `agy` or `codex`
+  outside a list of allowed lines (the default of `--harness` and the order of
+  "The current session").
+- A test harness plugin in `tests/` registers a fake harness with each part.
+  The end-to-end tests run sync, status, launch, wake, attach and restore for
+  it, with a fake program.
+- The Codex plugin has its own tests with recorded rollouts and hook payloads,
+  and a manual check list (see the plan).
+
+## Security
+
+- A plugin runs in the client process with the rights of the client. Its
+  install is a decision of the user, as the install of the client is.
+- The registry loads only installed distributions (see "The registry").
+- The Codex install trusts only the hooks of the Hyperspace plugin, by their
+  current hash. It does not trust other hooks.
+- The Codex driver starts the daemon with no session variables. Before it
+  connects, it checks that the user owns the socket and its directory, and
+  that other users cannot write to them (X-7).
+- The server does not change, and it does not parse the files of any harness.
+
+## Compatibility
+
+- The commands, their options and the config files of today do not change. The
+  `--harness` choices come from the registry.
+- `hyperspace agy-plugin install` is an alias of
+  `hyperspace harness install agy`.
+- An older client does not know the harness `codex`. It does not list Codex
+  sessions in `attach` as attachable, as for agy today.
+
+## Phases
+
+Each phase is a separate change, and the behavior of today does not change
+until phase 4.
+
+1. The harness API, the registry, and the move of Claude Code and agy into
+   `builtin/`, behind the parts. `cli.py` uses only the registry.
+2. The hook vocabulary and one state machine.
+3. The core tick and the driver primitives. `attach.py` uses only the
+   primitives. Settings tables.
+4. The Codex plugin: files, hooks, install and trust, current session.
+5. The Codex driver: launch, wake, attach, `attach --new`.
+6. Codex restore, teleport and fork.
+
+## Open questions
+
+- Subagents: does a Codex subagent run in the daemon as a thread with its own
+  lock, and do its hooks come with the parent's `session_id`? The probe did
+  not start a subagent.
+- Does the session picker of Codex show threads that RPC `thread/start`
+  started (`source: "vscode"`)? If not, `codex resume` with no id does not
+  show launched sessions. Attach gives the id, so attach works.
+- Does a thread of a different ChatGPT account resume (`account_scoped`)?
+- Do messages of other programs (for example a subspace plugin for Codex) come
+  as `UserPromptSubmit`, and how does the plugin tell them from the user?
+- Does `codex -C <dir>` with no prompt make a rollout before the first
+  message? This decides the settle of `attach --new`.
+- Is a revert (X-3) common enough to need tests in phase 4, or can it wait for
+  phase 6?
+- Which RPC unloads a thread for `stop`? The probe did not check it. A `done`
+  session does not need it, because the daemon unloads it after 60 seconds.
+- A release workflow and a tag stream for `hyperspace-harness-codex`, until it
+  ships in the client.

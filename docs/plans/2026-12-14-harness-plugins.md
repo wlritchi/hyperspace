@@ -1,0 +1,135 @@
+# Plan: harness plugins, and the Codex plugin
+
+Spec: [2026-12-14-harness-plugins](../specs/2026-12-14-harness-plugins.md).
+
+## Decisions of this plan
+
+- Each phase of the spec is one branch and one merge. Phases 1 to 3 are
+  `refactor` commits (no change in behavior). Phase 4 is the first
+  `feat` commit.
+- The built-in plugins go in `client/src/hyperspace_client/builtin/` as
+  packages: `builtin/claude_code/` and `builtin/agy/`. The modules that move
+  keep their history (`git mv`) and their test files.
+- The kits go in `client/src/hyperspace_client/kits/`, and `harness_api.py`
+  re-exports the public names. A plugin imports only
+  `hyperspace_client.harness_api`.
+- The neutral launcher code (`host_lock`, `source_id`, `needs_process`,
+  `save_launch_links`, `DirectLaunch`, `detach`, `connect`, `reexec`,
+  `installed_version`, `RunResult`, `child_env`, `without_option`) moves from
+  `launcher.py` and `adapters/claude_code.py` to `launch_common.py` in phase
+  1, before the other moves. This breaks the imports from `agy_driver.py` into
+  `launcher.py`.
+- Each phase keeps all tests of today green with no change to their expected
+  values. A test may change its imports.
+
+## Phase 1: the registry and the move
+
+1. `launch_common.py`: the neutral launcher code (see above). Update the
+   imports.
+2. `harness_api.py`: `API_VERSION = 1`, the `Harness` protocol, the
+   `HarnessContext`, the parts as protocols (`Files`, `Restorer`, `Hooks`,
+   `Driver`, `Integration`, `Tail`), `Current`, `Live`, `Started`, `NewStart`,
+   and the data types that `adapters/__init__.py` has today. Keep
+   `adapters/__init__.py` as a re-export until phase 3 ends.
+3. `registry.py`: load entry points by name and all at once, the duplicate and
+   load-error rules, the `api_version` check, and an override for tests
+   (`registry.use({...})`).
+4. Move `adapters/claude_code.py`, `hooks.py`, `children.py`, `backfill.py`,
+   `launcher.py` (the driver) and the Claude Code parts of `notices.py` into
+   `builtin/claude_code/`. Move `adapters/agy.py`, `adapters/agy_db.py`,
+   `agy_driver.py`, `agy_hooks.py`, `agy_install.py`, `agy_turns.py` and
+   `agy_plugin/` into `builtin/agy/`. Each package has a `HARNESS` object that
+   gives the parts as adapters around the moved code.
+5. `client/pyproject.toml`: the entry points of the two built-in plugins.
+   Check that the wheel has `builtin/agy/agy_plugin/`.
+6. `cli.py`: replace `_context`, `_agy_context`, `_restorer`, `new_harnesses`,
+   `_TAILS`, `harness_of` and the `HARNESSES` choices with registry calls.
+   `current_harness` and `_current` use `current_session` of each plugin, with
+   the order of the spec.
+7. `config.py`: `harnesses` checks against the registry. `SESSION_VARS` comes
+   from `session_vars` of each plugin.
+8. Tests: the import boundary test and the word test of "Proof of the
+   boundary". The word test has an allow list that phases 2 and 3 make
+   shorter; it is empty of driver and hook lines after phase 3.
+
+## Phase 2: hook events and one state machine
+
+1. `harness_api.py`: `HookEvent` and its kinds, `Reply`.
+2. `hook_core.py`: the work of `hooks.handle` for each event (status, sync,
+   checkpoint, brief and notices, prompt block, launcher start, heartbeat),
+   from the events.
+3. `status.py`: one `transition(event: HookEvent, known, ...)`. Run the tests
+   of `transition` and of `agy_transition` against it through two thin
+   translators.
+4. `builtin/claude_code` and `builtin/agy`: `translate`, `render` and `extra`.
+   The Claude Code-only work (job id mapping, timer records, `_close_if_done`)
+   goes in `extra` or in the translator.
+5. `cli.py`: `cmd_hook` calls `hook_core` for each harness.
+6. The brief and the skills: one text with the fields of "Integration".
+   Compare the output for Claude Code and agy with the text of today, word for
+   word, in a test.
+
+## Phase 3: the core tick and the driver primitives
+
+1. `drivers.py`: the core tick of the spec. The heartbeat builder from
+   `launcher.py` and `agy_driver.py` becomes one function.
+2. `builtin/claude_code`: the `Launcher` gives the primitives. The job
+   records, `claude rm` and the resume rate limits go in `maintain` and in
+   `resume`.
+3. `builtin/agy`: the `AgyDriver` gives the primitives. The tmux code becomes
+   `kits/tmux.py`, and the `/proc/locks` liveness becomes `kits/locks.py`.
+4. `attach.py`: `LocalRun` becomes `Live`. Remove the `AGY` and `CLAUDE_CODE`
+   branches: labels from `Live`, commands from `attach_argv`, `attach --new`
+   from `start_new` and `settle`, refusals from missing parts. `HARNESS_NAMES`
+   comes from `display_name`.
+5. `cmd_launch`, `_direct_launch` and `cmd_launcher`: one path through the
+   registry.
+6. Settings tables `[harness.<name>]`, the aliases, and the conflict log.
+7. `hyperspace harness install <name>`, and the alias `agy-plugin install`.
+8. A fake harness plugin in `tests/harness_fake/`, with a fake program. The
+   end-to-end tests of sync, status, launch, wake, attach and restore run for
+   it.
+
+## Phase 4: the Codex plugin, without the driver
+
+1. `harnesses/codex/pyproject.toml` (`hyperspace-harness-codex`, entry point
+   `codex`), with ruff and pyright settings as for the client. Add the package
+   to the type check command of `CLAUDE.md`.
+2. Files: discovery, `read` with zstd, logs and `main_log`, commit boundary,
+   activity, metadata from the index (read-only, WAL), `parent`, `depends_on`,
+   `is_stub`. Tests with recorded rollouts: a plain one, a compressed one, a
+   fork with `history_base`, a revert.
+3. Hooks: `codex-hook.sh`, `hooks.json`, `translate`, `render`. Tests with the
+   payloads of the probe.
+4. Integration: install with `codex plugin`, the trust write (`hooks/list`,
+   then a `config.toml` change that keeps comments; use `tomlkit`), the
+   vocabulary, `current_session`, `session_vars`.
+5. A small RPC client (`rpc.py`): connect to the socket, the ownership check,
+   `hooks/list`, `thread/read`, `thread/start`, `turn/start`, `thread/resume`.
+
+## Phase 5: the Codex driver
+
+1. The daemon start with the child environment, and the environment check of a
+   running daemon.
+2. `live`, `resume`, `launch`, `start_new`, `settle`, `attach_argv`, `stop`,
+   the settings and their check.
+3. Answer the open questions about `attach --new`, the session picker and the
+   unload RPC with a probe (see the memory note on Codex probes), and update
+   the spec.
+
+## Phase 6: Codex restore, teleport and fork
+
+1. The restorer of the spec, with `after_restore` and `depends_on`.
+2. A probe: restore on a second `CODEX_HOME`, resume with `codex queue` and
+   with attach, fork, teleport back.
+
+## Checks before each merge
+
+- `uv run -qs tests/run.py` with `UV_PYTHON=3.12`.
+- `uvx ruff@0.17.0 format` and `uvx ruff@0.17.0 check`.
+- The pyright command of `CLAUDE.md`, with the Codex package from phase 4.
+- `bunx prettier@3.9.10 --write '**/*.md'`.
+- From phase 4: `rg -i codex client/src` finds nothing.
+- Manual checks on a workstation: a Claude Code session and an agy session
+  sync, attach, wake and launch as before. From phase 4, the same for a Codex
+  session, in a `CODEX_HOME` for tests.
