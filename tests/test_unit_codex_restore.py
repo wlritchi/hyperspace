@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from codex_rollouts import FORK, ROOT, WS, fork_meta, meta, name, turn, write
+from codex_rollouts import FORK, ROOT, WS, fork_meta, line, meta, name, turn, write
 from hyperspace_client.harness_api import (
     SURRENDERED,
     Fork,
@@ -73,6 +73,11 @@ def test_a_stub_has_no_response_item(tmp_path: Path) -> None:
     restorer = CodexRestorer(tmp_path)
     assert restorer.is_stub_data(meta(ROOT))
     assert not restorer.is_stub_data(meta(ROOT) + turn("a", "b"))
+    # A revert writes only a `session_meta`, which points into the history.
+    assert not restorer.is_stub_data(revert_meta(ROOT, ROOT))
+    write(tmp_path, name(ROOT, LATER, REVERT), revert_meta(ROOT, ROOT))
+    [session] = restorer.discover()
+    assert not restorer.is_stub(session)
 
 
 def test_the_local_copies_have_their_plain_names(tmp_path: Path) -> None:
@@ -270,3 +275,12 @@ def test_after_restore_needs_the_daemon_only_for_a_new_directory(
     restorer.after_restore(ROOT, WS)
     with pytest.raises(OSError):
         restorer.after_restore(ROOT, "/elsewhere")
+    # The settings that a resume in "/elsewhere" wrote (X-31). The event of
+    # a different thread, in a copy, does not count.
+    settings = {"type": "thread_settings_applied", "thread_settings": {}}
+    other = {**settings, "thread_id": FORK, "thread_settings": {"cwd": "/x"}}
+    own = {**settings, "thread_id": ROOT, "thread_settings": {"cwd": "/elsewhere"}}
+    path = restorer.logs(ROOT)[0]
+    with open(path, "ab") as f:
+        f.write(line("event_msg", own) + line("event_msg", other))
+    restorer.after_restore(ROOT, "/elsewhere")

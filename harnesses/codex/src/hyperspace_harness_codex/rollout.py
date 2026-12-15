@@ -150,6 +150,21 @@ def history_base(meta: dict[str, Any]) -> str | None:
     return None
 
 
+def settings_cwd(record: dict[str, Any], thread: object) -> str | None:
+    """The directory of a `thread_settings_applied` event of `thread`, which
+    a resume with a different directory writes (X-31). Codex ignores such an
+    event of a different thread, which a copy of a rollout can hold."""
+    if record.get("type") != "event_msg":
+        return None
+    body = payload(record)
+    if body.get("type") != "thread_settings_applied" or body.get("thread_id") != thread:
+        return None
+    settings = body.get("thread_settings")
+    if not isinstance(settings, dict):
+        return None
+    return _text(cast(dict[str, Any], settings).get("cwd"))
+
+
 def _message_text(content: object) -> str:
     if not isinstance(content, list):
         return ""

@@ -143,7 +143,12 @@ class CodexFiles:
                 body.get("cwd"), str
             ):
                 meta["cwd"] = body["cwd"]
+            moved = rollout.settings_cwd(record, meta.get("_thread"))
+            if moved is not None:
+                meta["cwd"] = moved
             if kind == "session_meta":
+                if isinstance(body.get("id"), str):
+                    meta.setdefault("_thread", body["id"])
                 if isinstance(body.get("cli_version"), str):
                     meta["harness_version"] = body["cli_version"]
                 parent = rollout.parent(body)
@@ -212,8 +217,12 @@ class CodexFiles:
 
     def is_stub(self, session: LocalSession) -> bool:
         """True for a log with no `response_item` yet, for example a thread
-        that got no message."""
+        that got no message. A log with a `history_base` is not a stub: its
+        conversation is in its base (X-28, X-29)."""
         path = session.transcript
+        meta = self.first_meta(path)
+        if meta is not None and rollout.history_base(meta) is not None:
+            return False
         try:
             if path.name.endswith(rollout.ZST):
                 lines = rollout.read(path).splitlines()

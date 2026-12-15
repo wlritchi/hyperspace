@@ -169,6 +169,10 @@ class CodexRestorer(codex_files.CodexFiles):
 
     @staticmethod
     def is_stub_data(data: bytes) -> bool:
+        """See `is_stub`."""
+        meta = rollout.first_meta(data)
+        if meta is not None and rollout.history_base(meta) is not None:
+            return False
         return not any(r.get("type") == "response_item" for r in rollout.records(data))
 
     def prepare_restore(
