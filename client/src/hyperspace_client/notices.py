@@ -16,7 +16,7 @@ from hyperspace_client import status
 from hyperspace_client.api import ApiError
 from hyperspace_client.harness_api import Adapter, LocalSession, Restorer
 from hyperspace_client.state import LEASE_FIELDS, SessionRecord, State
-from hyperspace_client.sync import Context, _matching_prefix
+from hyperspace_client.sync import Context, Source, _matching_prefix
 
 log = logging.getLogger("hyperspace")
 
@@ -199,8 +199,9 @@ def _fully_synced(ctx: Context, adapter: Adapter, session: LocalSession) -> bool
                     cursor.rel_path,
                 ) != (session.harness, session.session_id, f.rel_path):
                     return False
-                end, _ = _matching_prefix(f.path, cursor.segments)
-                if end != cursor.length or end != before.st_size:
+                src = Source.of(adapter, f)
+                end, _ = _matching_prefix(src, cursor.segments)
+                if end != cursor.length or end != src.size(before):
                     return False
             else:
                 known = state.blob(

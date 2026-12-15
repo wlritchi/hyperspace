@@ -11,14 +11,15 @@ at the end of the last segment that still matches.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 from hyperspace_client import projects, status
 from hyperspace_client.api import Api, ApiError, AppendConflict
@@ -68,10 +69,42 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _read(path: Path, start: int, end: int | None = None) -> bytes:
-    with open(path, "rb") as f:
-        f.seek(start)
-        return f.read() if end is None else f.read(end - start)
+class Source:
+    """The bytes of a session file: the file on disk, or the bytes that
+    `Adapter.read` gives for it, for example from a compressed file. The
+    source asks the adapter once, at the first read."""
+
+    def __init__(
+        self, path: Path, read: Callable[[], bytes | None] = lambda: None
+    ) -> None:
+        self.path = path
+        self._read = read
+        self._data: bytes | None = None
+        self._asked = False
+
+    @classmethod
+    def of(cls, adapter: Adapter, file: LocalFile) -> Source:
+        return cls(file.path, lambda: adapter.read(file))
+
+    def _whole(self) -> bytes | None:
+        if not self._asked:
+            self._data = self._read()
+            self._asked = True
+        return self._data
+
+    def size(self, st: os.stat_result) -> int:
+        """The number of bytes, for a file on disk whose stat is `st`."""
+        data = self._whole()
+        return st.st_size if data is None else len(data)
+
+    def open(self) -> BinaryIO:
+        data = self._whole()
+        return open(self.path, "rb") if data is None else io.BytesIO(data)
+
+    def read(self, start: int, end: int | None = None) -> bytes:
+        with self.open() as f:
+            f.seek(start)
+            return f.read() if end is None else f.read(end - start)
 
 
 def _chunk_size(data: bytes, size: int, limit: int) -> int:
@@ -89,11 +122,11 @@ def _chunk_size(data: bytes, size: int, limit: int) -> int:
     return cut + 1 if cut >= 0 else size
 
 
-def _record_start(path: Path, offset: int) -> int:
+def _record_start(src: Source, offset: int) -> int:
     """The offset where the record that holds byte `offset` starts: just
     after the last newline before `offset`, or 0."""
     pos = offset
-    with open(path, "rb") as f:
+    with src.open() as f:
         while pos > 0:
             start = max(0, pos - CHUNK)
             f.seek(start)
@@ -105,10 +138,10 @@ def _record_start(path: Path, offset: int) -> int:
 
 
 def _records_ending(
-    path: Path, record: int, offset: int, piece: bytes
+    src: Source, record: int, offset: int, piece: bytes
 ) -> tuple[bytes, int]:
     """The complete records that end in `piece`, which is at `offset` in
-    the file at `path`, and the start of the record after them. `record` is
+    `src`, and the start of the record after them. `record` is
     the start of the record that holds `offset`. It can be before `offset`,
     when an earlier piece holds the start of that record."""
     cut = piece.rfind(b"\n")
@@ -117,15 +150,15 @@ def _records_ending(
     stop = offset + cut + 1
     if record == offset:
         return piece[: cut + 1], stop
-    return _read(path, record, stop), stop
+    return src.read(record, stop), stop
 
 
-def _matching_prefix(path: Path, segments: list[Segment]) -> tuple[int, list[Segment]]:
+def _matching_prefix(src: Source, segments: list[Segment]) -> tuple[int, list[Segment]]:
     """The end of the longest run of uploaded segments, from offset 0, that
     the local file still holds. Return (end, the matching segments)."""
     kept: list[Segment] = []
     end = 0
-    with open(path, "rb") as f:
+    with src.open() as f:
         for seg in segments:
             if seg.offset != end:
                 break
@@ -152,11 +185,11 @@ def _mark_read(cursor: Cursor, st: os.stat_result) -> None:
     cursor.size, cursor.mtime_ns = st.st_size, st.st_mtime_ns
 
 
-def _last_segment_ok(path: Path, cursor: Cursor) -> bool:
+def _last_segment_ok(src: Source, cursor: Cursor) -> bool:
     if not cursor.segments:
         return True
     seg = cursor.segments[-1]
-    return _sha(_read(path, seg.offset, seg.offset + seg.length)) == seg.sha256
+    return _sha(src.read(seg.offset, seg.offset + seg.length)) == seg.sha256
 
 
 class Syncer:
@@ -176,6 +209,14 @@ class Syncer:
         self.workspace = workspace
         self.empty_rewrites = empty_rewrites
         self.result = SyncResult()
+        # The source of each log in this sync (see `sync_log`).
+        self._sources: dict[Path, Source] = {}
+
+    def _src(self, f: LocalFile) -> Source:
+        src = self._sources.get(f.path)
+        if src is None:
+            src = self._sources[f.path] = Source.of(self.ctx.adapter, f)
+        return src
 
     @property
     def _h(self) -> str:
@@ -226,7 +267,7 @@ class Syncer:
         while common < limit:
             end = min(common + CHUNK, limit)
             remote = self.ctx.api.read_log(self._h, self._sid, generation, common, end)
-            local = _read(f.path, common, end)
+            local = self._src(f).read(common, end)
             if remote == local:
                 common = end
                 continue
@@ -270,7 +311,7 @@ class Syncer:
             self.result.diverged = True
         if cursor.length:
             cursor.segments = [
-                Segment(0, cursor.length, _sha(_read(f.path, 0, cursor.length)))
+                Segment(0, cursor.length, _sha(self._src(f).read(0, cursor.length)))
             ]
         return cursor
 
@@ -301,12 +342,12 @@ class Syncer:
             return cursor, False
         rewritten = (
             (st.st_dev, st.st_ino) != (cursor.dev, cursor.ino)
-            or st.st_size < cursor.length
-            or not _last_segment_ok(f.path, cursor)
+            or self._src(f).size(st) < cursor.length
+            or not _last_segment_ok(self._src(f), cursor)
         )
         if not rewritten:
             return cursor, False
-        end, kept = _matching_prefix(f.path, cursor.segments)
+        end, kept = _matching_prefix(self._src(f), cursor.segments)
         continued = self._continue_active(f, st, cursor, end == cursor.length)
         if continued is not None:
             return continued, False
@@ -337,7 +378,8 @@ class Syncer:
             if not intact:
                 return None
             start = cursor.length
-        if length > st.st_size or self._common_end(f, active, start, length) != length:
+        size = self._src(f).size(st)
+        if length > size or self._common_end(f, active, start, length) != length:
             return None
         log.info("%s changed on disk, but continues the active branch", f.path)
         new = self._new_cursor(f, active, st)
@@ -345,7 +387,7 @@ class Syncer:
         new.segments = list(cursor.segments) if start else []
         if length > start:
             new.segments.append(
-                Segment(start, length - start, _sha(_read(f.path, start, length)))
+                Segment(start, length - start, _sha(self._src(f).read(start, length)))
             )
         return new
 
@@ -368,11 +410,12 @@ class Syncer:
             st = f.path.stat()
         except FileNotFoundError:
             return metadata
+        src = self._sources[f.path] = Source.of(self.ctx.adapter, f)
         cursor, rewritten = self._prepare_cursor(f, st)
         if cursor is not None and not rewritten and _unchanged(cursor, st):
             return metadata
         start = cursor.length if cursor is not None else 0
-        pending = _read(f.path, start)
+        pending = src.read(start)
         end = start + self.ctx.adapter.commit_boundary(f.rel_path, pending)
         if end <= start:
             if (
@@ -410,7 +453,7 @@ class Syncer:
             if cursor.length:
                 # Bytes that the server had before: they count for metadata.
                 metadata = self.ctx.adapter.update_metadata(
-                    metadata, f.rel_path, _read(f.path, 0, cursor.length)
+                    metadata, f.rel_path, src.read(0, cursor.length)
                 )
         # Each record goes with the append that holds its end. That append
         # carries the activity of the record, and the metadata includes the
@@ -418,19 +461,19 @@ class Syncer:
         # request goes up in pieces, and two hosts can fork between two
         # pieces of a record. The last piece is after such a fork, so each
         # branch keeps the activity of the record that it does not share.
-        record = _record_start(f.path, cursor.length)
+        record = _record_start(src, cursor.length)
         while cursor.length < end:
             before = cursor.length
-            data = _read(f.path, before, min(end, before + RECORD_MAX))
+            data = src.read(before, min(end, before + RECORD_MAX))
             piece = data[: _chunk_size(data, CHUNK, RECORD_MAX)]
-            records, _ = _records_ending(f.path, record, before, piece)
+            records, _ = _records_ending(src, record, before, piece)
             self._append(
                 f, cursor, piece, self.ctx.adapter.activity(f.rel_path, records)
             )
             if cursor.length > before:
                 if cursor.length != before + len(piece):
-                    piece = _read(f.path, before, cursor.length)
-                records, record = _records_ending(f.path, record, before, piece)
+                    piece = src.read(before, cursor.length)
+                records, record = _records_ending(src, record, before, piece)
                 metadata = self.ctx.adapter.update_metadata(
                     metadata, f.rel_path, records
                 )
@@ -497,8 +540,9 @@ class Syncer:
         cursor did not save), move the cursor to `length` and return True."""
         if length <= cursor.length:
             return False
+        src = self._src(f)
         try:
-            local_size = f.path.stat().st_size
+            local_size = src.size(f.path.stat())
         except FileNotFoundError:
             return False
         if length > local_size:
@@ -510,7 +554,7 @@ class Syncer:
             remote = self.ctx.api.read_log(
                 self._h, self._sid, cursor.generation, offset, end
             )
-            local = _read(f.path, offset, end)
+            local = src.read(offset, end)
             if remote != local:
                 return False
             digest.update(local)

@@ -1094,6 +1094,9 @@ class ClaudeCode:
 
     # --- Content ---------------------------------------------------------------
 
+    def read(self, file: LocalFile) -> bytes | None:
+        return None
+
     def commit_boundary(self, rel_path: str, data: bytes) -> int:
         if rel_path.endswith(".jsonl"):
             return data.rfind(b"\n") + 1

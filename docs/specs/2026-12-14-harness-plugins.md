@@ -185,15 +185,16 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 3
+### Interface version 4
 
-Version 3 is the interface of phase 3 (see "Phases"). In version 2, the
+Version 4 is the interface of phase 4 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
 events of "Hook events", and the core does the work of each event. In version
-3 the core also does the tick of the launcher, and a driver gives the
-primitives of "Drivers". The other parts wrap the code of the built-in
-harnesses, so that the phases change no behavior. Version 3 is different from
-the sections below in these points:
+3, the interface of phase 3, the core also does the tick of the launcher, and
+a driver gives the primitives of "Drivers". Version 4 adds `read` to the
+adapter, for the compressed rollouts of Codex. The other parts wrap the code
+of the built-in harnesses, so that the phases change no behavior. Version 4 is
+different from the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -209,19 +210,17 @@ the sections below in these points:
   Claude Code has no `integration` part: the user installs its plugin.
 - `attach_words`, an attribute of the `Harness` object, gives the words of
   `attach` for the harness (see "Drivers").
-- The adapter (`files`) has two more methods.
-  `sync_workspace(session_id, recorded)` gives the workspace of a session if
-  the harness keeps it (agy), else None, and then the rule of the main spec
-  applies. `excerpt(log)` gives the end of the last reply of the agent, for
-  the status write at the end of a turn.
+- The adapter (`files`) has three more methods. `read(file)` gives the bytes
+  of a session file, or None if they are the bytes of the file on disk (see
+  "Changes to the adapter"). `sync_workspace(session_id, recorded)` gives the
+  workspace of a session if the harness keeps it (agy), else None, and then
+  the rule of the main spec applies. `excerpt(log)` gives the end of the last
+  reply of the agent, for the status write at the end of a turn.
 - The restorer has `stub_reason`, the text of a stub refusal, and
   `source_tool_results(config_dir, workspace, session_id)`, the directory of
   the tool results that the arrival notice names.
 - `hooks` has `translate`, `render`, `extra` and `start_notice`, and two
-  attributes, `resume_event` and `sync_cwd` (see "Hook events"). Two points
-  wait for the Codex plugin: `hyperspace hook` has no `<event>` argument (the
-  payloads of Claude Code and agy name the event), and the core does not apply
-  the wake prefix to `by_user` (see the plan).
+  attributes, `resume_event` and `sync_cwd` (see "Hook events").
 - `driver` gives `config_dir`, `unavailable()`, `direct_unavailable()` (why a
   direct launch cannot start on this host), `make(ctx, options)`, which makes
   a driver with the primitives of "Drivers", and
@@ -232,9 +231,9 @@ the sections below in these points:
 - `integration` has `install(client, force)`, which gives a message for the
   user, and `check(client)` (see "Integration").
 - `tail` has `log`, `prompts(data)` and `format_tail(data, turns)`.
-- `sync` is in version 3 only. `before_sweep(ctx)` links the child sessions of
-  Claude Code, which `parent` replaces. `after_sync(ctx, session)` ends a
-  session that continued in a background job of Claude Code.
+- `sync` has `before_sweep(ctx)`, which links the child sessions of Claude
+  Code (see "Changes to the adapter"), and `after_sync(ctx, session)`, which
+  ends a session that continued in a background job of Claude Code.
 - `backfill` gives `select` and `run` of `hyperspace backfill-status`. Only
   Claude Code has it.
 
@@ -263,14 +262,15 @@ for each command.
 
 ### Changes to the adapter
 
-- `read(file: LocalFile) -> bytes`. The bytes of a session file. The default
-  reads `file.path`. A plugin uses it when the file on disk is not the bytes
-  of the log, for example a compressed file (X-2). The sync reads files only
-  with this method.
-- `parent(session: LocalSession) -> str | None`. The id of the parent session,
-  for a child session. This replaces the Claude Code code in `children.py`;
-  the classification of children that only Claude Code has (security-review
-  prompts) moves into its plugin.
+- `read(file: LocalFile) -> bytes | None`. The bytes of a session file, if the
+  file on disk is not the bytes of the log, for example a compressed file
+  (X-2). None: the sync reads the file on disk in parts, as before. The sync
+  asks once for each sync of a file, and only if the file changed.
+- The parent of a child session is the metadata `links.parent`, as before. An
+  adapter that finds the parent in the session's own files sets it in
+  `update_metadata` (Codex). Claude Code finds the parent of a review from the
+  edits of other sessions, so it keeps this work in `sync.before_sweep`. The
+  user selected this on 2026-12-14, in place of a method `parent`.
 - `depends_on(metadata) -> list[SessionRef]`. Other sessions whose files a
   restore of this session also needs, for example the parent of a Codex fork
   (X-4). The restore restores them first, if the host has no copy. Default:

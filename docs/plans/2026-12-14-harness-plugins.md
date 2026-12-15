@@ -154,8 +154,8 @@ What phase 2 did, in addition to the steps above:
 
 What phase 3 did, in addition to the steps above:
 
-- The interface is version 3 of "Interface version 3" in the spec.
-  `harness_api.API_VERSION` is 3.
+- The interface is version 3 (see "Interface version 4" in the spec, which
+  also says what version 3 has). `harness_api.API_VERSION` is 3.
 - The user selected one shared form of the core tick on 2026-12-14 (see
   "Drivers" in the spec). It changes these details: the agy settle runs after
   the heartbeat; the idle stop and the plugin check of agy run before the

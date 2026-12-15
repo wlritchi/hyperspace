@@ -126,6 +126,9 @@ class FakeFiles:
     def files(self, session: LocalSession, metadata: dict[str, Any]) -> list[LocalFile]:
         return [LocalFile(LOG, "log", session.transcript)]
 
+    def read(self, file: LocalFile) -> bytes | None:
+        return None
+
     def commit_boundary(self, rel_path: str, data: bytes) -> int:
         return data.rfind(b"\n") + 1
 

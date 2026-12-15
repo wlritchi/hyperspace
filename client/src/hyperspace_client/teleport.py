@@ -38,7 +38,7 @@ from hyperspace_client.harness_api import (
     aside_path,
 )
 from hyperspace_client.state import Cursor, Segment, SessionRecord, State
-from hyperspace_client.sync import CHUNK, Context, Syncer
+from hyperspace_client.sync import CHUNK, Context, Source, Syncer
 from hyperspace_protocol import (
     CAP_RESTORE_PRECONDITION,
     BlobManifest,
@@ -201,7 +201,7 @@ def back_up(
         for f in adapter.files(session, metadata):
             if not f.path.exists():
                 continue
-            data = f.path.read_bytes()
+            data = Source.of(adapter, f).read(0)
             cursor = ctx.state.cursor(f.path, ctx.api.cache_identity)
             if f.kind == "log" or cursor is not None:
                 if (cursor is None and data) or (

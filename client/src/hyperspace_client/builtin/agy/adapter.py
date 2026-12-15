@@ -524,6 +524,9 @@ class Agy:
         rel = "/".join(encode_segment(p) for p in path.relative_to(brain).parts)
         return LocalFile(f"{BRAIN}/{rel}", "blob", path)
 
+    def read(self, file: LocalFile) -> bytes | None:
+        return None
+
     def commit_boundary(self, rel_path: str, data: bytes) -> int:
         return data.rfind(b"\n") + 1
 

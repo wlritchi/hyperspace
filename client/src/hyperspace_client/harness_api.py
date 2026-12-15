@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 3 of the interface (`API_VERSION`). The `hooks` part
+This is version 4 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -62,7 +62,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 3
+API_VERSION = 4
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -114,6 +114,12 @@ class Adapter(Protocol):
 
     def files(self, session: LocalSession, metadata: dict[str, Any]) -> list[LocalFile]:
         """The local files of a session, with their session file paths."""
+        ...
+
+    def read(self, file: LocalFile) -> bytes | None:
+        """The bytes of a session file, if they are not the bytes of the
+        file on disk, for example for a compressed file. None: the sync
+        reads the file on disk, in parts."""
         ...
 
     def commit_boundary(self, rel_path: str, data: bytes) -> int:

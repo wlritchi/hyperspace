@@ -34,6 +34,7 @@ from hyperspace_client.sync import (
     CHUNK,
     RECORD_MAX,
     Context,
+    Source,
     Syncer,
     _chunk_size,
     _record_start,
@@ -529,15 +530,15 @@ def test_chunk_size_and_records(tmp_path: Path) -> None:
     assert RECORD_MAX < MAX_BODY
     path = tmp_path / "log"
     path.write_bytes(data)
-    assert _record_start(path, 0) == 0
-    assert _record_start(path, 3) == 3
-    assert _record_start(path, 5) == 3
+    assert _record_start(Source(path), 0) == 0
+    assert _record_start(Source(path), 3) == 3
+    assert _record_start(Source(path), 5) == 3
     # A piece holds the records that end in it, also when an earlier piece
     # holds their start.
-    assert _records_ending(path, 0, 0, data[:5]) == (b"ab\n", 3)
-    assert _records_ending(path, 3, 5, data[5:9]) == (b"cdef\n", 8)
+    assert _records_ending(Source(path), 0, 0, data[:5]) == (b"ab\n", 3)
+    assert _records_ending(Source(path), 3, 5, data[5:9]) == (b"cdef\n", 8)
     # A piece without the end of a record holds no record.
-    assert _records_ending(path, 3, 4, data[4:6]) == (b"", 3)
+    assert _records_ending(Source(path), 3, 4, data[4:6]) == (b"", 3)
 
 
 def test_side_files(server: Server, fake: FakeClaude, tmp_path: Path) -> None:
