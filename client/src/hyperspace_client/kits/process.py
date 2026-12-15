@@ -8,23 +8,26 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
-def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment for a harness process that this client starts."""
+def session_vars() -> tuple[str, ...]:
+    """The variables that a harness process must not get from this client:
+    the session variables of all registered harnesses, and the launch
+    marker."""
     # A local import: the registry imports `harness_api`, which imports
     # this module.
     from hyperspace_client import registry
 
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k
-        not in (
-            *registry.session_vars(),
-            "HYPERSPACE_LAUNCH",
-            "HYPERSPACE_LAUNCH_PARENT",
-            "HYPERSPACE_LAUNCH_ORIGIN",
-        )
-    }
+    return (
+        *registry.session_vars(),
+        "HYPERSPACE_LAUNCH",
+        "HYPERSPACE_LAUNCH_PARENT",
+        "HYPERSPACE_LAUNCH_ORIGIN",
+    )
+
+
+def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment for a harness process that this client starts."""
+    dropped = session_vars()
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
     env.update(extra or {})
     return env
 

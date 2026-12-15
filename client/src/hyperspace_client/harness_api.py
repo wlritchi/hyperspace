@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 4 of the interface (`API_VERSION`). The `hooks` part
+This is version 5 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -27,7 +27,12 @@ from urllib.parse import quote, unquote
 from hyperspace_client.kits.locks import holders, parse_locks
 from hyperspace_client.kits.plugin_dir import cli_path
 from hyperspace_client.kits.plugin_dir import version as plugin_version
-from hyperspace_client.kits.process import child_env, process_start, started_at
+from hyperspace_client.kits.process import (
+    child_env,
+    process_start,
+    session_vars,
+    started_at,
+)
 from hyperspace_client.kits.tmux import (
     SOCKET,
     SOCKET_ENV,
@@ -60,13 +65,14 @@ __all__ = [
     "parse_locks",
     "plugin_version",
     "process_start",
+    "session_vars",
     "started_at",
     "tmux_config",
 ]
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 4
+API_VERSION = 5
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -675,7 +681,10 @@ class Started:
 class NewStart:
     """The result of `Driver.start_new`: the new process, else the reason of
     the failure. `session` is the new session, if the harness made it before
-    its first message."""
+    its first message. The project that the user selected goes to
+    `session`, else to the first session of the process `live.pid`. With
+    neither, it goes to the session that `Driver.settle` gives: the attach
+    command itself starts the process, so the driver knows no pid."""
 
     live: Live | None = None
     session: str | None = None
@@ -860,6 +869,17 @@ class Driver(Protocol):
         got no message. With None, settle the old processes of `start_new`
         that an attach did not settle."""
         ...
+
+
+def start_refusal(driver: Driver, workspace: str, prompt: str | None) -> str | None:
+    """Why `driver` cannot start a session in `workspace` with the first
+    message `prompt` now, or None: the rules of the core tick for a launch
+    (launches on, the workspace, the process cap). With `prompt` None, the
+    session gets no first message, as for `attach --new`."""
+    # A local import: `drivers` imports this module.
+    from hyperspace_client.drivers import Ticker
+
+    return Ticker(driver).refusal(workspace, prompt)
 
 
 class DriverPart(Protocol):
