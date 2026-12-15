@@ -303,7 +303,7 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 7
+### Interface version 8
 
 Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
@@ -314,9 +314,11 @@ adapter, for the compressed rollouts of Codex. Version 5 adds two kits for the
 Codex driver, and a rule for the project of `attach --new`. Version 6 changes
 the restorer and the adapter for the Codex restore and fork (see "Changes to
 the adapter" and "Changes to the restorer"). Version 7 adds `other_copies` to
-the restorer, for an older copy of a Codex thread at its own place. The other
-parts wrap the code of the built-in harnesses, so that the phases change no
-behavior. Version 7 is different from the sections below in these points:
+the restorer, for an older copy of a Codex thread at its own place. Version 8
+adds the kits `locks_unavailable` and `ancestors`, and `holders` gets `pids`,
+so that the agy and Codex drivers run on macOS. The other parts wrap the code
+of the built-in harnesses, so that the phases change no behavior. Version 8 is
+different from the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -373,6 +375,13 @@ behavior. Version 7 is different from the sections below in these points:
   process cap), for `start_new` of a driver. A plugin cannot import the core
   tick. It also has `session_vars()`: the variables that a harness process
   must not get (the session variables of all plugins, and the launch marker).
+- The lock and process kits work on Linux and macOS.
+  `holders(directory, suffix, locks, pids)` gives the files whose lock each
+  pid holds; with `pids`, only these processes count.
+  `locks_unavailable(locks)` gives why `holders` cannot work on this host, or
+  None. `ancestors(pid)` gives the parent pids of a process, nearest first.
+  `process_start` and `started_at` read `ps` on macOS. See "macOS" in the agy
+  sessions spec.
 - `start_new` can give a `NewStart` with a `live` that has no pid and no
   session, if the attach command itself starts the process (Codex). Then
   `attach` gives the project that the user selected to the session of
@@ -885,24 +894,26 @@ atomic rename, and it keeps all other content, comments and the file mode.
 
 The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
 
-- `unavailable`: `codex` is not on the `PATH`, or `/proc/locks` does not
-  exist.
+- `unavailable`: `codex` is not on the `PATH`, or the kit
+  `locks_unavailable()` gives a reason: no `/proc/locks` (on macOS, no
+  `lsof`).
 - `config_dir` is `$CODEX_HOME`.
 - **The daemon.** Before an RPC, and before an attach, the driver runs
   `codex app-server daemon start` with the child environment of the launcher,
   so that the daemon does not get the variables of a session (X-8). If a
-  daemon already runs (X-24), the driver reads `/proc/<pid>/environ` of the
-  daemon. If it has the variables of `session_vars()`, the driver logs a
-  warning once: the agent's commands in that daemon get them.
-  `current_session` still selects Codex (its result is direct).
+  daemon already runs (X-24), the driver reads the environment of the daemon:
+  `/proc/<pid>/environ`, or on macOS the `KERN_PROCARGS2` sysctl. If it has
+  the variables of `session_vars()`, the driver logs a warning once: the
+  agent's commands in that daemon get them. `current_session` still selects
+  Codex (its result is direct).
 - **The RPC client.** On the daemon socket, the client name is
   `codex_app_server_daemon`, so that Hyperspace does not set the originator of
   the user's threads (X-25). The user selected this on 2026-12-15.
-- `live`: the threads whose writer lock a process holds in `/proc/locks`
-  (X-11), with the kit of agy. A thread of the daemon is managed, and the
-  label for attach is `loaded`. A thread of a different process, for example a
-  TUI with `--no-daemon`, runs in a terminal of the user, and attach does not
-  connect to it.
+- `live`: the threads whose writer lock a process holds (X-11), with the kit
+  `holders` of agy (on macOS, see "macOS" in the agy sessions spec). A thread
+  of the daemon is managed, and the label for attach is `loaded`. A thread of
+  a different process, for example a TUI with `--no-daemon`, runs in a
+  terminal of the user, and attach does not connect to it.
 - `processes`: the number of loaded threads, because one daemon runs all of
   them. The user selected this on 2026-12-15.
 - `resume(sid, prompt, workspace)`: RPC
@@ -928,7 +939,7 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   start (X-23), the workspace as its `cwd`, no parent, and no launch link. If
   there is none, the TUI got no message: Codex wrote no rollout, and the
   daemon unloads the thread (X-12). `attach` gives the project to the new
-  thread (see "Interface version 7"). The user selected this on 2026-12-15.
+  thread (see "Interface version 8"). The user selected this on 2026-12-15.
 - `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
   `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the
   settings is not the home of the environment, the command starts with

@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 7 of the interface (`API_VERSION`). The `hooks` part
+This is version 8 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -25,9 +25,11 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import quote, unquote
 
 from hyperspace_client.kits.locks import holders, parse_locks
+from hyperspace_client.kits.locks import unavailable as locks_unavailable
 from hyperspace_client.kits.plugin_dir import cli_path
 from hyperspace_client.kits.plugin_dir import version as plugin_version
 from hyperspace_client.kits.process import (
+    ancestors,
     child_env,
     process_start,
     session_vars,
@@ -59,9 +61,11 @@ __all__ = [
     "Pane",
     "Tmux",
     "TmuxError",
+    "ancestors",
     "child_env",
     "cli_path",
     "holders",
+    "locks_unavailable",
     "parse_locks",
     "plugin_version",
     "process_start",
@@ -72,7 +76,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 7
+API_VERSION = 8
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves

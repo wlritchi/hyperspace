@@ -16,7 +16,7 @@ import re
 import sqlite3
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -249,10 +249,11 @@ class Agy:
 
     # --- Liveness (G-4) ------------------------------------------------------------
 
-    def holders(self) -> dict[int, set[str]]:
-        """The conversations whose presence lock each pid holds."""
+    def holders(self, pids: Collection[int] | None = None) -> dict[int, set[str]]:
+        """The conversations whose presence lock each pid holds. With
+        `pids`, only these processes count."""
         try:
-            return holders(self.presence_dir, locks=self.locks)
+            return holders(self.presence_dir, locks=self.locks, pids=pids)
         except OSError as exc:
             log.warning("agy: %s: %s", self.locks, exc)
             return {}

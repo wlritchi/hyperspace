@@ -195,9 +195,12 @@ uses `CLAUDE_CODE_SESSION_ID` or `CLAUDE_JOB_DIR` in an agy hook: a tmux
 server can give agy these variables of a different session (P-5).
 
 **The agy process.** The CLI is not a child of agy: agy runs the hook script
-in a shell, and the script runs the CLI. On Linux, the agy process is the
+in a shell, and the script runs the CLI. The agy process is the nearest
 ancestor of the CLI that holds the presence lock of the conversation (G-4).
-The driver sees the same pid. Off Linux, the CLI takes its parent.
+The driver sees the same pid. If no ancestor holds it, the CLI takes its
+parent. The CLI reads the locks of its ancestors only: on macOS, `lsof` then
+reads the files of these processes, not of all processes (see "macOS" in the
+agy sessions spec).
 
 ## Hook actions
 

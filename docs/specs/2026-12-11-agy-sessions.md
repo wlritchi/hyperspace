@@ -187,10 +187,10 @@ behavior does not change.
 
 ### Availability
 
-| Driver        | Needs                                                    |
-| ------------- | -------------------------------------------------------- |
-| `claude-code` | `claude` on the `PATH` (today's behavior)                |
-| `agy`         | `agy` and `tmux` on the `PATH`, and a `/proc/locks` file |
+| Driver        | Needs                                                                       |
+| ------------- | --------------------------------------------------------------------------- |
+| `claude-code` | `claude` on the `PATH` (today's behavior)                                   |
+| `agy`         | `agy` and `tmux` on the `PATH`, and a `/proc/locks` file (on macOS, `lsof`) |
 
 The launcher checks the needs at its start and every 10 minutes. A driver that
 is not available sends no heartbeat, and the launcher logs this once. When it
@@ -329,12 +329,48 @@ has no `ANTIGRAVITY_CONVERSATION_ID`, also for Claude Code.
 A conversation is live on this host if a process holds the `flock` on its
 presence file (G-4). The driver reads `/proc/locks`, and finds the presence
 files by inode only (G-13). It never takes the lock itself, because a lock
-test can make a start of agy fail at the same time.
+test can make a start of agy fail at the same time. For macOS, see "macOS".
 
 For each live conversation, the driver also records if its pid is a pane pid
 of the Hyperspace tmux server (a managed process) or not (a process in a
 terminal of the user). The heartbeat of the driver's source gives all live
 conversations.
+
+### macOS
+
+macOS has no `/proc`. The kits of the harness API (`holders`, `ancestors`,
+`process_start` and `started_at`) use `/proc` if it exists, and else these
+sources. The Codex driver uses the same kits.
+
+| Fact                        | Linux                          | macOS                                   |
+| --------------------------- | ------------------------------ | --------------------------------------- |
+| The pids that hold a lock   | `/proc/locks`                  | `fcntl(F_GETLK)` and `lsof -F pi`       |
+| The start time of a process | field 22 of `/proc/<pid>/stat` | `ps -o lstart= -p <pid>`, C locale, UTC |
+| The ancestors of a process  | `/proc/<pid>/stat`             | one `ps -A -o pid= -o ppid=`            |
+
+**The lock holders.** macOS does not tell which process holds an `flock`:
+`F_GETLK` finds the lock, but gives -1 as its owner. (A POSIX lock gives its
+owner, and that pid holds the lock.) So for each file with a lock whose owner
+is not known, each process that has the file open (`lsof`, matched by inode)
+holds the lock. `F_GETLK` only asks, so it cannot stop agy from taking the
+lock. agy 1.5.30 keeps no presence file open when a different process holds
+its lock (subspace agy plugin spec), so a second agy process does not count. A
+process that inherits the open file from the holder counts as a holder too.
+
+**Fail closed.** If `lsof` fails, `holders` raises `OSError`, as when
+`/proc/locks` cannot be read: the driver logs it and sees no live
+conversation. `lsof` exit status 1 is not a failure: `lsof` gives it when a
+file that it was asked about is not open.
+
+**Cost.** `lsof` reads the open files of all processes. The driver runs it
+only when a lock file has a lock, once for each `holders` call. A hook gives
+the pids of its ancestors, and `lsof -p` then reads only their files.
+
+**Not tested on a Mac.** The code was written and unit-tested on Linux, with a
+fake `ps`, a fake `lsof` and a fake lock probe. The `lsof` parsing was also
+checked against a real `lsof` on Linux, and the Linux `F_GETLK` with a real
+POSIX lock. Not verified: the `F_GETLK` result for an `flock` on macOS, the
+`ps` output on macOS, and the locks of agy and Codex on macOS.
 
 ### Resume for a wake
 
@@ -493,8 +529,9 @@ Points that subspace must know:
 ## Tests
 
 - Unit: the agy adapter on fixture logs (metadata, activity, tail, a partial
-  last line); `/proc/locks` parsing with fixture text; the availability check;
-  the `harnesses` field and the wake and launch verdicts on the server.
+  last line); `/proc/locks` parsing with fixture text; the macOS lock holders
+  with a fake `lsof` and lock probe; the availability check; the `harnesses`
+  field and the wake and launch verdicts on the server.
 - End to end, with a real tmux on a test socket and a fake `agy` script that
   takes the `flock` of a presence file in a temporary `<data>` and writes a
   log: resume for a wake, launch with the id from the lock, the refusal when a

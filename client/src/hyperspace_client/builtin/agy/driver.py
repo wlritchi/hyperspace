@@ -3,8 +3,8 @@
 See "The agy driver" in the agy sessions spec. agy has no background mode,
 so the driver runs each agy process in a tmux session of its own tmux server
 (`tmux -L hyperspace`). A conversation is live on this host while a process
-holds the `flock` of its presence file (G-4). The driver reads the locks in
-`/proc/locks` and never takes a lock itself.
+holds the `flock` of its presence file (G-4). The driver reads the locks with
+the kit of `holders` and never takes a lock itself.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from hyperspace_client.harness_api import (
     Started,
     Tmux,
     TmuxError,
+    locks_unavailable,
     process_start,
     started_at,
 )
@@ -99,9 +100,7 @@ def unavailable(
     missing = [name for name in (agy, tmux) if shutil.which(name) is None]
     if missing:
         return f"{' and '.join(missing)} not on the PATH"
-    if not locks.is_file():
-        return f"no {locks}"
-    return None
+    return locks_unavailable(locks)
 
 
 def session_name(sid: str) -> str:

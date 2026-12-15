@@ -44,6 +44,7 @@ from hyperspace_client.harness_api import (
     HookKit,
     LocalSession,
     Reply,
+    ancestors,
     process_start,
 )
 from hyperspace_client.state import State
@@ -105,28 +106,14 @@ def _session(payload: dict[str, Any]) -> tuple[Agy, LocalSession] | None:
     return adapter, session
 
 
-def _parent(pid: int) -> int | None:
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        return int(stat[stat.rfind(")") + 2 :].split()[1])
-    except (OSError, ValueError, IndexError):
-        return None
-
-
 def agy_process(adapter: Agy, session_id: str) -> int:
     """The pid of the agy process of the hook. agy is an ancestor, but not
     always the parent: a shell runs the hook script, and the script runs the
-    CLI. On Linux, it is the ancestor that holds the presence lock of the
+    CLI. It is the nearest ancestor that holds the presence lock of the
     conversation (G-4), as the driver sees it. Else the parent."""
-    holders = {pid for pid, held in adapter.holders().items() if session_id in held}
-    pid: int | None = os.getppid()
-    seen: set[int] = set()
-    while holders and pid is not None and pid > 1 and pid not in seen:
-        if pid in holders:
-            return pid
-        seen.add(pid)
-        pid = _parent(pid)
-    return os.getppid()
+    chain = ancestors(os.getpid())
+    held = adapter.holders(pids=chain)
+    return next((pid for pid in chain if session_id in held.get(pid, ())), os.getppid())
 
 
 def event_of(

@@ -15,11 +15,13 @@ finds the new thread when the attach ends.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from collections import deque
@@ -41,6 +43,7 @@ from hyperspace_client.harness_api import (
     Started,
     child_env,
     holders,
+    locks_unavailable,
     session_vars,
     start_refusal,
 )
@@ -118,6 +121,80 @@ def check_args(value: object, name: str = "args") -> list[str]:
         ):
             raise ConfigError(f"{name} cannot contain {arg}")
     return args
+
+
+# The sysctl names of macOS (<sys/sysctl.h>): CTL_KERN, KERN_ARGMAX and
+# KERN_PROCARGS2.
+_CTL_KERN = 1
+_KERN_ARGMAX = 8
+_KERN_PROCARGS2 = 49
+
+
+def process_environ(pid: int) -> list[bytes] | None:
+    """The environment of a process of the same user, as `NAME=value`
+    items, or None if it cannot be read. On Linux it comes from
+    /proc/<pid>/environ, and on macOS from the KERN_PROCARGS2 sysctl."""
+    if sys.platform == "darwin":
+        data = _procargs(pid)
+        return None if data is None else procargs_environ(data)
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    return [item for item in raw.split(b"\0") if item]
+
+
+def _procargs(pid: int) -> bytes | None:
+    """The KERN_PROCARGS2 data of a process (macOS), or None."""
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        sysctl = libc.sysctl
+    except (OSError, AttributeError):
+        return None
+    sysctl.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    sysctl.restype = ctypes.c_int
+    argmax = ctypes.c_int(0)
+    size = ctypes.c_size_t(ctypes.sizeof(argmax))
+    mib = (ctypes.c_int * 2)(_CTL_KERN, _KERN_ARGMAX)
+    if sysctl(mib, 2, ctypes.byref(argmax), ctypes.byref(size), None, 0) != 0:
+        return None
+    buffer = ctypes.create_string_buffer(argmax.value)
+    size = ctypes.c_size_t(argmax.value)
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
+    if sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
+        return None
+    return buffer.raw[: size.value]
+
+
+def procargs_environ(data: bytes) -> list[bytes] | None:
+    """The environment in KERN_PROCARGS2 data: the argument count (an int),
+    the executable path, NUL bytes, the arguments, then the environment. An
+    empty string ends the environment. None if the data is not complete."""
+    if len(data) < 4:
+        return None
+    argc = int.from_bytes(data[:4], sys.byteorder)
+    rest = data[4:]
+    end = rest.find(b"\0")
+    if end < 0:
+        return None
+    while end < len(rest) and rest[end] == 0:
+        end += 1
+    items = rest[end:].split(b"\0")
+    if len(items) <= argc:
+        return None
+    environ: list[bytes] = []
+    for item in items[argc:]:
+        if not item:
+            break
+        environ.append(item)
+    return environ
 
 
 def daemon_env(home: Path) -> dict[str, str]:
@@ -256,13 +333,10 @@ class CodexDriver:
         if pid is None or pid in self._checked:
             return
         self._checked.add(pid)
-        try:
-            raw = Path(f"/proc/{pid}/environ").read_bytes()
-        except OSError:
+        environ = process_environ(pid)
+        if environ is None:
             return
-        names = {
-            item.split(b"=", 1)[0].decode(errors="replace") for item in raw.split(b"\0")
-        }
+        names = {item.split(b"=", 1)[0].decode(errors="replace") for item in environ}
         found = sorted(names & set(session_vars()))
         if found:
             log.warning(
@@ -531,9 +605,7 @@ class DriverPart:
     def unavailable(self, locks: Path = LOCKS) -> str | None:
         if shutil.which(self.bin) is None:
             return f"{self.bin} not on the PATH"
-        if not locks.is_file():
-            return f"no {locks}"
-        return None
+        return locks_unavailable(locks)
 
     def direct_unavailable(self) -> str | None:
         return self.unavailable()
