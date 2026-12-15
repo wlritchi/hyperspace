@@ -20,6 +20,7 @@ import os
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -38,6 +39,7 @@ from hyperspace_client.harness_api import (
     RestoreRefused,
     aside_path,
 )
+from hyperspace_client.notices import local_dependents
 from hyperspace_client.state import Cursor, Segment, SessionRecord, State
 from hyperspace_client.sync import CHUNK, Context, Source, Syncer
 from hyperspace_protocol import (
@@ -259,6 +261,13 @@ def _send(
             holder = lease.get("host") or "no host"
             skipped.append(f"{sid} (lease {lease['state']}, {holder})")
     local = {sid: adapter.find_transcripts(sid) for sid in (session_id, *sends)}
+    for sid in local:
+        dependents = local_dependents(ctx, adapter, sid, skip=tuple(local))
+        if dependents:
+            raise TeleportError(
+                f"{', '.join(dependents)} on this host read the files of {sid}, "
+                "and cannot resume without them. Teleport them first."
+            )
     for sid, transcripts in local.items():
         back_up(ctx, adapter, sid, transcripts, "surrender")
     if any(adapter.is_running(sid) for sid in local):
@@ -442,19 +451,66 @@ def restore(
     force: bool = False,
     tool_results: bool = True,
     held_only: bool = False,
+    _seen: frozenset[str] = frozenset(),
 ) -> RestoreResult:
+    """Restore a session. First restore each session that it depends on
+    (`Adapter.depends_on`) and that has no local copy, in the same workspace.
+    `--steal` and `--force` apply only to `session_id`."""
     validate_session_id(session_id)
+    seen = _seen | {session_id}
     with ctx.state.try_lock(adapter.harness, session_id) as locked:
         if not locked:
             raise TeleportError("another sync or restore of this session is running")
         result = _restore(
-            ctx, adapter, session_id, workspace, steal, force, tool_results, held_only
+            ctx,
+            adapter,
+            session_id,
+            workspace,
+            steal,
+            force,
+            tool_results,
+            held_only,
+            lambda metadata: _restore_dependencies(
+                ctx, adapter, session_id, metadata, workspace, tool_results, seen
+            ),
         )
     if adapter.restores_children:
         _restore_children(
             ctx, adapter, result, steal, force, tool_results, held_only, {session_id}
         )
     return result
+
+
+def _restore_dependencies(
+    ctx: Context,
+    adapter: Restorer,
+    session_id: str,
+    metadata: dict[str, Any],
+    workspace: str,
+    tool_results: bool,
+    seen: frozenset[str],
+) -> None:
+    """Restore the sessions that `session_id` depends on and that have no
+    local copy. Raise `TeleportError` if one fails: the harness cannot resume
+    the session without it."""
+    for sid in adapter.depends_on(metadata):
+        if sid in seen:
+            continue
+        try:
+            validate_session_id(sid)
+        except ValueError:
+            raise TeleportError(f"{session_id} depends on a bad session id") from None
+        pending = ctx.state.get(f"restore_pending:{adapter.harness}:{sid}")
+        if adapter.find_transcripts(sid) and not pending:
+            continue
+        try:
+            restore(ctx, adapter, sid, workspace, tool_results=tool_results, _seen=seen)
+        except (TeleportError, ApiError) as exc:
+            raise TeleportError(
+                f"{session_id} reads the files of {sid}, which this host does "
+                f"not have, and the restore of {sid} failed: {exc}"
+            ) from None
+        log.info("%s: restored %s, which it depends on", session_id, sid)
 
 
 def _restore_children(
@@ -515,6 +571,7 @@ def _restore(
     force: bool,
     tool_results: bool,
     held_only: bool,
+    dependencies: Callable[[dict[str, Any]], None] | None = None,
 ) -> RestoreResult:
     harness = adapter.harness
     api = ctx.api
@@ -551,6 +608,8 @@ def _restore(
         if lease["state"] != "held" or lease.get("host") != ctx.host:
             raise TeleportError("this host does not hold the lease")
     _check_lease(manifest, ctx.host, steal)
+    if dependencies is not None:
+        dependencies(dict(manifest.get("metadata", {})))
 
     main = adapter.main_log([f["path"] for f in manifest["files"]])
     if main is None:

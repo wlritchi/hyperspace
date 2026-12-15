@@ -143,6 +143,11 @@ class FakeFiles:
             meta["record_count"] = int(meta.get("record_count", 0)) + 1
             if record.get("type") == "prompt" and "title" not in meta:
                 meta["title"] = str(record.get("text", ""))
+            # The harness reads the log of this session to resume the
+            # session of the log (see `depends_on`).
+            if record.get("type") == "base":
+                found = {*meta.get("depends", []), str(record.get("session"))}
+                meta["depends"] = sorted(found)
         return meta
 
     def session_metadata(self, session: LocalSession) -> dict[str, Any]:
@@ -182,7 +187,7 @@ class FakeFiles:
         return [path] if path.is_file() else []
 
     def depends_on(self, metadata: dict[str, Any]) -> list[str]:
-        return []
+        return list(metadata.get("depends", []))
 
     def main_log(self, paths: Sequence[str]) -> str:
         return LOG

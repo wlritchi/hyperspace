@@ -255,11 +255,11 @@ events of "Hook events", and the core does the work of each event. In version
 3, the interface of phase 3, the core also does the tick of the launcher, and
 a driver gives the primitives of "Drivers". Version 4 adds `read` to the
 adapter, for the compressed rollouts of Codex. Version 5 adds two kits for the
-Codex driver, and a rule for the project of `attach --new`. Version 6
-changes the restorer and the adapter for the Codex restore and fork (see
-"Changes to the adapter" and "Changes to the restorer"). The other parts wrap
-the code of the built-in harnesses, so that the phases change no behavior.
-Version 6 is different from the sections below in these points:
+Codex driver, and a rule for the project of `attach --new`. Version 6 changes
+the restorer and the adapter for the Codex restore and fork (see "Changes to
+the adapter" and "Changes to the restorer"). The other parts wrap the code of
+the built-in harnesses, so that the phases change no behavior. Version 6 is
+different from the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -361,10 +361,20 @@ for each command.
   `update_metadata` (Codex). Claude Code finds the parent of a review from the
   edits of other sessions, so it keeps this work in `sync.before_sweep`. The
   user selected this on 2026-12-14, in place of a method `parent`.
-- `depends_on(metadata) -> list[SessionRef]`. Other sessions whose files a
-  restore of this session also needs, for example the parent of a Codex fork
-  (X-4). The restore restores them first, if the host has no copy. Default:
-  none.
+- `depends_on(metadata) -> list[str]`. Other sessions of the harness whose
+  files a restore of this session also needs, for example the parent of a
+  Codex fork (X-4). Default: none. The user selected these rules on
+  2026-12-15:
+  - The restore restores them first, each with its own lease, if the host has
+    no copy. If one fails, for example because a different host holds its
+    lease, the restore of the session stops, and the message names the
+    dependency. `--steal` and `--force` apply only to the session.
+  - A teleport (send) refuses a session if a different session with a local
+    copy depends on it, because a move aside of its files would break that
+    session. The message names it: teleport it first.
+  - After a lost lease, the sync does not move the copy aside while a
+    different local session depends on it. It adds a notice that names that
+    session.
 - `session_brief` moves to the `integration` part.
 
 ### Changes to the restorer

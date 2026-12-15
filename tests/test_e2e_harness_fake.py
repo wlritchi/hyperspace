@@ -27,9 +27,10 @@ from hyperspace_client.config import Config, harness_context
 from hyperspace_client.drivers import Ticker
 from hyperspace_client.harness_api import DriverOptions, Started, require
 from hyperspace_client.launch_common import RESUME_WAKE
+from hyperspace_client.notices import refresh_states
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
-from hyperspace_client.teleport import restore, send
+from hyperspace_client.teleport import TeleportError, restore, send
 
 pytestmark = pytest.mark.skipif(
     not Path("/proc/self/stat").exists(), reason="needs /proc"
@@ -326,6 +327,69 @@ def test_restore_on_another_host(laptop: Host, server: Server, tmp_path: Path) -
     finally:
         stop_all(agent)
         agent.ctx.state.close()
+
+
+def local_session(h: Host, sid: str, *records: dict[str, Any]) -> None:
+    """A session with a log of `records`, synced."""
+    path = h.files.log_path(sid)
+    lines = [{"type": "start", "cwd": h.workspace}, *records]
+    path.write_text("".join(json.dumps(r) + "\n" for r in lines))
+    session = h.files.session_for_transcript(path)
+    assert session is not None
+    assert not Syncer(h.ctx, session, h.workspace).run().errors
+
+
+BASE = "11111111-1111-4111-8111-111111111111"
+FORKED = "22222222-2222-4222-8222-222222222222"
+
+
+def test_a_session_and_the_session_that_it_depends_on(
+    laptop: Host, server: Server, tmp_path: Path
+) -> None:
+    local_session(laptop, BASE, {"type": "prompt", "text": "a"})
+    local_session(
+        laptop,
+        FORKED,
+        {"type": "base", "session": BASE},
+        {"type": "prompt", "text": "b"},
+    )
+    # The base cannot leave while a session here reads its log.
+    with pytest.raises(TeleportError, match=f"{FORKED} on this host read"):
+        send(laptop.ctx, laptop.files, BASE, "agent-1")
+    assert laptop.files.find_transcripts(BASE)
+    send(laptop.ctx, laptop.files, FORKED, "agent-1")
+    agent = make_host(server, tmp_path, "agent", "agent-1")
+    try:
+        # The restore needs the base, whose lease the laptop holds.
+        with pytest.raises(TeleportError, match=f"restore of {BASE} failed"):
+            restore(agent.ctx, agent.files, FORKED, agent.workspace)
+        assert not agent.files.find_transcripts(FORKED)
+        send(laptop.ctx, laptop.files, BASE, "agent-1")
+        restore(agent.ctx, agent.files, FORKED, agent.workspace)
+        for sid in (BASE, FORKED):
+            assert agent.files.find_transcripts(sid)
+            lease = agent.ctx.api.state(NAME, sid)["lease"]
+            assert (lease["state"], lease.get("host")) == ("held", "agent-1")
+        # A second restore finds the local copy of the base.
+        restore(agent.ctx, agent.files, FORKED, agent.workspace)
+    finally:
+        agent.ctx.state.close()
+
+
+def test_a_lost_lease_keeps_the_copy_that_a_session_depends_on(
+    laptop: Host, server: Server, tmp_path: Path
+) -> None:
+    local_session(laptop, BASE, {"type": "prompt", "text": "a"})
+    local_session(laptop, FORKED, {"type": "base", "session": BASE})
+    agent = make_host(server, tmp_path, "agent", "agent-1")
+    try:
+        restore(agent.ctx, agent.files, BASE, agent.workspace, steal=True)
+    finally:
+        agent.ctx.state.close()
+    refresh_states(laptop.ctx, laptop.files)
+    assert laptop.files.find_transcripts(BASE)
+    [notice] = laptop.ctx.state.take_notices(NAME, BASE)
+    assert f"read its files: {FORKED}" in notice
 
 
 def test_the_launcher_restores_held_sessions(laptop: Host) -> None:

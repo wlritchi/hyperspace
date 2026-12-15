@@ -128,6 +128,22 @@ def check_resume(ctx: Context, session: LocalSession) -> dict[str, str] | None:
     return {"decision": "block", "reason": problem}
 
 
+def local_dependents(
+    ctx: Context, adapter: Restorer, session_id: str, skip: tuple[str, ...] = ()
+) -> list[str]:
+    """The sessions with a local copy, other than `skip`, whose harness
+    reads the files of `session_id` (see `Adapter.depends_on`). A move aside
+    of the files of `session_id` would break them."""
+    found: list[str] = []
+    for sid in adapter.transcript_index():
+        if sid == session_id or sid in skip:
+            continue
+        metadata = ctx.state.session(adapter.harness, sid).metadata
+        if session_id in adapter.depends_on(metadata):
+            found.append(sid)
+    return sorted(found)
+
+
 def after_sync(
     ctx: Context,
     adapter: Restorer,
@@ -156,7 +172,14 @@ def after_sync(
         and not adapter.is_running(session.session_id)
         and _fully_synced(ctx, adapter, session)
     )
-    if not movable:
+    dependents = local_dependents(ctx, adapter, session.session_id) if movable else []
+    if dependents:
+        # The copy stays: the harness reads it to resume the dependents.
+        problem += (
+            " Its local copy stays, because these sessions on this host read "
+            f"its files: {', '.join(dependents)}."
+        )
+    if not movable or dependents:
         ctx.state.add_notice(
             session.harness,
             session.session_id,
