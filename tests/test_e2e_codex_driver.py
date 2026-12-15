@@ -44,6 +44,7 @@ from hyperspace_client.harness_api import (
     require,
 )
 from hyperspace_client.launch_common import RESUME_WAKE
+from hyperspace_client.notices import refresh_states
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
 from hyperspace_client.teleport import TeleportError, fork, restore, send
@@ -693,7 +694,9 @@ def kept_after_a_revert(laptop: Host, agent: Host) -> tuple[Path, Path]:
     laptop.sync(ROOT)
     laptop.sync(FORK)
     restore(agent.ctx, agent.restorer, ROOT, agent.workspace, steal=True)
-    laptop.sync(ROOT)
+    refresh_states(laptop.ctx, laptop.restorer)
+    [notice] = laptop.ctx.state.take_notices("codex", ROOT)
+    assert f"read its files: {FORK}" in notice
     assert rollouts(laptop, ROOT) == [first]
     assert index_rows(laptop.home)[ROOT] == (str(first), 0)
     agent.unload(ROOT)
