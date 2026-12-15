@@ -13,6 +13,9 @@ does (see "Facts about Codex" in the harness plugins spec):
   thread has no rollout before its first turn (X-23).
 - `turn/start` writes the rollout: `session_meta` at the first turn, then a
   turn whose reply is `ok: <prompt>`.
+- `turn/start` and `thread/resume` find the rollout of a thread as Codex:
+  by its index row, else by the newest rollout name. They add the row
+  (X-30, X-33).
 - `thread/resume` loads a thread with a rollout, else fails (X-23).
 - `thread/name/set` and `thread/read` as Codex. `fake/unload` unloads a
   thread at once, in place of the delay of X-12.
@@ -26,6 +29,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -38,13 +42,17 @@ from typing import Any
 
 from websockets.sync.server import ServerConnection, unix_serve
 
-from codex_rollouts import line, meta, turn
+from codex_rollouts import index, index_rows, line, meta, turn
 
 HOME = Path(os.environ["CODEX_HOME"])
 PID = HOME / "app-server-daemon" / "daemon.pid"
 LINK = HOME / "app-server-control" / "app-server-control.sock"
 LOCKS = HOME / "thread-writer-locks"
 CALLS = HOME / "fake-daemon-calls.jsonl"
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_NAME = re.compile(
+    rf"rollout-(?P<time>[0-9T-]+)-(?P<thread>{_UUID})(?:_(?P<rollout>{_UUID}))?\.jsonl"
+)
 
 _lock = threading.Lock()
 # Thread id to its open lock file, for each loaded thread.
@@ -62,9 +70,29 @@ def _uuid7() -> str:
 
 
 def _rollout(tid: str) -> Path | None:
-    for path in (HOME / "sessions").rglob(f"rollout-*-{tid}.jsonl"):
-        return path
-    return None
+    """The rollout of the thread, as Codex finds it: the rollout of its
+    index row, else the newest rollout name, and then a new row for it
+    (X-30, X-33)."""
+    row = index_rows(HOME).get(tid)
+    if row is not None:
+        path = Path(row[0])
+        return path if path.exists() else None
+    found = [
+        p
+        for p in (HOME / "sessions").rglob(f"rollout-*-{tid}*.jsonl")
+        if (m := _NAME.fullmatch(p.name)) is not None and m["thread"] == tid
+    ]
+    if not found:
+        return None
+    path = max(found, key=_order)
+    index(HOME, [(tid, str(path), None, None)])
+    return path
+
+
+def _order(path: Path) -> tuple[str, str]:
+    m = _NAME.fullmatch(path.name)
+    assert m is not None
+    return (m["time"], m["rollout"] or m["thread"])
 
 
 def _load(tid: str) -> None:
@@ -107,6 +135,7 @@ def call(method: str, params: dict[str, Any]) -> dict[str, Any]:
             day.mkdir(parents=True, exist_ok=True)
             path = day / f"rollout-{now.strftime('%Y-%m-%dT%H-%M-%S')}-{tid}.jsonl"
             path.write_bytes(meta(tid, cwd=_threads[tid]["cwd"]))
+            index(HOME, [(tid, str(path), None, None)])
         prompt = _text(params)
         with open(path, "ab") as f:
             f.write(turn(prompt, f"ok: {prompt}"))

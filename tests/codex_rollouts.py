@@ -123,25 +123,46 @@ def write(home: Path, file_name: str, data: bytes, compressed: bool = False) -> 
     return path
 
 
-def index(home: Path, rows: list[tuple[str, str, str | None, str | None]]) -> None:
-    """Write `state_5.sqlite` with the threads table of Codex 0.177.4 (the
-    columns that the plugin reads, and some others), in WAL mode."""
+def _threads_table(home: Path) -> sqlite3.Connection:
     home.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(home / "state_5.sqlite")
+    db = sqlite3.connect(home / "state_5.sqlite", timeout=5)
     db.execute("PRAGMA journal_mode=WAL")
     db.execute(
         "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, rollout_path TEXT,"
         " created_at INTEGER, updated_at INTEGER, source TEXT, cwd TEXT,"
-        " title TEXT, archived INTEGER DEFAULT 0, name TEXT)"
+        " title TEXT, archived INTEGER DEFAULT 0, archived_at INTEGER, name TEXT)"
     )
+    return db
+
+
+def index(
+    home: Path,
+    rows: list[tuple[str, str, str | None, str | None]],
+    archived: bool = False,
+) -> None:
+    """Write `state_5.sqlite` with the threads table of Codex 0.177.4 (the
+    columns that the plugin reads, and some others), in WAL mode."""
+    db = _threads_table(home)
     for tid, path, title, thread_name in rows:
         db.execute(
-            "INSERT OR REPLACE INTO threads (id, rollout_path, title, name, cwd)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (tid, path, title, thread_name, WS),
+            "INSERT OR REPLACE INTO threads (id, rollout_path, title, name, cwd,"
+            " archived, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (tid, path, title, thread_name, WS, int(archived), 1 if archived else None),
         )
     db.commit()
     db.close()
+
+
+def index_rows(home: Path) -> dict[str, tuple[str, int]]:
+    """The rollout path and the archive flag of each row, by thread id."""
+    if not (home / "state_5.sqlite").exists():
+        return {}
+    db = _threads_table(home)
+    try:
+        found = db.execute("SELECT id, rollout_path, archived FROM threads")
+        return {tid: (path, archived) for tid, path, archived in found}
+    finally:
+        db.close()
 
 
 def payload(event: str, transcript: Path | None, **fields: Any) -> dict[str, Any]:
