@@ -1,5 +1,5 @@
 """The parts of the Codex plugin. See "The Codex plugin" in the harness
-plugins spec. The restorer comes later."""
+plugins spec."""
 
 from __future__ import annotations
 
@@ -16,8 +16,9 @@ from hyperspace_client.harness_api import (
     Vocabulary,
 )
 from hyperspace_harness_codex import driver, install, rollout
-from hyperspace_harness_codex.files import LOGS, NAME, CodexFiles, default_home
+from hyperspace_harness_codex.files import LOGS, NAME, default_home
 from hyperspace_harness_codex.hooks import ASK_TOOL, Hooks
+from hyperspace_harness_codex.restore import CodexRestorer
 
 # The variables of a thread that Codex gives the commands of the agent
 # (X-15). `CODEX_TOOL_CALL_ID` shows that Codex started the command itself.
@@ -66,7 +67,7 @@ WORDS = AttachWords(
     ended="Codex keeps no thread for it",
     a_session="a Codex session",
     needs="codex",
-    moves=False,
+    moves=True,
 )
 
 
@@ -85,8 +86,10 @@ def home(hctx: HarnessContext) -> Path:
     return Path(found).expanduser() if found else default_home()
 
 
-def _files(hctx: HarnessContext) -> CodexFiles:
-    return CodexFiles(home(hctx))
+def _files(hctx: HarnessContext) -> CodexRestorer:
+    """The adapter, which is also the restorer: the sync moves a copy
+    aside after a lost lease."""
+    return CodexRestorer(home(hctx), hctx.settings["bin"], hctx.settings["args"])
 
 
 def _driver(hctx: HarnessContext) -> driver.DriverPart:
@@ -139,6 +142,7 @@ HARNESS = Harness(
     display_name="Codex CLI",
     noun="codex",
     files=_files,
+    restorer=_files,
     settings=SETTINGS,
     session_vars=SESSION_VARS,
     current_session=current_session,

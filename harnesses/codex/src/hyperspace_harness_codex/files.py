@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from hyperspace_client.harness_api import (
     SURRENDERED,
@@ -74,20 +74,21 @@ class CodexFiles:
                         logs.setdefault(plain, Path(directory) / name)
         return {tid: sorted(logs.values()) for tid, logs in by_thread.items()}
 
-    def main_log(self, thread: str, logs: list[Path]) -> Path:
-        """The log that the index names for the thread, else the newest
-        log. After a revert, the thread has more than one log (X-3)."""
+    def local_main(self, thread: str, logs: list[Path]) -> Path:
+        """The log that the index names for the thread, else the newest log
+        in the order of Codex (X-30). After a revert, the thread has more
+        than one log (X-3)."""
         row = self.index.get(thread)
         if row is not None and row.rollout_path:
             want = rollout.plain_name(Path(row.rollout_path).name)
             for path in logs:
                 if rollout.plain_name(path.name) == want:
                     return path
-        return max(logs, key=_mtime)
+        return max(logs, key=_order)
 
     def discover(self) -> list[LocalSession]:
         return [
-            LocalSession(NAME, tid, self.main_log(tid, logs))
+            LocalSession(NAME, tid, self.local_main(tid, logs))
             for tid, logs in sorted(self.scan().items())
         ]
 
@@ -101,7 +102,7 @@ class CodexFiles:
         logs = self.scan().get(parsed.thread)
         if not logs:
             return None
-        return LocalSession(NAME, parsed.thread, self.main_log(parsed.thread, logs))
+        return LocalSession(NAME, parsed.thread, self.local_main(parsed.thread, logs))
 
     def logs(self, thread: str) -> list[Path]:
         return self.scan().get(thread, [])
@@ -150,11 +151,6 @@ class CodexFiles:
                     links["parent"] = parent
                 if isinstance(body.get("forked_from_id"), str):
                     links["forked_from"] = body["forked_from_id"]
-                base = rollout.history_base(body)
-                if base is not None:
-                    # A host with no copy of the session knows from this
-                    # that a restore also needs the base (X-4).
-                    meta["history_base"] = {"thread_id": base}
             elif kind == "turn_context" and isinstance(body.get("model"), str):
                 meta["model"] = body["model"]
             elif "title" not in meta:
@@ -167,10 +163,43 @@ class CodexFiles:
 
     def session_metadata(self, session: LocalSession) -> dict[str, Any]:
         """The title from the index: the name that the user set, else the
-        first prompt (X-5)."""
-        row = self.index.get(session.session_id)
+        first prompt (X-5). And `bases`: the other threads whose rollouts
+        the rollouts of this thread point into (X-4, X-28), so that a host
+        with no copy knows the dependencies before it downloads the files."""
+        sid = session.session_id
+        row = self.index.get(sid)
         title = row.display_title if row is not None else None
-        return {"title": title[:_TITLE_MAX]} if title else {}
+        out: dict[str, Any] = {"title": title[:_TITLE_MAX]} if title else {}
+        bases = self.bases(sid)
+        if bases:
+            out["bases"] = bases
+        return out
+
+    def owners(self) -> dict[str, str]:
+        """The thread of each local rollout, by rollout id."""
+        return {
+            parsed.rollout_id: parsed.thread
+            for logs in self.scan().values()
+            for path in logs
+            if (parsed := rollout.parse_name(path.name)) is not None
+        }
+
+    def bases(self, thread: str) -> list[str]:
+        """The other threads whose local rollouts the rollouts of `thread`
+        point into. A base that is not on this host does not count."""
+        owners: dict[str, str] | None = None
+        found: set[str] = set()
+        for path in self.logs(thread):
+            meta = self.first_meta(path)
+            base = rollout.history_base(meta) if meta is not None else None
+            if base is None:
+                continue
+            if owners is None:
+                owners = self.owners()
+            owner = owners.get(base)
+            if owner is not None and owner != thread:
+                found.add(owner)
+        return sorted(found)
 
     def first_meta(self, path: Path) -> dict[str, Any] | None:
         """The `session_meta` at the start of the rollout `path`."""
@@ -198,7 +227,12 @@ class CodexFiles:
         return None
 
     def depends_on(self, metadata: dict[str, Any]) -> list[str]:
-        return []
+        """The threads of `bases` (see `session_metadata`): Codex reads
+        their rollouts to load this thread."""
+        bases = metadata.get("bases")
+        if not isinstance(bases, list):
+            return []
+        return [b for b in cast(list[Any], bases) if isinstance(b, str)]
 
     def excerpt(self, transcript: Path) -> str | None:
         text = rollout.last_reply(_tail(transcript))
@@ -212,11 +246,9 @@ def rel_path(name: str) -> str:
     return f"{LOGS}/{encode_segment(rollout.plain_name(name))}"
 
 
-def _mtime(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
+def _order(path: Path) -> tuple[str, str]:
+    parsed = rollout.parse_name(path.name)
+    return parsed.order if parsed is not None else ("", "")
 
 
 def _is_response(line: bytes) -> bool:

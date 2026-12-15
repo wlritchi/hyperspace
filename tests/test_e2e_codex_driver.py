@@ -21,14 +21,22 @@ from typing import Any
 import pytest
 
 from _hs import Server, make_server
+from codex_rollouts import FORK, ROOT, fork_meta, meta, name, turn, write
 from hyperspace_client import attach, registry
 from hyperspace_client.config import Config, harness_context
 from hyperspace_client.drivers import Ticker
-from hyperspace_client.harness_api import DriverOptions, Live, require
+from hyperspace_client.harness_api import (
+    SURRENDERED,
+    DriverOptions,
+    Live,
+    Restorer,
+    require,
+)
 from hyperspace_client.launch_common import RESUME_WAKE
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
-from hyperspace_harness_codex import HARNESS, rpc
+from hyperspace_client.teleport import TeleportError, fork, restore, send
+from hyperspace_harness_codex import HARNESS, rollout, rpc
 from hyperspace_harness_codex.driver import (
     LOCK_DIR,
     CodexDriver,
@@ -57,6 +65,10 @@ class Host:
     @property
     def ticker(self) -> Ticker:
         return Ticker(self.driver)
+
+    @property
+    def restorer(self) -> Restorer:
+        return self.driver.restorer
 
     def calls(self) -> list[dict[str, Any]]:
         path = self.home / "fake-daemon-calls.jsonl"
@@ -95,6 +107,7 @@ def server(tmp_path: Path) -> Iterator[Server]:
         tmp_path / "server",
         hosts={
             "laptop": ("laptop", {"append", "read", "grant", "launch"}, "all"),
+            "agent": ("agent-1", {"append", "read", "grant"}, "all"),
             "sender": ("sender", {"wake"}, "own"),
         },
     )
@@ -111,19 +124,13 @@ def codex_registered() -> Iterator[None]:
     registry.use(None)
 
 
-@pytest.fixture
-def laptop(
-    server: Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[Host]:
-    monkeypatch.setenv("FAKE_CODEX_PYTHON", sys.executable)
-    home = tmp_path / "codex-home"
-    # The home of the user's environment: attach runs the TUI with it.
-    monkeypatch.setenv("CODEX_HOME", str(home))
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
+def make_host(server: Server, root: Path, name: str, host: str) -> Host:
+    home = root / "codex-home"
+    workspace = root / "ws"
+    workspace.mkdir(parents=True)
     cfg = Config(
-        host="laptop",
-        state_dir=tmp_path / "state",
+        host=host,
+        state_dir=root / "state",
         environ={
             "HYPERSPACE_CODEX_HOME": str(home),
             "HYPERSPACE_CODEX_BIN": str(FAKE_CODEX),
@@ -133,20 +140,39 @@ def laptop(
     files = require(HARNESS, "files", HARNESS.files)(hctx)
     assert isinstance(files, CodexFiles)
     ctx = Context(
-        api=server.api("laptop"),
+        api=server.api(name),
         state=State(cfg.state_dir),
         adapter=files,
-        host="laptop",
+        host=host,
     )
     register_host(ctx, force=True)
     part = require(HARNESS, "driver", HARNESS.driver)(hctx)
     options = DriverOptions(workspace=str(workspace), launches=True, max_sessions=4)
     driver = part.make(ctx, options)
     assert isinstance(driver, CodexDriver)
-    h = Host(cfg, ctx, files, driver, home, str(workspace))
+    return Host(cfg, ctx, files, driver, home, str(workspace))
+
+
+@pytest.fixture
+def laptop(
+    server: Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Host]:
+    monkeypatch.setenv("FAKE_CODEX_PYTHON", sys.executable)
+    # The home of the user's environment: attach runs the TUI with it.
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    h = make_host(server, tmp_path, "laptop", "laptop")
     yield h
     h.daemon("stop")
-    ctx.state.close()
+    h.ctx.state.close()
+
+
+@pytest.fixture
+def agent(server: Server, tmp_path: Path, laptop: Host) -> Iterator[Host]:
+    """A second host, with its own Codex home and daemon."""
+    h = make_host(server, tmp_path / "agent", "agent", "agent-1")
+    yield h
+    h.daemon("stop")
+    h.ctx.state.close()
 
 
 def launched(h: Host, prompt: str = "hello", **fields: str) -> str:
@@ -468,3 +494,94 @@ def test_the_attach_command_names_a_different_home(
 def test_settle_of_an_existing_session(laptop: Host) -> None:
     assert laptop.driver.settle(Live(None, True, "x"), "x").session == "x"
     assert laptop.driver.settle(None).session is None
+
+
+# --- Restore, teleport and fork ------------------------------------------------------
+
+
+def rollouts(h: Host, sid: str) -> list[Path]:
+    return h.files.logs(sid)
+
+
+def test_a_teleport_to_a_different_workspace_and_back(
+    laptop: Host, agent: Host
+) -> None:
+    sid = launched(laptop)
+    laptop.sync(sid)
+    with pytest.raises(TeleportError, match="running"):
+        send(laptop.ctx, laptop.restorer, sid, "agent-1")
+    laptop.unload(sid)
+    [path] = rollouts(laptop, sid)
+    data = path.read_bytes()
+    send(laptop.ctx, laptop.restorer, sid, "agent-1")
+    # Codex does not find the rollout that went aside.
+    assert rollouts(laptop, sid) == []
+    assert [p.name for p in path.parent.iterdir() if SURRENDERED in p.name]
+
+    result = restore(agent.ctx, agent.restorer, sid, agent.workspace)
+    [copy] = rollouts(agent, sid)
+    assert result.transcript == copy
+    assert copy.relative_to(agent.home) == path.relative_to(laptop.home)
+    # The thread gets the directory of the restore (X-13), and the daemon
+    # writes it to the rollout.
+    assert agent.requests("thread/resume")[-1]["cwd"] == agent.workspace
+    assert copy.read_bytes().startswith(data) and copy.read_bytes() != data
+    lease = agent.ctx.api.state("codex", sid)["lease"]
+    assert (lease["state"], lease.get("host")) == ("held", "agent-1")
+    # A wake there runs a turn, and the log continues on the server.
+    agent.unload(sid)
+    assert agent.driver.resume(sid, "go on", agent.workspace)
+    agent.sync(sid)
+    assert agent.ctx.api.manifest("codex", sid)["state"]["state"] != "conflicted"
+
+    agent.unload(sid)
+    send(agent.ctx, agent.restorer, sid, "laptop")
+    restore(laptop.ctx, laptop.restorer, sid, laptop.workspace)
+    [back] = rollouts(laptop, sid)
+    assert back == path and b"go on" in back.read_bytes()
+    assert laptop.requests("thread/resume")[-1]["cwd"] == laptop.workspace
+
+
+def test_a_fork_is_a_thread_with_a_new_id(laptop: Host) -> None:
+    sid = launched(laptop)
+    laptop.sync(sid)
+    result = fork(laptop.ctx, laptop.restorer, sid, laptop.workspace)
+    new = result.new_id
+    [path] = rollouts(laptop, new)
+    assert new in path.name and result.transcript == path
+    meta = rollout.first_meta(path.read_bytes())
+    assert meta is not None
+    assert (meta["id"], meta["forked_from_id"]) == (new, sid)
+    links = laptop.ctx.api.manifest("codex", new)["metadata"]["links"]
+    assert links["forked_from"] == sid
+    # The fork resumes as a thread of its own.
+    laptop.unload(new)
+    assert laptop.driver.resume(new, "and now")
+    assert b"and now" in path.read_bytes()
+
+
+def test_a_codex_fork_brings_its_base(laptop: Host, agent: Host) -> None:
+    data = meta(ROOT) + turn("a", "b")
+    write(laptop.home, name(ROOT), data)
+    write(
+        laptop.home,
+        name(FORK, "2026-12-14T11-00-00"),
+        fork_meta(FORK, ROOT) + turn("c", "d"),
+    )
+    laptop.sync(ROOT)
+    laptop.sync(FORK)
+    assert laptop.ctx.api.manifest("codex", FORK)["metadata"]["bases"] == [ROOT]
+    # The base cannot leave while the fork reads it here.
+    with pytest.raises(TeleportError, match=f"{FORK} on this host read"):
+        send(laptop.ctx, laptop.restorer, ROOT, "agent-1")
+    send(laptop.ctx, laptop.restorer, FORK, "agent-1")
+    with pytest.raises(TeleportError, match=f"restore of {ROOT} failed"):
+        restore(agent.ctx, agent.restorer, FORK, agent.workspace)
+    send(laptop.ctx, laptop.restorer, ROOT, "agent-1")
+    restore(agent.ctx, agent.restorer, FORK, agent.workspace)
+    [copy] = rollouts(agent, ROOT)
+    assert copy.read_bytes().startswith(data)
+    assert rollouts(agent, FORK)
+    for sid in (ROOT, FORK):
+        lease = agent.ctx.api.state("codex", sid)["lease"]
+        assert (lease["state"], lease.get("host")) == ("held", "agent-1")

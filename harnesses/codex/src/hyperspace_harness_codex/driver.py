@@ -36,6 +36,7 @@ from hyperspace_client.harness_api import (
     Live,
     LocalSession,
     NewStart,
+    Restorer,
     Settled,
     Started,
     child_env,
@@ -119,6 +120,49 @@ def check_args(value: object, name: str = "args") -> list[str]:
     return args
 
 
+def daemon_env(home: Path) -> dict[str, str]:
+    """The environment of a Codex process of the plugin, with no session
+    variables (X-8)."""
+    return child_env({"CODEX_HOME": str(home)})
+
+
+def start_daemon(bin: str, home: Path) -> str | None:
+    """Start the daemon of the Codex home, if it does not run. Return the
+    status that Codex prints (X-24). Raise OSError if it does not start."""
+    try:
+        done = subprocess.run(
+            [bin, "app-server", "daemon", "start"],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+            env=daemon_env(home),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OSError(f"codex app-server daemon start: {exc}") from None
+    if done.returncode != 0:
+        out = (done.stderr or done.stdout).strip().splitlines()
+        raise OSError(
+            f"codex app-server daemon start: {out[-1] if out else done.returncode}"
+        )
+    lines = done.stdout.strip().splitlines()
+    try:
+        status = json.loads(lines[-1]).get("status") if lines else None
+    except ValueError:
+        return None
+    return status if isinstance(status, str) else None
+
+
+def program(bin: str, home: Path) -> list[str]:
+    """The start of a command of the Codex TUI that the user runs. It runs
+    with the environment of the user, so it names the Codex home `home` if
+    that is not the home of the environment."""
+    if home == default_home():
+        return [bin]
+    return ["env", f"CODEX_HOME={home}", bin]
+
+
 def uuid7_time(thread: str) -> float | None:
     """The time in a thread id, in seconds since the epoch, if the id is a
     UUID of version 7. The ids of Codex 0.177.4 are."""
@@ -181,8 +225,8 @@ class CodexDriver:
         return self.home
 
     @property
-    def restorer(self) -> None:
-        return None
+    def restorer(self) -> Restorer:
+        return cast(Restorer, self.files)
 
     def context(self) -> Context:
         return self.ctx
@@ -192,37 +236,10 @@ class CodexDriver:
 
     # --- The daemon ------------------------------------------------------------
 
-    def env(self) -> dict[str, str]:
-        """The environment of a Codex process of the driver, with no session
-        variables (X-8)."""
-        return child_env({"CODEX_HOME": str(self.home)})
-
     def daemon(self) -> None:
         """Start the daemon of the Codex home, if it does not run. Raise
         OSError if it does not start."""
-        try:
-            done = subprocess.run(
-                [self.bin, "app-server", "daemon", "start"],
-                check=False,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=_TIMEOUT,
-                env=self.env(),
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise OSError(f"codex app-server daemon start: {exc}") from None
-        if done.returncode != 0:
-            out = (done.stderr or done.stdout).strip().splitlines()
-            raise OSError(
-                f"codex app-server daemon start: {out[-1] if out else done.returncode}"
-            )
-        lines = done.stdout.strip().splitlines()
-        try:
-            status = json.loads(lines[-1]).get("status") if lines else None
-        except ValueError:
-            status = None
-        if status == "alreadyRunning":
+        if start_daemon(self.bin, self.home) == "alreadyRunning":
             self._check_env()
 
     def daemon_pid(self) -> int | None:
@@ -424,21 +441,13 @@ class CodexDriver:
             self._homes[session_id] = home
         return Live(None, True, session_id)
 
-    def _program(self) -> list[str]:
-        """The start of an attach command. Attach runs it with the
-        environment of the user, so it names the Codex home of the setting
-        `home` if that is not the home of the environment."""
-        if self.home == default_home():
-            return [self.bin]
-        return ["env", f"CODEX_HOME={self.home}", self.bin]
-
     def attach_argv(self, session_id: str | None, live: Live, /) -> AttachCommand:
         if session_id is None:
             new = self._news.get(live.handle or "")
             workspace = new.workspace if new is not None else self.workspace
-            argv = [*self._program(), *self.args, "-C", workspace]
+            argv = [*program(self.bin, self.home), *self.args, "-C", workspace]
             return AttachCommand(argv, "codex")
-        argv = [*self._program(), "resume", *self.args]
+        argv = [*program(self.bin, self.home), "resume", *self.args]
         workspace = self._workspace(session_id)
         if workspace is not None:
             argv += ["-C", workspace]

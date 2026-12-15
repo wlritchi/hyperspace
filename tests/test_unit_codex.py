@@ -143,12 +143,13 @@ def test_after_a_revert_the_main_log_is_the_one_of_the_index(tmp_path: Path) -> 
     os.utime(first, (2e9, 2e9))
     adapter = files(tmp_path)
     (session,) = adapter.discover()
-    # No index: the newest log.
-    assert session.transcript == first
-    assert [f.path for f in adapter.files(session, {})] == [first, second]
-    index(tmp_path, [(ROOT, str(second), "a", None)])
-    (session,) = files(tmp_path).discover()
+    # No index: the newest log in the order of Codex, from the names (X-30),
+    # not from the times of the files.
     assert session.transcript == second
+    assert [f.path for f in adapter.files(session, {})] == [first, second]
+    index(tmp_path, [(ROOT, str(first), "a", None)])
+    (session,) = files(tmp_path).discover()
+    assert session.transcript == first
 
 
 def test_metadata_of_a_thread(tmp_path: Path) -> None:
@@ -189,7 +190,15 @@ def test_a_subagent_links_its_parent_and_a_fork_its_base(tmp_path: Path) -> None
     assert child["links"] == {"parent": ROOT}
     fork = adapter.update_metadata({}, "rollouts/y", fork_meta(FORK, ROOT))
     assert fork["links"] == {"forked_from": ROOT}
-    assert fork["history_base"] == {"thread_id": ROOT}
+    # The base is in the session metadata, from the rollouts on this host.
+    assert "bases" not in fork
+    write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))
+    path = write(tmp_path, name(FORK, "2026-12-14T11-00-00"), fork_meta(FORK, ROOT))
+    session = adapter.session_for_transcript(path)
+    assert session is not None
+    assert adapter.session_metadata(session) == {"bases": [ROOT]}
+    assert adapter.depends_on({"bases": [ROOT]}) == [ROOT]
+    assert adapter.depends_on({}) == []
 
 
 def test_a_thread_with_no_item_is_a_stub(tmp_path: Path) -> None:

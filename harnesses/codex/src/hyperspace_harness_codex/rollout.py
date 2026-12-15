@@ -23,7 +23,8 @@ _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 # `rollout-<local time>-<thread id>[_<rollout id>].jsonl[.zst]`. A revert
 # adds the rollout id (X-3).
 _NAME = re.compile(
-    r"rollout-(?P<date>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})T\d{2}-\d{2}-\d{2}"
+    r"rollout-(?P<stamp>(?P<date>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})"
+    r"T\d{2}-\d{2}-\d{2})"
     rf"-(?P<thread>{_UUID})(?:_(?P<rollout>[0-9A-Za-z-]{{1,64}}))?\.jsonl"
     rf"(?P<zst>{re.escape(ZST)})?"
 )
@@ -41,6 +42,25 @@ class Name:
     compressed: bool
     # The directory of the date, `YYYY/MM/DD`.
     day: str
+    # The local time of the start of the rollout, `YYYY-MM-DDThh-mm-ss`.
+    stamp: str
+
+    @property
+    def rollout_id(self) -> str:
+        """The id that a `history_base` names (X-28): the rollout id after a
+        revert, else the thread id."""
+        return self.rollout or self.thread
+
+    @property
+    def order(self) -> tuple[str, str]:
+        """The sort key of Codex for the rollouts of one thread: the newest
+        is the last (X-30)."""
+        return (self.stamp, self.rollout_id)
+
+    def renamed(self, thread: str, rollout: str | None) -> str:
+        """The plain file name of this rollout with other ids."""
+        suffix = f"_{rollout}" if rollout else ""
+        return f"rollout-{self.stamp}-{thread}{suffix}.jsonl"
 
 
 def parse_name(name: str) -> Name | None:
@@ -52,6 +72,7 @@ def parse_name(name: str) -> Name | None:
         found["rollout"],
         found["zst"] is not None,
         f"{found['date']}/{found['month']}/{found['day']}",
+        found["stamp"],
     )
 
 
@@ -121,8 +142,8 @@ def parent(meta: dict[str, Any]) -> str | None:
 
 
 def history_base(meta: dict[str, Any]) -> str | None:
-    """The thread (rollout) whose records a paginated fork points into
-    (X-4)."""
+    """The rollout id of the rollout whose records a paginated fork or a
+    revert points into (X-4, X-28)."""
     base = meta.get("history_base")
     if isinstance(base, dict):
         return _text(cast(dict[str, Any], base).get("thread_id"))
