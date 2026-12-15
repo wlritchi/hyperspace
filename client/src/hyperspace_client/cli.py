@@ -1128,12 +1128,10 @@ def tail(
     if found is None or found.tail is None:
         found = registry.get(registry.DEFAULT)
     part = require(found, "tail", found.tail)(_hctx(cfg or Config(), found))
-    name, prompts, format_tail = part.log, part.prompts, part.format_tail
     manifest = api.manifest(harness, sid)
-    entry = next(
-        (f for f in manifest["files"] if f["path"] == name and f["kind"] == "log"),
-        None,
-    )
+    logs = [f for f in manifest["files"] if f["kind"] == "log"]
+    name = part.log([f["path"] for f in logs])
+    entry = next((f for f in logs if f["path"] == name), None)
     if entry is None or entry["kind"] != "log":
         raise Exit(1, f"{sid} has no transcript on the server")
     active = entry["active"]
@@ -1144,12 +1142,12 @@ def tail(
         data = _read_range(api, sid, active, start, length, harness)
         # The first record of a window is incomplete, so a window must hold
         # one prompt more than the turns to show.
-        if start == 0 or prompts(data) > turns:
+        if start == 0 or part.prompts(data) > turns:
             break
         window *= 4
     if start:
         data = data[data.find(b"\n") + 1 :]
-    return format_tail(data, turns)
+    return part.format_tail(data, turns)
 
 
 def cmd_tail(args: argparse.Namespace, cfg: Config) -> int:

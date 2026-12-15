@@ -230,7 +230,13 @@ different from the sections below in these points:
   each command.
 - `integration` has `install(client, force)`, which gives a message for the
   user, and `check(client)` (see "Integration").
-- `tail` has `log`, `prompts(data)` and `format_tail(data, turns)`.
+- `tail` has `log(paths)`, which selects the log to read from the paths of the
+  session's logs on the server (in version 3 a fixed path; a Codex log has the
+  thread id in its path), `prompts(data)` and `format_tail(data, turns)`.
+- The harness API has the kits `plugin_version` and `cli_path` of "A kit
+  installs a plugin directory", and `render_skills()`, the skills with the
+  words of each registered harness, for a plugin that installs the skills into
+  its harness.
 - `sync` has `before_sweep(ctx)`, which links the child sessions of Claude
   Code (see "Changes to the adapter"), and `after_sync(ctx, session)`, which
   ends a session that continued in a background job of Claude Code.

@@ -18,13 +18,15 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import quote, unquote
 
 from hyperspace_client.kits.locks import holders, parse_locks
+from hyperspace_client.kits.plugin_dir import cli_path
+from hyperspace_client.kits.plugin_dir import version as plugin_version
 from hyperspace_client.kits.process import child_env, process_start, started_at
 from hyperspace_client.kits.tmux import (
     SOCKET,
@@ -53,8 +55,10 @@ __all__ = [
     "Tmux",
     "TmuxError",
     "child_env",
+    "cli_path",
     "holders",
     "parse_locks",
+    "plugin_version",
     "process_start",
     "started_at",
     "tmux_config",
@@ -82,6 +86,17 @@ def encode_segment(segment: str) -> str:
 
 def decode_segment(segment: str) -> str:
     return unquote(segment)
+
+
+def render_skills() -> dict[str, str]:
+    """The text of each Hyperspace skill, by name, with the words of each
+    registered harness. A plugin that installs the skills into its harness
+    renders them at its install (see "Integration" in the harness plugins
+    spec)."""
+    # A local import: `guidance` imports this module through `registry`.
+    from hyperspace_client import guidance, registry
+
+    return guidance.render_all(registry.harnesses())
 
 
 def aside_path(path: Path, stamp: int) -> Path:
@@ -505,8 +520,10 @@ class Hooks(Protocol):
 class Tail(Protocol):
     """The `tail` part: how `hyperspace tail` reads a session."""
 
-    # The session file path of the log that `tail` reads.
-    log: str
+    def log(self, paths: Sequence[str]) -> str | None:
+        """The session file path of the log that `tail` reads, from the
+        paths of the session's logs on the server, or None."""
+        ...
 
     def prompts(self, data: bytes) -> int:
         """The number of user prompts in `data`, a part of the log."""

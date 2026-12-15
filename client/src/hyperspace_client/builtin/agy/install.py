@@ -10,15 +10,14 @@ runs `agy plugin install` on that copy.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-import os
 import shutil
 import subprocess
-import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+from hyperspace_client.kits import plugin_dir as plugin_kit
 
 log = logging.getLogger("hyperspace")
 
@@ -32,16 +31,9 @@ _TIMEOUT = 60.0
 
 
 def version(client: str, source: Path = SOURCE) -> str:
-    """The plugin version for the client version `client`. A dev client
-    version can have a `+` part already; agy reads the version as text."""
-    digest = hashlib.sha256()
-    for path in sorted(p for p in source.rglob("*") if p.is_file()):
-        if "__pycache__" in path.parts:
-            continue
-        digest.update(str(path.relative_to(source)).encode() + b"\0")
-        digest.update(path.read_bytes() + b"\0")
-    sep = "." if "+" in client else "+"
-    return f"{client}{sep}{digest.hexdigest()[:8]}"
+    """The plugin version for the client version `client`. agy reads the
+    version as text."""
+    return plugin_kit.version(client, source)
 
 
 @dataclass(frozen=True)
@@ -79,17 +71,6 @@ def installed(agy: str) -> Installed | None:
                 found if isinstance(found, str) else None,
                 plugin.get("enabled") is not False,  # pyright: ignore[reportUnknownMemberType]
             )
-    return None
-
-
-def cli_path() -> str | None:
-    """The absolute path of the running CLI, for the hook script."""
-    found = shutil.which("hyperspace")
-    if found:
-        return os.path.realpath(found)
-    arg = sys.argv[0] if sys.argv else ""
-    if os.path.isabs(arg) and os.path.basename(arg) == "hyperspace":
-        return arg
     return None
 
 
@@ -139,7 +120,7 @@ def ensure(agy: str, state_dir: Path, client: str, force: bool = False) -> str:
         return "disabled by the user; not updated"
     if found is not None and found.version == want and not force:
         return f"{want} is installed"
-    install(agy, stage(state_dir, want, cli_path()))
+    install(agy, stage(state_dir, want, plugin_kit.cli_path()))
     return f"installed {want}"
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 from hyperspace_client import config as config_mod
@@ -142,10 +142,11 @@ class Integration:
 
 
 class Tail:
-    log = LOG
-
     def __init__(self, hctx: HarnessContext) -> None:
         pass
+
+    def log(self, paths: Sequence[str]) -> str | None:
+        return LOG if LOG in paths else None
 
     def prompts(self, data: bytes) -> int:
         return Agy.prompts(data)

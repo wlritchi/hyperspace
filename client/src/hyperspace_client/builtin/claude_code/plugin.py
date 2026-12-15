@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import shutil
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 import httpx
@@ -143,10 +143,11 @@ class Driver:
 
 
 class Tail:
-    log = TRANSCRIPT
-
     def __init__(self, hctx: HarnessContext) -> None:
         pass
+
+    def log(self, paths: Sequence[str]) -> str | None:
+        return TRANSCRIPT if TRANSCRIPT in paths else None
 
     def prompts(self, data: bytes) -> int:
         return ClaudeCode.prompts(data)

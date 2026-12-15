@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -293,7 +293,8 @@ class FakeHooks:
 
 @dataclass
 class FakeTail:
-    log: str = LOG
+    def log(self, paths: Sequence[str]) -> str | None:
+        return LOG if LOG in paths else None
 
     def prompts(self, data: bytes) -> int:
         return sum(1 for r in _records(data) if r.get("type") == "prompt")
