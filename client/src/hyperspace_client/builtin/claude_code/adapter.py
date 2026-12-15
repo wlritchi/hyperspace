@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -32,6 +32,7 @@ from typing import IO, TYPE_CHECKING, Any, cast
 
 from hyperspace_client.harness_api import (
     STUB_MAX,
+    Fork,
     LocalFile,
     LocalSession,
     aside_path,
@@ -946,14 +947,17 @@ class ClaudeCode:
 
     # --- Restore -------------------------------------------------------------
 
-    transcript_rel = TRANSCRIPT
     restores_children = False
     stub_reason = (
         "It is probably the id of a Claude Code background job, and the "
         "conversation is in the session that the job continued."
     )
 
-    def restore_target(self, session_id: str, workspace: str) -> Path:
+    @staticmethod
+    def main_log(paths: Sequence[str]) -> str:
+        return TRANSCRIPT
+
+    def restore_target(self, session_id: str, workspace: str, main: str) -> Path:
         return self.project_dir(workspace) / f"{session_id}.jsonl"
 
     def restore_path(self, target: Path, rel_path: str) -> Path | None:
@@ -985,6 +989,10 @@ class ClaudeCode:
         }
 
     @staticmethod
+    def after_restore(session_id: str, workspace: str) -> None:
+        return None
+
+    @staticmethod
     def resume_argv(session_id: str) -> list[str]:
         return ["claude", "--resume", session_id]
 
@@ -992,10 +1000,14 @@ class ClaudeCode:
 
     branch_logs: tuple[str, ...] = ()
 
+    @staticmethod
+    def fork_path(rel_path: str, fork: Fork) -> str:
+        return rel_path
+
     @classmethod
-    def fork_log(cls, rel_path: str, data: bytes, old_id: str, new_id: str) -> bytes:
+    def fork_log(cls, rel_path: str, data: bytes, fork: Fork) -> bytes:
         if rel_path.endswith(".jsonl"):
-            return cls.fork_records(data, old_id, new_id)
+            return cls.fork_records(data, fork.old_id, fork.new_id)
         return data
 
     @staticmethod
@@ -1905,6 +1917,10 @@ class ClaudeCode:
         record["respawnFlags"] = new
         # If Claude Code wrote the state after the read, keep its state.
         return _replace(path, json.dumps(record).encode(), seen)
+
+    @staticmethod
+    def depends_on(metadata: dict[str, Any]) -> list[str]:
+        return []
 
     @staticmethod
     def excerpt(transcript: Path) -> str | None:

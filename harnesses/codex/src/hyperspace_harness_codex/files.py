@@ -197,6 +197,9 @@ class CodexFiles:
     def sync_workspace(self, session_id: str, recorded: str | None) -> str | None:
         return None
 
+    def depends_on(self, metadata: dict[str, Any]) -> list[str]:
+        return []
+
     def excerpt(self, transcript: Path) -> str | None:
         text = rollout.last_reply(_tail(transcript))
         if text and len(text) > MAX_STATUS_EXCERPT:

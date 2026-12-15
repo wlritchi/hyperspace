@@ -247,17 +247,19 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 5
+### Interface version 6
 
-Version 5 is the interface of phase 5 (see "Phases"). In version 2, the
+Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
 events of "Hook events", and the core does the work of each event. In version
 3, the interface of phase 3, the core also does the tick of the launcher, and
 a driver gives the primitives of "Drivers". Version 4 adds `read` to the
 adapter, for the compressed rollouts of Codex. Version 5 adds two kits for the
-Codex driver, and a rule for the project of `attach --new`. The other parts
-wrap the code of the built-in harnesses, so that the phases change no
-behavior. Version 5 is different from the sections below in these points:
+Codex driver, and a rule for the project of `attach --new`. Version 6
+changes the restorer and the adapter for the Codex restore and fork (see
+"Changes to the adapter" and "Changes to the restorer"). The other parts wrap
+the code of the built-in harnesses, so that the phases change no behavior.
+Version 6 is different from the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -282,6 +284,15 @@ behavior. Version 5 is different from the sections below in these points:
 - The restorer has `stub_reason`, the text of a stub refusal, and
   `source_tool_results(config_dir, workspace, session_id)`, the directory of
   the tool results that the arrival notice names.
+- `depends_on` gives session ids of the same harness, not `SessionRef`s.
+  `main_log(paths)` selects the main log from the session file paths of the
+  session on the server; it does not use the metadata.
+  `restore_target(session_id, workspace, main)` gets that path, because the
+  file name of a Codex rollout is not known before the restore.
+- A fork gives the plugin a `Fork` (the old and the new id, the main log, and
+  the paths of the source). `fork_path(rel_path, fork)` gives the session file
+  path in the fork, because a Codex rollout has the thread id in its name.
+  `fork_log(rel_path, data, fork)` gives the content.
 - `hooks` has `translate`, `render`, `extra` and `start_notice`, and two
   attributes, `resume_event` and `sync_cwd` (see "Hook events").
 - `driver` gives `config_dir`, `unavailable()`, `direct_unavailable()` (why a
@@ -358,11 +369,16 @@ for each command.
 
 ### Changes to the restorer
 
-- `transcript_rel` becomes `main_log(metadata) -> str`, because the main log
-  of a Codex thread changes at a revert (X-3).
+- `transcript_rel` becomes `main_log(paths) -> str | None`, because the main
+  log of a Codex thread changes at a revert (X-3), and its name has the thread
+  id. `restore_target` gets the main log.
 - `after_restore(session_id, workspace) -> None`. An action in the harness
   after the files are in place and the lease is held, for example a change of
-  the directory of a Codex thread (X-13). Default: nothing.
+  the directory of a Codex thread (X-13). Default: nothing. If it fails, the
+  restore stays done, and the client logs a warning.
+- `fork_path(rel_path, fork) -> str`. The session file path of a file in the
+  fork, because the name of a Codex rollout has the thread id (X-1).
+  `fork_log` gets the same `Fork`.
 - The text of a stub refusal (today "Claude Code background job") comes from
   the plugin.
 
@@ -747,7 +763,7 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   start (X-23), the workspace as its `cwd`, no parent, and no launch link. If
   there is none, the TUI got no message: Codex wrote no rollout, and the
   daemon unloads the thread (X-12). `attach` gives the project to the new
-  thread (see "Interface version 5"). The user selected this on 2026-12-15.
+  thread (see "Interface version 6"). The user selected this on 2026-12-15.
 - `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
   `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the
   settings is not the home of the environment, the command starts with

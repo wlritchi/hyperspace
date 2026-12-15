@@ -16,6 +16,7 @@ import re
 import sqlite3
 import subprocess
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,7 @@ from urllib.parse import unquote, urlparse
 from hyperspace_client.builtin.agy import db as agy_db
 from hyperspace_client.builtin.agy.db import RowLog
 from hyperspace_client.harness_api import (
+    Fork,
     LocalFile,
     LocalSession,
     RestoreRefused,
@@ -592,12 +594,15 @@ class Agy:
 
     # --- Restore ------------------------------------------------------------------
 
-    transcript_rel = LOG
     restores_children = True
     # `is_stub_data` is never true for agy.
     stub_reason = ""
 
-    def restore_target(self, session_id: str, workspace: str) -> Path:
+    @staticmethod
+    def main_log(paths: Sequence[str]) -> str:
+        return LOG
+
+    def restore_target(self, session_id: str, workspace: str, main: str) -> Path:
         return self.log_path(session_id)
 
     def restore_path(self, target: Path, rel_path: str) -> Path | None:
@@ -701,6 +706,10 @@ class Agy:
     def arrival_paths(target: Path) -> dict[str, str]:
         return {}
 
+    @staticmethod
+    def after_restore(session_id: str, workspace: str) -> None:
+        return None
+
     def resume_argv(self, session_id: str) -> list[str]:
         return [self.agy, "--conversation", session_id]
 
@@ -710,7 +719,11 @@ class Agy:
     branch_logs: tuple[str, ...] = (ROWS,)
 
     @staticmethod
-    def fork_log(rel_path: str, data: bytes, old_id: str, new_id: str) -> bytes:
+    def fork_path(rel_path: str, fork: Fork) -> str:
+        return rel_path
+
+    @staticmethod
+    def fork_log(rel_path: str, data: bytes, fork: Fork) -> bytes:
         """The row log of the fork: a snapshot of the database that agy's
         `/fork` would make. The other logs do not contain the conversation
         id, and do not change."""
@@ -719,9 +732,9 @@ class Agy:
         snap = agy_db.replay(data)
         if not snap.schema.get("sql"):
             raise RestoreRefused("the backup of the conversation database is empty")
-        if not agy_db.fork(snap, old_id, new_id):
+        if not agy_db.fork(snap, fork.old_id, fork.new_id):
             raise RestoreRefused(
-                f"cannot fork {old_id}: its database has an unknown format"
+                f"cannot fork {fork.old_id}: its database has an unknown format"
             )
         return agy_db.dump(snap)
 
@@ -796,6 +809,10 @@ class Agy:
                 if isinstance(content, str) and content:
                     lines += ["", content]
         return "\n".join(lines).strip("\n")
+
+    @staticmethod
+    def depends_on(metadata: dict[str, Any]) -> list[str]:
+        return []
 
     @staticmethod
     def excerpt(transcript: Path) -> str | None:

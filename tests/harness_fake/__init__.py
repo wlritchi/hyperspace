@@ -35,6 +35,7 @@ from hyperspace_client.harness_api import (
     AttachWords,
     Current,
     DriverOptions,
+    Fork,
     Harness,
     HarnessContext,
     HarnessRestore,
@@ -103,7 +104,6 @@ class FakeFiles:
 
     root: Path
     harness: str = NAME
-    transcript_rel: str = LOG
     restores_children: bool = False
     stub_reason: str = "the log has no prompt"
     branch_logs: tuple[str, ...] = ()
@@ -181,7 +181,13 @@ class FakeFiles:
         path = self.log_path(session_id)
         return [path] if path.is_file() else []
 
-    def restore_target(self, session_id: str, workspace: str) -> Path:
+    def depends_on(self, metadata: dict[str, Any]) -> list[str]:
+        return []
+
+    def main_log(self, paths: Sequence[str]) -> str:
+        return LOG
+
+    def restore_target(self, session_id: str, workspace: str, main: str) -> Path:
         return self.log_path(session_id)
 
     def restore_path(self, target: Path, rel_path: str) -> Path | None:
@@ -206,10 +212,16 @@ class FakeFiles:
     def arrival_paths(self, target: Path) -> dict[str, str]:
         return {}
 
+    def after_restore(self, session_id: str, workspace: str) -> None:
+        return None
+
     def resume_argv(self, session_id: str) -> list[str]:
         return [sys.executable, PROGRAM, str(self.root), "run", session_id, "."]
 
-    def fork_log(self, rel_path: str, data: bytes, old_id: str, new_id: str) -> bytes:
+    def fork_path(self, rel_path: str, fork: Fork) -> str:
+        return rel_path
+
+    def fork_log(self, rel_path: str, data: bytes, fork: Fork) -> bytes:
         return data
 
     def fork_metadata(self, source: dict[str, Any]) -> dict[str, Any]:

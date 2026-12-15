@@ -154,7 +154,7 @@ What phase 2 did, in addition to the steps above:
 
 What phase 3 did, in addition to the steps above:
 
-- The interface is version 3 (see "Interface version 5" in the spec, which
+- The interface is version 3 (see "Interface version 6" in the spec, which
   also says what version 3 has). `harness_api.API_VERSION` is 3.
 - The user selected one shared form of the core tick on 2026-12-14 (see
   "Drivers" in the spec). It changes these details: the agy settle runs after
@@ -213,7 +213,7 @@ What phase 3 did, in addition to the steps above:
 What phase 4 did, in addition to the steps above:
 
 - Two `refactor` commits and one `fix` commit come before the `feat` commit.
-  The interface is version 4 (see "Interface version 5" in the spec):
+  The interface is version 4 (see "Interface version 6" in the spec):
   `Adapter.read` (the sync reads through a `Source`, which gives the bytes of
   `read` or of the file on disk), `Tail.log(paths)`, the kits `plugin_version`
   and `cli_path` (moved from the agy install to `kits/plugin_dir.py`), and
@@ -286,7 +286,7 @@ memory note on Codex probes), after `uv tool install` of the client with
 What phase 5 did, in addition to the steps above:
 
 - One `refactor`, two `feat` and one `fix` commit. The interface is version 5
-  (see "Interface version 5" in the spec): the kits `start_refusal` and
+  (see "Interface version 6" in the spec): the kits `start_refusal` and
   `session_vars`, and the project of `attach --new` after the settle for a
   `NewStart` with no session and no pid. Claude Code gives the session and agy
   the pid, so they do not take that path.

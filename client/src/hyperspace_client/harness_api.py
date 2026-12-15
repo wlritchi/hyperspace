@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 5 of the interface (`API_VERSION`). The `hooks` part
+This is version 6 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -72,7 +72,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 5
+API_VERSION = 6
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -185,6 +185,13 @@ class Adapter(Protocol):
         status write at the end of a turn, or None."""
         ...
 
+    def depends_on(self, metadata: dict[str, Any]) -> list[str]:
+        """Other sessions of the harness whose files the harness reads to
+        resume this session, from the metadata of this session. A restore
+        restores them first if this host has no copy, and a teleport does not
+        move them aside while this session is here."""
+        ...
+
 
 class RestoreRefused(Exception):
     """A restore that must stop before it changes local files. The message
@@ -204,11 +211,25 @@ class HarnessRestore(Protocol):
     def done(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class Fork:
+    """A fork of session `old_id` as `new_id`. `paths` are the session file
+    paths of the source on the server, and `main` is its main log."""
+
+    old_id: str
+    new_id: str
+    main: str
+    paths: tuple[str, ...]
+
+
 class Restorer(Adapter, Protocol):
     """An adapter that can restore and resume a session."""
 
-    # The session file path of the main log.
-    transcript_rel: str
+    def main_log(self, paths: Sequence[str]) -> str | None:
+        """The session file path of the main log, from the session file paths
+        of the session on the server. None if `paths` has no main log."""
+        ...
+
     # True if a restore of a session also restores its child sessions.
     restores_children: bool
     # The text of a refusal to restore a stub (see `is_stub_data`): what the
@@ -221,8 +242,10 @@ class Restorer(Adapter, Protocol):
         """The resumable local copies of the main log."""
         ...
 
-    def restore_target(self, session_id: str, workspace: str) -> Path:
-        """The local path of the main log after a restore into `workspace`."""
+    def restore_target(self, session_id: str, workspace: str, main: str) -> Path:
+        """The local path of the main log `main` (a session file path) after
+        a restore into `workspace`. Raise `RestoreRefused` if `main` is not
+        a path of the session."""
         ...
 
     def restore_path(self, target: Path, rel_path: str) -> Path | None:
@@ -258,6 +281,12 @@ class Restorer(Adapter, Protocol):
         """The local paths that the arrival record holds for the notice."""
         ...
 
+    def after_restore(self, session_id: str, workspace: str) -> None:
+        """Work in the harness after the restore wrote the files and took the
+        lease, for example a change of the directory of the session. Raise
+        OSError if it fails: the restore stays done."""
+        ...
+
     def resume_argv(self, session_id: str) -> list[str]:
         """The command that resumes the session in its workspace."""
         ...
@@ -266,8 +295,13 @@ class Restorer(Adapter, Protocol):
     # takes all other logs from their active generation.
     branch_logs: tuple[str, ...]
 
-    def fork_log(self, rel_path: str, data: bytes, old_id: str, new_id: str) -> bytes:
-        """The content of a log of session `old_id` in its fork `new_id`.
+    def fork_path(self, rel_path: str, fork: Fork) -> str:
+        """The session file path in the fork of the file `rel_path`. Raise
+        `RestoreRefused` to stop the fork."""
+        ...
+
+    def fork_log(self, rel_path: str, data: bytes, fork: Fork) -> bytes:
+        """The content in the fork of the log `rel_path` of the source.
         Raise `RestoreRefused` to stop the fork."""
         ...
 

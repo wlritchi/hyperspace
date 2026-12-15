@@ -30,6 +30,7 @@ import httpx
 from hyperspace_client.api import Api, ApiError, NotFound
 from hyperspace_client.harness_api import (
     STUB_MAX,
+    Fork,
     HarnessRestore,
     LocalFile,
     LocalSession,
@@ -551,7 +552,13 @@ def _restore(
             raise TeleportError("this host does not hold the lease")
     _check_lease(manifest, ctx.host, steal)
 
-    target = adapter.restore_target(session_id, workspace)
+    main = adapter.main_log([f["path"] for f in manifest["files"]])
+    if main is None:
+        raise TeleportError("the session has no restorable transcript")
+    try:
+        target = adapter.restore_target(session_id, workspace, main)
+    except RestoreRefused as exc:
+        raise TeleportError(str(exc)) from None
     others = [t for t in adapter.find_transcripts(session_id) if t != target]
     if others and not force:
         raise TeleportError(
@@ -604,7 +611,7 @@ def _restore(
         raise TeleportError("the session has no restorable transcript")
     transcript = next(data for _, path, data in prepared if path == target)
     if adapter.is_stub_data(transcript) and not force and not replay:
-        raise TeleportError(_stub_message(ctx, adapter, session_id, transcript))
+        raise TeleportError(_stub_message(ctx, adapter, session_id, transcript, main))
     try:
         step: HarnessRestore | None = adapter.prepare_restore(
             session_id,
@@ -709,9 +716,7 @@ def _restore(
     record.transcript = str(target)
     _note_lease(record, response["session"], ctx.host)
     # Metadata for later syncs comes from the restored transcript.
-    record.metadata = adapter.update_metadata(
-        {}, adapter.transcript_rel, target.read_bytes()
-    )
+    record.metadata = adapter.update_metadata({}, main, target.read_bytes())
     server_links = manifest.get("metadata", {}).get("links", {})
     for key in ("parent", "origin", "launch"):
         if key in server_links:
@@ -744,6 +749,10 @@ def _restore(
             arrival["source_tool_results"] = old
         ctx.state.add_arrival(harness, session_id, arrival)
     ctx.state.put(pending_key, "")
+    try:
+        adapter.after_restore(session_id, workspace)
+    except OSError as exc:
+        log.warning("%s: restored, but not prepared to resume: %s", session_id, exc)
     return result
 
 
@@ -775,10 +784,12 @@ def _save_log_cursor(
     )
 
 
-def _stub_message(ctx: Context, adapter: Restorer, sid: str, data: bytes) -> str:
+def _stub_message(
+    ctx: Context, adapter: Restorer, sid: str, data: bytes, main: str
+) -> str:
     """Why a restore of a stub stops, and the sessions that can hold its
     conversation: a session that continued in it, or one with its title."""
-    title = adapter.update_metadata({}, adapter.transcript_rel, data).get("title")
+    title = adapter.update_metadata({}, main, data).get("title")
     lines = [
         (
             f"the backup of {sid} holds no conversation, only records that name "
@@ -828,13 +839,13 @@ def fork(
     id; the adapter writes the copy in the harness's fork format; the new
     session's first sync uploads it and takes its lease."""
     harness = adapter.harness
-    main = adapter.transcript_rel
     manifest = ctx.api.manifest(harness, session_id)
     logs: dict[str, LogManifest] = {
         f["path"]: f for f in manifest["files"] if f["kind"] == "log"
     }
-    entry = logs.get(main)
-    if entry is None:
+    main = adapter.main_log(list(logs))
+    entry = logs.get(main) if main is not None else None
+    if main is None or entry is None:
         raise TeleportError("the session has no transcript on the server")
     generations = {g["id"]: g for g in entry["generations"]}
     if branch is None:
@@ -869,6 +880,7 @@ def fork(
         )
     event = ctx.api.fork(harness, session_id, branch, length)
     new_id = validate_session_id(event["session_id"])
+    plan = Fork(session_id, new_id, main, tuple(f["path"] for f in manifest["files"]))
     # `ctx.adapter` can be the adapter of a different harness; the sync of
     # the fork needs the adapter of the fork's harness.
     ctx = replace(ctx, adapter=adapter)
@@ -881,13 +893,17 @@ def fork(
         metadata: dict[str, Any] = {}
         for index, item in enumerate(manifest["files"]):
             validate_file_path(item["path"])
+            try:
+                new_path = validate_file_path(adapter.fork_path(item["path"], plan))
+            except RestoreRefused as exc:
+                raise TeleportError(str(exc)) from None
             if item["kind"] == "log":
                 gen = chosen.get(item["path"]) or _active(item)
                 data = _log_bytes(
                     ctx.api, harness, session_id, gen["id"], gen["length"]
                 )
                 try:
-                    data = adapter.fork_log(item["path"], data, session_id, new_id)
+                    data = adapter.fork_log(item["path"], data, plan)
                 except RestoreRefused as exc:
                     raise TeleportError(str(exc)) from None
             else:
@@ -899,7 +915,7 @@ def fork(
                     raise TeleportError(f"invalid download for {item['path']}")
             path = Path(temp) / str(index)
             path.write_bytes(data)
-            local = LocalFile(item["path"], item["kind"], path)
+            local = LocalFile(new_path, item["kind"], path)
             if item["kind"] == "log" or len(data) > CHUNK * 2:
                 metadata = syncer.sync_log(local, metadata)
             else:
