@@ -528,7 +528,8 @@ def test_a_teleport_to_a_different_workspace_and_back(
     assert copy.read_bytes().startswith(data) and copy.read_bytes() != data
     lease = agent.ctx.api.state("codex", sid)["lease"]
     assert (lease["state"], lease.get("host")) == ("held", "agent-1")
-    # A wake there runs a turn, and the log continues on the server.
+    # A wake of the thread on the new host runs a turn. The log of the thread
+    # continues on the server.
     agent.unload(sid)
     assert agent.driver.resume(sid, "go on", agent.workspace)
     agent.sync(sid)
@@ -571,7 +572,7 @@ def test_a_codex_fork_brings_its_base(laptop: Host, agent: Host) -> None:
     laptop.sync(ROOT)
     laptop.sync(FORK)
     assert laptop.ctx.api.manifest("codex", FORK)["metadata"]["bases"] == [ROOT]
-    # The base cannot leave while the fork reads it here.
+    # A teleport of the base is refused while the fork on this host reads it.
     with pytest.raises(TeleportError, match=f"{FORK} on this host read"):
         send(laptop.ctx, laptop.restorer, ROOT, "agent-1")
     send(laptop.ctx, laptop.restorer, FORK, "agent-1")

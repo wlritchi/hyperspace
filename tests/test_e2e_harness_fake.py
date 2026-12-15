@@ -353,7 +353,7 @@ def test_a_session_and_the_session_that_it_depends_on(
         {"type": "base", "session": BASE},
         {"type": "prompt", "text": "b"},
     )
-    # The base cannot leave while a session here reads its log.
+    # A teleport of the base is refused while a session on this host reads its log.
     with pytest.raises(TeleportError, match=f"{FORKED} on this host read"):
         send(laptop.ctx, laptop.files, BASE, "agent-1")
     assert laptop.files.find_transcripts(BASE)
