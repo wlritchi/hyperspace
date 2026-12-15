@@ -748,8 +748,8 @@ def test_a_restore_refuses_an_older_copy_that_differs(
 def test_a_restore_refuses_a_local_rollout_that_the_server_does_not_have(
     laptop: Host, agent: Host
 ) -> None:
-    """A local rollout that is not in the backup is a different copy, as
-    before: the restore refuses, and --force moves the whole copy aside."""
+    """A local rollout that is not in the backup is a different copy: the
+    restore refuses, and --force moves the whole copy aside."""
     first, back = kept_after_a_revert(laptop, agent)
     later = datetime.now(UTC) + timedelta(hours=2)
     local = write(
