@@ -481,7 +481,9 @@ class Actions:
         sid = row.session_id
         if row.action == ATTACH:
             assert row.local is not None
-            if row.holder is not None:
+            # A session that cannot move has no lease conflict to resolve
+            # here.
+            if row.holder is not None and _words(row.harness).moves:
                 self.tell(
                     f"{row.holder} holds the lease of {sid}. This host has a "
                     "stale copy: what you do here can conflict with it."

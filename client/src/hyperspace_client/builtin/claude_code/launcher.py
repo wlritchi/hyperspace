@@ -514,6 +514,8 @@ class Launcher:
     # Not used: Claude Code has no plugin that the launcher checks.
     plugin_active: bool = False
     # The jobs of the sessions, from the last `maintain`.
+    # The jobs of the last sweep that have a session, by short id. More
+    # than one job can have the same session.
     _jobs: dict[str, Job] = field(default_factory=dict[str, Job])
     _core: Ticker | None = None
     # Session id to the times of its recent resumes.
@@ -597,7 +599,8 @@ class Launcher:
     def sweep(self, live: list[str]) -> None:
         """`maintain`, then the idle stop of the core."""
         self._sweep(live)
-        self.core.stop_idle({sid: Live() for sid in self._jobs if sid in live})
+        sessions = {j.session_id for j in self._jobs.values()}
+        self.core.stop_idle({sid: Live() for sid in live if sid in sessions})
 
     def _sweep(self, live: list[str]) -> None:
         """Close the stopped jobs of `done` sessions. A job whose session is
@@ -611,7 +614,7 @@ class Launcher:
         jobs = adapter.jobs(state.continued_from(adapter.harness))
         end_continued(self.ctx, adapter, jobs=jobs)
         by_name = {j.short: j for j in jobs}
-        self._jobs = {j.session_id: j for j in jobs if j.session_id is not None}
+        self._jobs = {j.short: j for j in jobs if j.session_id is not None}
         entries = load_unclosed(state, adapter)
         for entry in entries.values():
             if kill_unconfirmed(str(entry.get("reason", ""))):
@@ -667,11 +670,9 @@ class Launcher:
         an attached client, or whose process has a cron or a wakeup, does not
         stop. The job stays: an attach or a wake starts it again. The sweep
         closes the job of a `done` session after its process stops."""
-        job = self._jobs.get(session_id)
-        if job is None:
-            return None
         idle = self.adapter.idle_since(session_id)
-        if idle is None or idle[0] != job.short:
+        job = self._jobs.get(idle[0]) if idle is not None else None
+        if idle is None or job is None or job.session_id != session_id:
             return None
         if self.ctx.state.timers(self.adapter.harness, session_id, self.wall()):
             return None
@@ -680,8 +681,9 @@ class Launcher:
         return idle[1]
 
     def stop(self, session_id: str, live: Live) -> None:
-        job = self._jobs.get(session_id)
-        if job is None:
+        idle = self.adapter.idle_since(session_id)
+        job = self._jobs.get(idle[0]) if idle is not None else None
+        if job is None or job.session_id != session_id:
             return
         code, output = self.run_rm([self.claude, "stop", job.short])
         if code == 0:
@@ -792,7 +794,7 @@ class Launcher:
             return Settled(stopped=True)
         return Settled(session=session_id)
 
-    # --- The entry points of before the core tick, for the tests ---------------
+    # --- Entry points for the tests: thin wrappers into the core tick -------------
 
     def final_heartbeat(self) -> None:
         self.core.final_heartbeat()

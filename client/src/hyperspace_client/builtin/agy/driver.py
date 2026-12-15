@@ -311,7 +311,7 @@ class AgyDriver:
             return
         log.info("%s: stopped the idle agy TUI %s", session_id, live.handle)
 
-    # --- The entry points of before the core tick, for the tests ---------------
+    # --- Entry points for the tests: thin wrappers into the core tick -------------
 
     def tick(self) -> list[str]:
         """One core tick (see `drivers.Ticker.tick`)."""

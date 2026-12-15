@@ -802,8 +802,8 @@ def test_harness_install(
     capsys: pytest.CaptureFixture[str],
     argv: list[str],
 ) -> None:
-    """`hyperspace harness install agy`, and the command of before the
-    `harness` command."""
+    """`hyperspace harness install agy` and its alias
+    `hyperspace agy-plugin install`."""
     monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(launch_common, "installed_version", lambda: "0.31.0")
     args = cli.build_parser().parse_args(argv)

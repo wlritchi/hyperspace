@@ -7,12 +7,11 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-Version 3 of the interface is that of phase 3 of the harness plugins plan.
-Its `hooks` part translates the hook payloads of the harness into the events
-of `HookEvent`, and `hook_core` does the work of each event. Its `driver`
-part gives the primitives of "Drivers" in the spec, and `drivers` does the
-work of each tick of the launcher. Its `sync` and `backfill` parts wrap the
-code of the built-in harnesses.
+This is version 3 of the interface (`API_VERSION`). The `hooks` part
+translates the hook payloads of the harness into the events of `HookEvent`,
+and `hook_core` does the work of each event. The `driver` part gives the
+primitives of "Drivers" in the spec, and `drivers` does the work of each
+tick of the launcher.
 """
 
 from __future__ import annotations

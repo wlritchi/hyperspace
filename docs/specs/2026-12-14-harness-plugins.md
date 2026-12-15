@@ -395,8 +395,7 @@ plugins. Each plugin gives them in `session_vars`. This replaces
 
 ## Drivers
 
-In phase 2 each driver had its own tick. Since phase 3 the core owns the tick,
-and a driver gives primitives.
+The core owns the tick of the launcher, and a driver gives primitives.
 
 The core tick (`drivers.Ticker`) does, for each driver, in this sequence:
 
@@ -406,7 +405,7 @@ The core tick (`drivers.Ticker`) does, for each driver, in this sequence:
 3. every 600 seconds, `check` of the `integration` part, if the plugin has
    one;
 4. the idle stop: for each live session that is idle (`idle_since`), the stop
-   time from its status on the server, as before phase 3, then `stop`;
+   time from its status on the server, then `stop`;
 5. with `--resume-held`, the restore of held sessions, with a doubling wait
    after a failure;
 6. the resume of sessions that need a process (wake spec), with the process
@@ -419,9 +418,9 @@ again. The log lines of the core tick start with `launcher: <harness>:`.
 
 A launcher runs the tickers of its drivers in one loop (`drivers.Group`). It
 holds the host lock of the `config_dir` of each driver. A launcher whose only
-harness is the default harness takes its lock with no check, as before
-phase 3. Other launchers check each driver with `unavailable()` at the start
-and every 600 seconds, and start a driver when it becomes available.
+harness is the default harness takes its lock with no check. Other launchers
+check each driver with `unavailable()` at the start and every 600 seconds, and
+start a driver when it becomes available.
 
 The primitives of a driver:
 
@@ -460,7 +459,7 @@ outside Hyperspace, the text for a new session that got no message,
 `a_session`, `needs` (what this host needs to run the harness), and `moves`:
 false if attach does not restore or move the sessions of the harness, as for
 agy today. A harness with no `restorer` part gets the general refusal. The
-messages of `attach` for Claude Code and agy are the messages of phase 2.
+messages of `attach` for Claude Code and agy do not change.
 
 ## Settings
 
@@ -481,10 +480,10 @@ The `integration` part gives:
 
 - `install(client, force) -> str` and `check(client) -> bool`.
   `hyperspace harness install <name>` runs `install`, and the core tick runs
-  `check` every 600 seconds, as it did for agy before phase 3. `check`
-  installs or updates the plugin for the client version `client`, if it is not
-  None and the settings permit it, and tells if the plugin is active.
-  `hyperspace agy-plugin install` stays as an alias.
+  `check` every 600 seconds. `check` installs or updates the plugin for the
+  client version `client`, if it is not None and the settings permit it, and
+  tells if the plugin is active. `hyperspace agy-plugin install` stays as an
+  alias.
 - `vocabulary`: the words of the brief and of the skills for this harness. The
   core has one text of the brief and of each skill, with fields: `ask_tool`
   (`AskUserQuestion`, `ask_question`, `request_user_input`), `skill_verb`

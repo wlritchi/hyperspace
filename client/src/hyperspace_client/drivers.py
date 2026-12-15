@@ -147,6 +147,10 @@ class Ticker:
             self._warn("%s: %s", type(exc).__name__, exc)
         return live
 
+    def live(self) -> list[str]:
+        """The live sessions of the driver."""
+        return list(self.driver.live())
+
     def final_heartbeat(self) -> None:
         d = self.driver
         send_heartbeat(
@@ -437,6 +441,8 @@ class Runner(Protocol):
 
     def tick(self) -> list[str]: ...
 
+    def live(self) -> list[str]: ...
+
     def final_heartbeat(self) -> None: ...
 
 
@@ -558,15 +564,19 @@ class Group:
                 # launcher sends the next heartbeat for the same source.
                 log.info("launcher: a launcher with --stay takes over; stopping")
                 return 0
-            if self.before_tick is not None:
-                try:
-                    self.before_tick()
-                except (ApiError, httpx.HTTPError, OSError) as exc:
-                    log.warning("launcher: %s: %s", type(exc).__name__, exc)
             live = False
-            for ticker in self.running():
-                if ticker.tick():
-                    live = True
+            try:
+                if self.before_tick is not None:
+                    self.before_tick()
+            except (ApiError, httpx.HTTPError, OSError) as exc:
+                # Skip the ticks; the next round tries again. The live
+                # sessions still count for the idle exit.
+                log.warning("launcher: %s: %s", type(exc).__name__, exc)
+                live = any(ticker.live() for ticker in self.running())
+            else:
+                for ticker in self.running():
+                    if ticker.tick():
+                        live = True
             if live:
                 last_live = self.clock()
             elif (
