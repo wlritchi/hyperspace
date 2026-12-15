@@ -1,17 +1,31 @@
 # vim: filetype=python
 """The restorer of the Codex plugin: the paths of a restore, the compressed
-copies, the move aside, and the rollouts of a fork (see "Restorer" in "The
+copies, the move aside, the rollouts of a fork, and the index row after a
+restore (see "Restorer" in "The
 Codex plugin" of the harness plugins spec)."""
 
 from __future__ import annotations
 
 import fcntl
 import os
+import sqlite3
 from pathlib import Path
 
 import pytest
 
-from codex_rollouts import FORK, ROOT, WS, fork_meta, line, meta, name, turn, write
+from codex_rollouts import (
+    FORK,
+    ROOT,
+    WS,
+    fork_meta,
+    index,
+    index_rows,
+    line,
+    meta,
+    name,
+    turn,
+    write,
+)
 from hyperspace_client.harness_api import (
     SURRENDERED,
     Fork,
@@ -21,6 +35,7 @@ from hyperspace_client.harness_api import (
 from hyperspace_client.state import State
 from hyperspace_harness_codex import rollout
 from hyperspace_harness_codex.driver import LOCK_DIR
+from hyperspace_harness_codex.index import Row
 from hyperspace_harness_codex.restore import CodexRestorer
 
 # The rollout ids of two reverts, and the id of a fork.
@@ -284,3 +299,56 @@ def test_after_restore_needs_the_daemon_only_for_a_new_directory(
     with open(path, "ab") as f:
         f.write(line("event_msg", own) + line("event_msg", other))
     restorer.after_restore(ROOT, "/elsewhere")
+
+
+# --- The index ---------------------------------------------------------------------
+
+
+def test_after_restore_makes_the_index_name_the_newest_rollout(
+    tmp_path: Path,
+) -> None:
+    """A row that names an older rollout, as after a revert on a different
+    host: Codex resumes the rollout of the row (X-33)."""
+    first = write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))
+    second = write(tmp_path, name(ROOT, LATER, REVERT), revert_meta(ROOT, ROOT))
+    index(tmp_path, [(ROOT, str(first), "a", "Bug hunt")])
+    restorer = CodexRestorer(tmp_path, "/nonexistent/codex")
+    restorer.after_restore(ROOT, WS)
+    assert index_rows(tmp_path)[ROOT] == (str(second), 0)
+    # The name that the user set stays.
+    assert restorer.index.get(ROOT) == Row(str(second), "a", "Bug hunt")
+    assert restorer.find_transcripts(ROOT) == [second]
+
+
+def test_after_restore_replaces_a_missing_or_archived_rollout(tmp_path: Path) -> None:
+    path = write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))
+    gone = tmp_path / "archived_sessions" / name(ROOT)
+    index(tmp_path, [(ROOT, str(gone), None, None)], archived=True)
+    CodexRestorer(tmp_path, "/nonexistent/codex").after_restore(ROOT, WS)
+    assert index_rows(tmp_path)[ROOT] == (str(path), 0)
+
+
+def test_after_restore_keeps_a_correct_row_and_no_row(tmp_path: Path) -> None:
+    path = write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))
+    write(tmp_path, name(FORK), fork_meta(FORK, ROOT) + turn("c", "d"))
+    index(tmp_path, [(ROOT, str(path), None, None)])
+    db = tmp_path / "state_5.sqlite"
+    before = db.stat().st_mtime_ns
+    restorer = CodexRestorer(tmp_path, "/nonexistent/codex")
+    restorer.after_restore(ROOT, WS)
+    restorer.after_restore(FORK, WS)
+    # Codex adds the row of FORK when it finds the rollout (X-30).
+    assert index_rows(tmp_path) == {ROOT: (str(path), 0)}
+    assert db.stat().st_mtime_ns == before
+
+
+def test_after_restore_with_an_unknown_index(tmp_path: Path) -> None:
+    write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))
+    db = sqlite3.connect(tmp_path / "state_5.sqlite")
+    db.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, title, name)")
+    db.execute("INSERT INTO threads VALUES (?, '/gone', NULL, NULL)", (ROOT,))
+    db.commit()
+    db.close()
+    restorer = CodexRestorer(tmp_path, "/nonexistent/codex")
+    with pytest.raises(OSError, match="cannot update the Codex index: unknown"):
+        restorer.after_restore(ROOT, WS)

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import time
 import uuid
 from collections.abc import Sequence
@@ -208,13 +209,15 @@ class CodexRestorer(codex_files.CodexFiles):
         return {}
 
     def after_restore(self, session_id: str, workspace: str) -> None:
-        """Give the thread the directory of the restore, if its rollout has
-        a different one: a resume with `cwd` writes it to the rollout and the
-        index, also with no turn (X-13, X-31). The thread then stays loaded
-        until the daemon unloads it (X-12)."""
+        """Make the index name the restored main log (see `_set_index`).
+        Then give the thread the directory of the restore, if its rollout
+        has a different one: a resume with `cwd` writes it to the rollout and
+        the index, also with no turn (X-13, X-31). The thread then stays
+        loaded until the daemon unloads it (X-12)."""
         logs = self.logs(session_id)
         if not logs:
             return
+        self._set_index(session_id, _plain(max(logs, key=codex_files.order)))
         main = self.local_main(session_id, logs)
         cwd = self.update_metadata(
             {}, codex_files.rel_path(main.name), rollout.read(main)
@@ -225,6 +228,25 @@ class CodexRestorer(codex_files.CodexFiles):
         with rpc.connect(self.home) as client:
             client.thread_resume(session_id, workspace)
         log.info("%s: the directory of the thread is now %s", session_id, workspace)
+
+    def _set_index(self, thread: str, main: Path) -> None:
+        """Make the index row of `thread`, if it has one, name `main`: the
+        newest rollout, which is the main log of the server, because the
+        restore moved each other local copy aside. Codex resumes the rollout
+        of the row, also if a newer one exists, and fails if its file is
+        missing (X-33). Such a row is on a host that had the thread before a
+        teleport or an archive."""
+        row = self.index.get(thread)
+        if row is None or row.rollout_path is None:
+            return
+        if os.path.abspath(row.rollout_path) == os.path.abspath(main):
+            return
+        try:
+            changed = self.index.set_rollout(thread, row.rollout_path, main)
+        except (sqlite3.Error, ValueError) as exc:
+            raise OSError(f"cannot update the Codex index: {exc}") from None
+        if changed:
+            log.info("%s: the Codex index now names %s", thread, main)
 
     def resume_argv(self, session_id: str) -> list[str]:
         return [*driver.program(self.bin, self.home), "resume", *self.args, session_id]

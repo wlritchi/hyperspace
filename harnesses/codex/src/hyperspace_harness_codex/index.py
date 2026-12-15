@@ -1,7 +1,9 @@
 """The thread index of Codex, `$CODEX_HOME/state_5.sqlite` (X-5 in the
-harness plugins spec). The plugin opens it read-only. Codex keeps it in WAL
-mode and writes it while the plugin reads, so the plugin reads all rows in
-one query and keeps them until the files of the database change."""
+harness plugins spec). Codex keeps it in WAL mode and writes it while the
+plugin reads, so the plugin reads all rows in one query and keeps them until
+the files of the database change. The plugin writes only the rollout path
+of a restored thread (`set_rollout`), as Codex does after a revert or an
+unarchive (X-33)."""
 
 from __future__ import annotations
 
@@ -17,6 +19,10 @@ NAME = "state_5.sqlite"
 # The columns that the plugin reads. A database without them has a schema
 # that the plugin does not know: it then reads no rows.
 _COLUMNS = frozenset({"id", "rollout_path", "title", "name"})
+# The columns that `set_rollout` writes.
+_WRITE_COLUMNS = frozenset({"id", "rollout_path", "archived", "archived_at"})
+# How long a write waits for a lock of Codex, in seconds.
+_WRITE_TIMEOUT = 5
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,28 @@ class Index:
 
     def get(self, thread: str) -> Row | None:
         return self.rows().get(thread)
+
+    def set_rollout(self, thread: str, old: str, new: Path) -> bool:
+        """Make `new` the rollout of `thread`, and the thread not archived,
+        if its row still names `old`. Return True if the row changed. Raise
+        `sqlite3.Error` if the write fails, and `ValueError` if the schema
+        is not known."""
+        db = sqlite3.connect(
+            f"{self.path.as_uri()}?mode=rw", uri=True, timeout=_WRITE_TIMEOUT
+        )
+        try:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            if not _WRITE_COLUMNS <= columns:
+                raise ValueError("unknown schema of the threads table")
+            with db:
+                found = db.execute(
+                    "UPDATE threads SET rollout_path = ?, archived = 0,"
+                    " archived_at = NULL WHERE id = ? AND rollout_path = ?",
+                    (str(new), thread, old),
+                )
+            return found.rowcount == 1
+        finally:
+            db.close()
 
     def _read(self) -> dict[str, Row]:
         try:

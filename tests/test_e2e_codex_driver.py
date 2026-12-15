@@ -15,13 +15,24 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from _hs import Server, make_server
-from codex_rollouts import FORK, ROOT, fork_meta, meta, name, turn, write
+from codex_rollouts import (
+    FORK,
+    ROOT,
+    fork_meta,
+    index,
+    index_rows,
+    meta,
+    name,
+    turn,
+    write,
+)
 from hyperspace_client import attach, registry
 from hyperspace_client.config import Config, harness_context
 from hyperspace_client.drivers import Ticker
@@ -586,3 +597,45 @@ def test_a_codex_fork_brings_its_base(laptop: Host, agent: Host) -> None:
     for sid in (ROOT, FORK):
         lease = agent.ctx.api.state("codex", sid)["lease"]
         assert (lease["state"], lease.get("host")) == ("held", "agent-1")
+
+
+REVERT = "019b2a10-0000-7000-8000-0000000000a1"
+
+
+def revert(h: Host, sid: str) -> Path:
+    """A revert of the thread, as Codex writes it: a new rollout with only a
+    `session_meta` that points into the old rollout, and the index row of
+    the new rollout (X-29)."""
+    later = datetime.now(UTC) + timedelta(hours=1)
+    stamp = later.strftime("%Y-%m-%dT%H-%M-%S")
+    base = {"thread_id": sid, "end_ordinal_exclusive": 3, "end_byte_offset": 99}
+    path = write(h.home, name(sid, stamp, REVERT), meta(sid, history_base=base))
+    index(h.home, [(sid, str(path), None, None)])
+    return path
+
+
+def test_a_teleport_back_after_a_revert_resumes_the_revert(
+    laptop: Host, agent: Host
+) -> None:
+    """The first host still has the index row of the old rollout. Codex
+    resumes the rollout of the row (X-33), so the restore changes the row."""
+    sid = launched(laptop)
+    laptop.sync(sid)
+    laptop.unload(sid)
+    [first] = rollouts(laptop, sid)
+    assert index_rows(laptop.home)[sid] == (str(first), 0)
+    send(laptop.ctx, laptop.restorer, sid, "agent-1")
+    restore(agent.ctx, agent.restorer, sid, agent.workspace)
+    agent.unload(sid)
+    newest = revert(agent, sid)
+    agent.sync(sid)
+    send(agent.ctx, agent.restorer, sid, "laptop")
+
+    restore(laptop.ctx, laptop.restorer, sid, laptop.workspace)
+    back = laptop.home / newest.relative_to(agent.home)
+    assert rollouts(laptop, sid) == [first, back]
+    assert index_rows(laptop.home)[sid] == (str(back), 0)
+    laptop.unload(sid)
+    assert laptop.driver.resume(sid, "after the revert")
+    assert b"after the revert" in back.read_bytes()
+    assert b"after the revert" not in first.read_bytes()

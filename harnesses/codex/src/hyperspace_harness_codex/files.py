@@ -84,7 +84,7 @@ class CodexFiles:
             for path in logs:
                 if rollout.plain_name(path.name) == want:
                     return path
-        return max(logs, key=_order)
+        return max(logs, key=order)
 
     def discover(self) -> list[LocalSession]:
         return [
@@ -255,7 +255,8 @@ def rel_path(name: str) -> str:
     return f"{LOGS}/{encode_segment(rollout.plain_name(name))}"
 
 
-def _order(path: Path) -> tuple[str, str]:
+def order(path: Path) -> tuple[str, str]:
+    """The sort key of Codex for the rollouts of one thread (X-30)."""
     parsed = rollout.parse_name(path.name)
     return parsed.order if parsed is not None else ("", "")
 
