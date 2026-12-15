@@ -297,14 +297,46 @@ class LocalRun:
     pid: int | None = None
 
 
+class ConfigError(Exception):
+    """The client is not configured, or the configuration is not valid. A
+    `Setting.check` raises it for a value that is not valid."""
+
+
+# The kinds of the value of a `Setting`. "text": a string. "list": a list of
+# strings; in the environment, a JSON list. "minutes": a whole number >= 0.
+# "flag": true or false; in the environment, also 1 or 0.
+SettingKind = Literal["text", "list", "minutes", "flag"]
+
+
+@dataclass(frozen=True)
+class Setting:
+    """A setting of a harness. See "Settings" in the harness plugins spec.
+    Its value comes from the variable `HYPERSPACE_<NAME>_<SETTING>`, then
+    from the table `[harness.<name>]` of config.toml."""
+
+    name: str
+    kind: SettingKind
+    default: Any
+    # Return the value, or raise ConfigError. The second argument is the
+    # name of the value, for the message.
+    check: Callable[[Any, str], Any] | None = None
+    # Names of the setting from before the tables: keys at the top level of
+    # config.toml, and variables. A variable comes before the table, and the
+    # table before a key.
+    aliases: tuple[str, ...] = ()
+    env_aliases: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class HarnessContext:
     """What each part of a harness gets: the client configuration, the
-    state directory of the client, and a logger."""
+    state directory of the client, a logger, and the values of the
+    harness's settings by name."""
 
     config: Config
     state_dir: Path
     log: logging.Logger
+    settings: Mapping[str, Any] = field(default_factory=dict[str, Any])
 
 
 @dataclass(frozen=True)
@@ -679,6 +711,8 @@ class Harness:
     # The name for persons, for example in the list of `attach`.
     display_name: str
     files: Callable[[HarnessContext], Adapter]
+    # The settings of the harness (see `Setting`).
+    settings: tuple[Setting, ...] = ()
     # The name of the harness's program in messages, for example in "this
     # host is at its limit of 10 <noun> processes". "": `display_name`.
     noun: str = ""

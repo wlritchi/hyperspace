@@ -157,9 +157,14 @@ def _setup_logging(cfg: Config, stderr: bool) -> None:
     root.setLevel(logging.INFO)
 
 
-def _hctx(cfg: Config) -> HarnessContext:
+def _hctx(cfg: Config, harness: Harness) -> HarnessContext:
     """The context of the parts of a harness plugin."""
-    return HarnessContext(cfg, cfg.state_dir, log)
+    return config_mod.harness_context(cfg, harness)
+
+
+def _default_files(cfg: Config) -> Adapter:
+    harness = registry.get(registry.DEFAULT)
+    return harness.files(_hctx(cfg, harness))
 
 
 def _context(cfg: Config, state: State) -> Context:
@@ -168,7 +173,7 @@ def _context(cfg: Config, state: State) -> Context:
     return Context(
         api=Api(url, token),
         state=state,
-        adapter=registry.get(registry.DEFAULT).files(_hctx(cfg)),
+        adapter=_default_files(cfg),
         host=cfg.host,
     )
 
@@ -178,18 +183,18 @@ def _harness_context(cfg: Config, ctx: Context, harness: Harness) -> Context:
     `ctx`. `ctx` itself if it has that adapter."""
     if ctx.adapter.harness == harness.name:
         return ctx
-    return Context(ctx.api, ctx.state, harness.files(_hctx(cfg)), ctx.host)
+    return Context(ctx.api, ctx.state, harness.files(_hctx(cfg, harness)), ctx.host)
 
 
 def _driver(cfg: Config, harness: Harness) -> DriverPart:
-    return require(harness, "driver", harness.driver)(_hctx(cfg))
+    return require(harness, "driver", harness.driver)(_hctx(cfg, harness))
 
 
 def _sync_steps(cfg: Config, name: str) -> SyncSteps | None:
     harness = registry.find(name)
     if harness is None or harness.sync is None:
         return None
-    return harness.sync(_hctx(cfg))
+    return harness.sync(_hctx(cfg, harness))
 
 
 def resolve_workspace(
@@ -314,7 +319,7 @@ def _hook_heartbeat(cfg: Config, ctx: Context, session_id: str, event: str) -> N
         return
     harness = registry.find(ctx.adapter.harness)
     if harness is not None and harness.driver is not None:
-        harness.driver(_hctx(cfg)).heartbeat(ctx, session_id, event)
+        harness.driver(_hctx(cfg, harness)).heartbeat(ctx, session_id, event)
 
 
 def _sweep(cfg: Config, ctx: Context, if_stale: float | None) -> int:
@@ -432,7 +437,7 @@ def cmd_agy_plugin(args: argparse.Namespace, cfg: Config) -> int:
     harness = registry.get("agy")
     integration = require(harness, "integration", harness.integration)
     try:
-        done = integration(_hctx(cfg)).install(client, force=True)
+        done = integration(_hctx(cfg, harness)).install(client, force=True)
     except OSError as exc:
         raise Exit(1, str(exc)) from None
     print(f"agy plugin: {done}")
@@ -1120,7 +1125,7 @@ def tail(
     found = registry.find(harness)
     if found is None or found.tail is None:
         found = registry.get(registry.DEFAULT)
-    part = require(found, "tail", found.tail)(_hctx(cfg or Config()))
+    part = require(found, "tail", found.tail)(_hctx(cfg or Config(), found))
     name, prompts, format_tail = part.log, part.prompts, part.format_tail
     manifest = api.manifest(harness, sid)
     entry = next(
@@ -1558,7 +1563,7 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         agy: attach.TmuxDriver | None = None
         tmux_harness = registry.find(attach.AGY)
         if tmux_harness is not None and tmux_harness.driver is not None:
-            tmux_driver = tmux_harness.driver(_hctx(cfg))
+            tmux_driver = tmux_harness.driver(_hctx(cfg, tmux_harness))
             if tmux_driver.unavailable() is None:
                 agy = cast(
                     attach.TmuxDriver,
@@ -1593,7 +1598,7 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             ctx,
             adapter,
             cast(attach.JobDriver, jobs),
-            cfg.claude_bin,
+            cfg.harness_settings(registry.get(registry.DEFAULT))["bin"],
             cwd,
             no_remote=args.no_remote,
             kube_context=cfg.attach_kube_context,
@@ -1664,7 +1669,7 @@ def cmd_backfill_status(args: argparse.Namespace, cfg: Config) -> int:
         raise Exit(2, "--rate must be more than 0")
 
     harness = registry.get(registry.DEFAULT)
-    backfill = require(harness, "backfill", harness.backfill)(_hctx(cfg))
+    backfill = require(harness, "backfill", harness.backfill)(_hctx(cfg, harness))
 
     def run(ctx: Context, _: Adapter) -> int:
         ctx.api.require_capability(CAP_SESSION_STATUS)
@@ -2040,7 +2045,7 @@ def new_harnesses(cfg: Config) -> list[str]:
     for h in registry.harnesses():
         if h.name not in allowed or h.driver is None:
             continue
-        if h.driver(_hctx(cfg)).unavailable() is not None:
+        if h.driver(_hctx(cfg, h)).unavailable() is not None:
             continue
         out.append(h.name)
     return out
@@ -2067,7 +2072,7 @@ def _alone(
     plugin = registry.find(names[0])
     if plugin is None or plugin.driver is None:
         return None
-    driver = plugin.driver(_hctx(cfg))
+    driver = plugin.driver(_hctx(cfg, plugin))
     if driver.run_alone is None:
         return None
     return plugin, driver, driver.run_alone
@@ -2099,7 +2104,7 @@ def _run_drivers(
         plugin = registry.find(name)
         if plugin is None or plugin.driver is None:
             continue
-        driver = plugin.driver(_hctx(cfg))
+        driver = plugin.driver(_hctx(cfg, plugin))
 
         def make(
             plugin: Harness = plugin, driver: DriverPart = driver
@@ -2216,7 +2221,7 @@ def _restorer(cfg: Config, ctx: Context, harness: str) -> Restorer:
     of the default harness, so that the request to the server gives the
     error."""
     plugin = registry.find(harness) or registry.get(registry.DEFAULT)
-    return require(plugin, "restorer", plugin.restorer)(_hctx(cfg))
+    return require(plugin, "restorer", plugin.restorer)(_hctx(cfg, plugin))
 
 
 def cmd_restore(args: argparse.Namespace, cfg: Config) -> int:

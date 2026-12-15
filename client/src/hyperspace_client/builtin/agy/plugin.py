@@ -10,6 +10,7 @@ from hyperspace_client import config as config_mod
 from hyperspace_client.builtin.agy import driver, hooks, install
 from hyperspace_client.builtin.agy.adapter import HARNESS as NAME
 from hyperspace_client.builtin.agy.adapter import LOG, SESSION_ENV, Agy
+from hyperspace_client.builtin.agy.settings import SETTINGS
 from hyperspace_client.harness_api import (
     API_VERSION,
     SOCKET,
@@ -70,12 +71,16 @@ class Driver:
 
     def __init__(self, hctx: HarnessContext) -> None:
         self.cfg = hctx.config
-        self.config_dir = Agy(agy=self.cfg.agy_bin).config_dir
+        self.agy: str = hctx.settings["bin"]
+        self.args: list[str] = hctx.settings["args"]
+        self.idle_stop: float = hctx.settings["idle_stop_minutes"] * 60.0
+        self.plugin: bool = hctx.settings["plugin"]
+        self.config_dir = Agy(agy=self.agy).config_dir
         self.run_alone: Callable[[Context, DriverOptions], int] | None = None
         self.close_job: Callable[[Context, str], None] | None = None
 
     def unavailable(self) -> str | None:
-        return driver.unavailable(self.cfg.agy_bin)
+        return driver.unavailable(self.agy)
 
     def direct_unavailable(self) -> str | None:
         return self.unavailable()
@@ -93,14 +98,14 @@ class Driver:
         if options.launches is not None:
             extra["launches"] = options.launches
         if options.launcher:
-            extra["idle_stop"] = cfg.agy_idle_stop_minutes * 60.0
-            extra["plugin_dir"] = cfg.state_dir if cfg.agy_plugin else None
+            extra["idle_stop"] = self.idle_stop
+            extra["plugin_dir"] = cfg.state_dir if self.plugin else None
         return driver.AgyDriver(
             ctx,
             cast(Agy, ctx.adapter),
             tmux,
             cfg.heartbeat_interval,
-            agy_args=cfg.launcher_agy_args,
+            agy_args=self.args,
             excluded=cfg.excludes,
             stay=options.stay,
             resume_held=options.resume_held,
@@ -115,10 +120,11 @@ class Driver:
 
 class Integration:
     def __init__(self, hctx: HarnessContext) -> None:
-        self.cfg = hctx.config
+        self.agy: str = hctx.settings["bin"]
+        self.state_dir = hctx.state_dir
 
     def install(self, client: str, force: bool) -> str:
-        return install.ensure(self.cfg.agy_bin, self.cfg.state_dir, client, force=force)
+        return install.ensure(self.agy, self.state_dir, client, force=force)
 
 
 class Tail:
@@ -135,7 +141,7 @@ class Tail:
 
 
 def _adapter(hctx: HarnessContext) -> Agy:
-    return Agy(agy=hctx.config.agy_bin, state_dir=hctx.state_dir)
+    return Agy(agy=hctx.settings["bin"], state_dir=hctx.state_dir)
 
 
 HARNESS = Harness(
@@ -144,6 +150,7 @@ HARNESS = Harness(
     display_name="Antigravity CLI",
     noun="agy",
     files=_adapter,
+    settings=SETTINGS,
     session_vars=(SESSION_ENV,),
     current_session=current_session,
     vocabulary=VOCABULARY,

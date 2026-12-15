@@ -34,7 +34,6 @@ ALLOWED: dict[tuple[str, str], str] = {
     ("cli.py", "cmd_attach"): "phase 3: attach uses only the driver primitives",
     ("cli.py", "build_parser"): "phase 3: the `agy-plugin` command",
     ("attach.py", "*"): "phase 3: attach uses only the driver primitives",
-    ("config.py", "*"): "phase 3: the settings tables of each harness",
 }
 
 

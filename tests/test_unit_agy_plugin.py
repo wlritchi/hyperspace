@@ -13,7 +13,7 @@ from typing import Any, cast
 
 import pytest
 
-from hyperspace_client import cli, hook_core, projects
+from hyperspace_client import cli, hook_core, projects, registry
 from hyperspace_client.builtin.agy import hooks as agy_hooks
 from hyperspace_client.builtin.agy import install as agy_install
 from hyperspace_client.builtin.agy import turns as agy_turns
@@ -650,17 +650,21 @@ def test_launch_runs_in_the_callers_harness(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_agy_plugin_settings(tmp_path: Path) -> None:
+    def agy(cfg: Config) -> tuple[int, bool]:
+        found = cfg.harness_settings(registry.get("agy"))
+        return found["idle_stop_minutes"], found["plugin"]
+
     cfg = load(env={}, path=tmp_path / "none.toml")
-    assert (cfg.agy_idle_stop_minutes, cfg.agy_plugin) == (10, True)
+    assert agy(cfg) == (10, True)
     path = tmp_path / "config.toml"
     path.write_text("agy_idle_stop_minutes = 0\nagy_plugin = false\n")
     cfg = load(env={}, path=path)
-    assert (cfg.agy_idle_stop_minutes, cfg.agy_plugin) == (0, False)
+    assert agy(cfg) == (0, False)
     cfg = load(
         env={"HYPERSPACE_AGY_IDLE_STOP_MINUTES": "30", "HYPERSPACE_AGY_PLUGIN": "true"},
         path=path,
     )
-    assert (cfg.agy_idle_stop_minutes, cfg.agy_plugin) == (30, True)
+    assert agy(cfg) == (30, True)
 
 
 # --- Idle stop -------------------------------------------------------------------------

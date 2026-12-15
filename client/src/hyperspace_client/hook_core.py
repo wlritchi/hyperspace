@@ -34,10 +34,9 @@ import httpx
 
 from hyperspace_client import launch_common, projects, registry, status
 from hyperspace_client.api import Api, ApiError
-from hyperspace_client.config import Config, ConfigError
+from hyperspace_client.config import Config, ConfigError, harness_context
 from hyperspace_client.harness_api import (
     Harness,
-    HarnessContext,
     HookEvent,
     HookKit,
     Hooks,
@@ -106,7 +105,7 @@ def handle(
 ) -> str:
     """Act on one hook call of `harness`. Return the text for the hook's
     stdout."""
-    hctx = HarnessContext(cfg, cfg.state_dir, log)
+    hctx = harness_context(cfg, harness)
     hooks = require(harness, "hooks", harness.hooks)(hctx)
     events = hooks.translate(payload, os.environ, notices)
     if not events:
@@ -335,7 +334,7 @@ class _Core:
             mark_resumed(self.state, session)
         api = Api(url, token, timeout=2.0, list_timeout=2.0)
         try:
-            hctx = HarnessContext(self.cfg, self.cfg.state_dir, log)
+            hctx = harness_context(self.cfg, self.harness)
             adapter = self.harness.files(hctx)
             ctx = Context(
                 api=api, state=self.state, adapter=adapter, host=self.cfg.host

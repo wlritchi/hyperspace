@@ -19,6 +19,7 @@ from hyperspace_client.builtin.claude_code.adapter import (
     TRANSCRIPT,
     ClaudeCode,
 )
+from hyperspace_client.builtin.claude_code.settings import SETTINGS
 from hyperspace_client.builtin.claude_code.status import end_continued
 from hyperspace_client.harness_api import (
     API_VERSION,
@@ -71,14 +72,17 @@ class Driver:
 
     def __init__(self, hctx: HarnessContext) -> None:
         self.cfg = hctx.config
+        self.claude: str = hctx.settings["bin"]
+        self.args: list[str] = hctx.settings["args"]
+        self.idle_stop: float = hctx.settings["idle_stop_minutes"] * 60.0
         self.config_dir = ClaudeCode().config_dir
         self.run_alone: Callable[[Context, DriverOptions], int] | None = self._run_alone
         self.close_job: Callable[[Context, str], None] | None = self._close_job
 
     def unavailable(self) -> str | None:
-        if shutil.which(self.cfg.claude_bin):
+        if shutil.which(self.claude):
             return None
-        return f"{self.cfg.claude_bin} not on the PATH"
+        return f"{self.claude} not on the PATH"
 
     def direct_unavailable(self) -> str | None:
         # The launcher reports a failed start of `claude` itself.
@@ -92,20 +96,20 @@ class Driver:
         if options.launches is not None:
             extra["launches"] = options.launches
         if options.launcher:
-            extra["idle_stop"] = cfg.idle_stop_minutes * 60.0
+            extra["idle_stop"] = self.idle_stop
         if options.interactive:
             extra["run_claude"] = launcher.run_bg_trusting
         return launcher.Launcher(
             ctx,
             cast(ClaudeCode, ctx.adapter),
-            cfg.claude_bin,
+            self.claude,
             cfg.heartbeat_interval,
             options.idle_exit,
             before_tick=options.before_tick,
             takeover=options.takeover,
             resume_held=options.resume_held,
             stay=options.stay,
-            claude_args=cfg.launcher_claude_args,
+            claude_args=self.args,
             workspace=options.workspace,
             version=options.version,
             **extra,
@@ -115,7 +119,7 @@ class Driver:
         return self.make(ctx, options).run()
 
     def _close_job(self, ctx: Context, job: str) -> None:
-        launcher.close_after_exit(ctx, ClaudeCode(), job, self.cfg.claude_bin)
+        launcher.close_after_exit(ctx, ClaudeCode(), job, self.claude)
 
     def heartbeat(self, ctx: Context, session_id: str, event: str) -> None:
         adapter = cast(ClaudeCode, ctx.adapter)
@@ -175,7 +179,7 @@ class Sync:
 
 class Backfill:
     def __init__(self, hctx: HarnessContext) -> None:
-        self.cfg = hctx.config
+        self.claude: str = hctx.settings["bin"]
 
     def select(
         self,
@@ -210,7 +214,7 @@ class Backfill:
             ctx,
             cast(ClaudeCode, ctx.adapter),
             candidates,
-            claude=self.cfg.claude_bin,
+            claude=self.claude,
             rate=rate,
             timeout=timeout,
             report=report,
@@ -226,6 +230,7 @@ HARNESS = Harness(
     name=NAME,
     display_name="Claude Code",
     files=_adapter,
+    settings=SETTINGS,
     session_vars=SESSION_VARS,
     current_session=current_session,
     resolve_current=resolve_current,

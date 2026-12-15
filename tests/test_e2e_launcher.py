@@ -27,7 +27,7 @@ import httpx
 import pytest
 
 from _hs import FakeClaude, Server, make_server, prompt, text_reply
-from hyperspace_client import harness_api, launch_common
+from hyperspace_client import harness_api, launch_common, registry
 from hyperspace_client.api import Api, ApiError
 from hyperspace_client.builtin.claude_code import adapter as claude_code_mod
 from hyperspace_client.builtin.claude_code import launcher as launcher_mod
@@ -55,13 +55,14 @@ from hyperspace_client.builtin.claude_code.launcher import (
     run_rm,
 )
 from hyperspace_client.builtin.claude_code.notices import session_start_notice
+from hyperspace_client.builtin.claude_code.settings import check_claude_args
 from hyperspace_client.cli import (
     _hook_heartbeat,
     _print_status_table,
     main,
     status_label,
 )
-from hyperspace_client.config import Config, ConfigError, check_claude_args, load
+from hyperspace_client.config import Config, ConfigError, load
 from hyperspace_client.drivers import Group
 from hyperspace_client.launch_common import (
     FOREIGN_LAUNCH,
@@ -1724,19 +1725,29 @@ def test_resumes_wait_while_the_host_runs_max_sessions(
     assert sum(len(d) for d in run._resumes.values()) == 4  # pyright: ignore[reportPrivateUsage]
 
 
+def claude_code(cfg: Config) -> dict[str, Any]:
+    """The settings of the harness `claude-code`."""
+    return cfg.harness_settings(registry.get("claude-code"))
+
+
 def test_idle_stop_minutes_config(tmp_path: Path) -> None:
     none = tmp_path / "none.toml"
-    assert load({}, none).idle_stop_minutes == 65
-    assert load({"HYPERSPACE_IDLE_STOP_MINUTES": "0"}, none).idle_stop_minutes == 0
+    assert claude_code(load({}, none))["idle_stop_minutes"] == 65
+    assert (
+        claude_code(load({"HYPERSPACE_IDLE_STOP_MINUTES": "0"}, none))[
+            "idle_stop_minutes"
+        ]
+        == 0
+    )
     toml = tmp_path / "config.toml"
     toml.write_text("idle_stop_minutes = 90\n")
-    assert load({}, toml).idle_stop_minutes == 90
+    assert claude_code(load({}, toml))["idle_stop_minutes"] == 90
     for bad in ("idle_stop_minutes = -1\n", "idle_stop_minutes = 1.5\n"):
         toml.write_text(bad)
         with pytest.raises(ConfigError, match="idle_stop_minutes"):
-            load({}, toml)
+            claude_code(load({}, toml))
     with pytest.raises(ConfigError, match="idle_stop_minutes"):
-        load({"HYPERSPACE_IDLE_STOP_MINUTES": "soon"}, none)
+        claude_code(load({"HYPERSPACE_IDLE_STOP_MINUTES": "soon"}, none))
 
 
 def test_launcher_max_sessions_config(tmp_path: Path) -> None:
@@ -3069,16 +3080,16 @@ def test_launcher_claude_args_config(tmp_path: Path) -> None:
     env = {
         "HYPERSPACE_LAUNCHER_CLAUDE_ARGS": '["--agent", "opus", "--permission-mode", "default"]'
     }
-    assert load(env, none).launcher_claude_args == [
+    assert claude_code(load(env, none))["args"] == [
         "--agent",
         "opus",
         "--permission-mode",
         "default",
     ]
-    assert load({}, none).launcher_claude_args == []
+    assert claude_code(load({}, none))["args"] == []
     toml = tmp_path / "config.toml"
     toml.write_text('launcher_claude_args = ["--agent", "sonnet"]\n')
-    assert load({}, toml).launcher_claude_args == ["--agent", "sonnet"]
+    assert claude_code(load({}, toml))["args"] == ["--agent", "sonnet"]
     for bad in (
         "not json",
         '"--agent"',
@@ -3095,7 +3106,7 @@ def test_launcher_claude_args_config(tmp_path: Path) -> None:
         '["-p=x"]',
     ):
         with pytest.raises(ConfigError):
-            load({"HYPERSPACE_LAUNCHER_CLAUDE_ARGS": bad}, none)
+            claude_code(load({"HYPERSPACE_LAUNCHER_CLAUDE_ARGS": bad}, none))
 
 
 @pytest.mark.parametrize(

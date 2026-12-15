@@ -9,13 +9,12 @@ import os
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
 from agy_db_fixture import add_step, ld, make_db
-from hyperspace_client import cli
+from hyperspace_client import cli, registry
 from hyperspace_client.api import Api
 from hyperspace_client.builtin.agy.adapter import DATA_ENV, LOG, Agy
 from hyperspace_client.builtin.agy.driver import (
@@ -24,8 +23,9 @@ from hyperspace_client.builtin.agy.driver import (
     Settled,
     unavailable,
 )
+from hyperspace_client.builtin.agy.settings import check_agy_args
 from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
-from hyperspace_client.config import Config, ConfigError, check_agy_args, load
+from hyperspace_client.config import Config, ConfigError, load
 from hyperspace_client.harness_api import (
     SURRENDERED,
     TMUX_CONF,
@@ -319,7 +319,8 @@ def test_agy_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     toml = tmp_path / "hyperspace" / "config.toml"
     toml.write_text('harnesses = ["claude-code"]\n')
     cfg = load()
-    assert (cfg.agy_bin, cfg.launcher_agy_args, cfg.harnesses) == (
+    agy = cfg.harness_settings(registry.get("agy"))
+    assert (agy["bin"], agy["args"], cfg.harnesses) == (
         "agy",
         ["--model", "m"],
         ["claude-code"],
@@ -664,6 +665,6 @@ def test_teleport_picks_the_adapter(
         cast(Api, None), cast(State, None), ClaudeCode(tmp_path / "claude"), "h"
     )
     monkeypatch.setattr(cli, "_with_context", lambda cfg, fn: fn(ctx, ctx.adapter))
-    cfg = cast(Config, SimpleNamespace(agy_bin="agy", state_dir=tmp_path / "state"))
+    cfg = Config(state_dir=tmp_path / "state")
     assert cli.cmd_teleport(argparse.Namespace(session=SID, to=None), cfg) == 0
     assert sent == [(want, SID)]

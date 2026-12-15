@@ -13,20 +13,16 @@ environment.
 | Checkpoint seconds |                           | `checkpoint_interval`|
 | Heartbeat seconds  |                           | `heartbeat_interval` |
 | Launcher idle exit |                           | `launcher_idle_exit` |
-| Claude Code binary | `HYPERSPACE_CLAUDE`       | `claude_bin`         |
-| Runner resume args | `HYPERSPACE_LAUNCHER_CLAUDE_ARGS` (JSON) | `launcher_claude_args` |
-| agy binary         | `HYPERSPACE_AGY`          | `agy_bin`            |
-| agy options        | `HYPERSPACE_LAUNCHER_AGY_ARGS` (JSON) | `launcher_agy_args` |
 | Launcher harnesses |                           | `harnesses`          |
 | Resume process cap | `HYPERSPACE_LAUNCHER_MAX_SESSIONS` | `launcher_max_sessions` |
-| Idle stop minutes  | `HYPERSPACE_IDLE_STOP_MINUTES` | `idle_stop_minutes` |
-| agy idle stop min. | `HYPERSPACE_AGY_IDLE_STOP_MINUTES` | `agy_idle_stop_minutes` |
-| agy plugin install | `HYPERSPACE_AGY_PLUGIN`   | `agy_plugin`         |
+| Harness settings   | `HYPERSPACE_<NAME>_<SETTING>` | `[harness.<name>]` |
 | Ways to reach host |                           | `reach`              |
 | Remote attach      |                           | `[attach]`           |
 
 With no token in the environment or a file, the token comes from the token
-cache or the system keyring (see `credentials`).
+cache or the system keyring (see `credentials`). Each harness plugin gives
+its settings (see "Settings" in the harness plugins spec). The client reads
+them when a command first uses the harness.
 """
 
 from __future__ import annotations
@@ -34,6 +30,7 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -45,6 +42,7 @@ from urllib.parse import urlsplit
 
 from hyperspace_client import credentials, registry
 from hyperspace_client.credentials import CredentialError, KeyringUse, TokenSource
+from hyperspace_client.harness_api import ConfigError, Harness, HarnessContext, Setting
 from hyperspace_client.reach import (
     DEFAULT_SSH,
     DEFAULT_VIA,
@@ -61,9 +59,7 @@ from hyperspace_protocol import (
     validate_host_name,
 )
 
-
-class ConfigError(Exception):
-    """The client is not configured, or the configuration is not valid."""
+log = logging.getLogger("hyperspace")
 
 
 def _xdg(name: str, default: str) -> Path:
@@ -123,27 +119,14 @@ class Config:
     heartbeat_interval: int = 60
     # Seconds with no live session before the launcher stops.
     launcher_idle_exit: float = 600.0
-    claude_bin: str = "claude"
-    # More Claude Code options for a runner's resumes, for example the model.
-    launcher_claude_args: list[str] = field(default_factory=list[str])
-    agy_bin: str = "agy"
-    # More agy options for each start of agy.
-    launcher_agy_args: list[str] = field(default_factory=list[str])
     # The harnesses that the launcher can run. None: all.
     harnesses: list[str] | None = None
     # True starts the launches of all hosts of the account, "own" starts only
     # the launches of this host, and False starts no launches.
     launches: bool | Literal["own"] = True
-    # No resume while this many Claude Code processes run on the host.
+    # No resume or launch while this many processes of a harness run on the
+    # host.
     launcher_max_sessions: int = 10
-    # The launcher stops the idle process of a `ready` or `waiting` session
-    # after this many minutes. 0 turns these stops off.
-    idle_stop_minutes: int = 65
-    # The same for the managed agy TUIs. The cache of agy does not depend on
-    # the process, so a stop costs no cache (see the agy plugin spec).
-    agy_idle_stop_minutes: int = 10
-    # True: the launcher installs and updates the agy plugin.
-    agy_plugin: bool = True
     # The ways to reach this host that it advertises. None: found at
     # registration (see `reach.detect`).
     reach: list[Way] | None = None
@@ -162,10 +145,31 @@ class Config:
     # Names from `REMOVED_OPTIONS` that config.toml contains. The client
     # ignores their values.
     removed_options: list[str] = field(default_factory=list[str])
+    # The tables `[harness.<name>]`, the top-level values of config.toml, and
+    # the environment, from which `harness_settings` reads the settings of a
+    # harness.
+    harness_tables: dict[str, dict[str, Any]] = field(
+        default_factory=dict[str, dict[str, Any]]
+    )
+    file_values: dict[str, Any] = field(default_factory=dict[str, Any])
+    environ: dict[str, str] = field(default_factory=dict[str, str])
+    _settings: dict[str, dict[str, Any]] = field(
+        default_factory=dict[str, dict[str, Any]]
+    )
 
     def excludes(self, workspace: str) -> bool:
         """True if `exclude_cwd` excludes the workspace."""
         return any(fnmatch.fnmatch(workspace, pattern) for pattern in self.exclude_cwd)
+
+    def harness_settings(self, harness: Harness) -> dict[str, Any]:
+        """The value of each setting of `harness`, read once. Raise
+        ConfigError for a value that is not valid."""
+        found = self._settings.get(harness.name)
+        if found is None:
+            table = self.harness_tables.get(harness.name, {})
+            found = _settings(harness, table, self.file_values, self.environ)
+            self._settings[harness.name] = found
+        return found
 
     def require_server(self) -> tuple[str, str]:
         """Return (url, token). Raise `ConfigError` if either is missing."""
@@ -202,105 +206,6 @@ class Config:
 # in `Config.removed_options`. The launcher writes a warning at its start (see
 # "The environment of a resume" in the spec).
 REMOVED_OPTIONS = ("launcher_env", "launcher_secret_env", "host_kind")
-
-# The launcher sets these itself. Another value of one of them would resume
-# the wrong session, fork a copy, or start a headless turn.
-_LAUNCHER_OWNS = frozenset(
-    {
-        "--name",
-        "--bg",
-        "--background",
-        "--resume",
-        "-r",
-        "--continue",
-        "-c",
-        "--fork-session",
-        "--session-id",
-        "--print",
-        "-p",
-    }
-)
-# The Claude Code options (2.1.301) that take all the arguments after them
-# up to the next option, also in the `--option=value` form. `claude --bg`
-# puts the options of a job before its first message, so such an option as
-# the last option of the list takes the message as one of its values, and
-# the job fails before it starts. `--plugin-dir` takes one value in 2.1.301,
-# but it is in the set because other versions can take a list.
-_VARIADIC = frozenset(
-    {
-        "--add-dir",
-        "--plugin-dir",
-        "--allowedTools",
-        "--allowed-tools",
-        "--betas",
-        "--channels",
-        "--dangerously-load-development-channels",
-        "--disallowedTools",
-        "--disallowed-tools",
-        "--file",
-        "--mcp-config",
-        "--tools",
-    }
-)
-
-
-# The agy options (1.5.22) that the driver sets itself, or that start a
-# session that is not a TUI.
-_AGY_OWNS = frozenset(
-    {
-        "--conversation",
-        "-r",
-        "--resume",
-        "--continue",
-        "-c",
-        "-i",
-        "--prompt-interactive",
-        "-p",
-        "--print",
-        "--prompt",
-        "--remote-agent",
-    }
-)
-
-
-def check_agy_args(value: object) -> list[str]:
-    """The launcher's extra agy options: a list of strings with no option
-    that the driver sets itself."""
-    if not isinstance(value, list) or not all(
-        isinstance(a, str) and a and "\0" not in a for a in value
-    ):
-        raise ConfigError("launcher_agy_args must be a list of non-empty strings")
-    args = cast(list[str], value)
-    for arg in args:
-        if arg == "--" or arg.split("=", 1)[0] in _AGY_OWNS:
-            raise ConfigError(f"launcher_agy_args cannot contain {arg}")
-    return args
-
-
-def check_claude_args(value: object) -> list[str]:
-    """The launcher's extra Claude Code options: a list of strings with no
-    option that the launcher sets itself, and whose last option does not
-    take a list of values."""
-    if not isinstance(value, list) or not all(
-        isinstance(a, str) and a and "\0" not in a for a in value
-    ):
-        raise ConfigError("launcher_claude_args must be a list of non-empty strings")
-    args = cast(list[str], value)
-    for arg in args:
-        # A bare "--" ends the options, and a group of short options such as
-        # "-pc" can hide a denied option, so permit neither.
-        short_group = arg.startswith("-") and not arg.startswith("--") and len(arg) > 2
-        if arg == "--" or short_group or arg.split("=", 1)[0] in _LAUNCHER_OWNS:
-            raise ConfigError(f"launcher_claude_args cannot contain {arg}")
-    last = next((a for a in reversed(args) if a.startswith("-")), "")
-    name = last.split("=", 1)[0]
-    if name in _VARIADIC:
-        raise ConfigError(
-            f"the last option of launcher_claude_args cannot be {name}, because "
-            "it would also take the launcher's first message as a value: put an "
-            "option that takes no list of values after it"
-        )
-    return args
 
 
 def check_token(token: str, where: str) -> str:
@@ -395,6 +300,105 @@ def _ssh(value: object, where: str) -> tuple[str, ...]:
     return ssh
 
 
+def harness_context(cfg: Config, harness: Harness) -> HarnessContext:
+    """The context of the parts of `harness`. Raise ConfigError if a value
+    of its settings is not valid."""
+    return HarnessContext(cfg, cfg.state_dir, log, cfg.harness_settings(harness))
+
+
+def _harness_tables(value: object) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict) or not all(
+        isinstance(t, dict) for t in cast(dict[str, object], value).values()
+    ):
+        raise ConfigError("harness must be a table of tables, one for each harness")
+    return cast(dict[str, dict[str, Any]], value)
+
+
+def env_name(harness: str, setting: str) -> str:
+    """The variable of a setting of a harness."""
+    return f"HYPERSPACE_{harness}_{setting}".upper().replace("-", "_")
+
+
+def _settings(
+    harness: Harness, table: dict[str, Any], data: dict[str, Any], env: dict[str, str]
+) -> dict[str, Any]:
+    names = {s.name for s in harness.settings}
+    for key in table:
+        if key not in names:
+            raise ConfigError(
+                f"harness.{harness.name}.{key} is not a setting of {harness.name}"
+            )
+    return {
+        s.name: _setting(harness.name, s, table, data, env) for s in harness.settings
+    }
+
+
+def _setting(
+    harness: str,
+    setting: Setting,
+    table: dict[str, Any],
+    data: dict[str, Any],
+    env: dict[str, str],
+) -> Any:
+    """The value of `setting`: from its variable or a variable of
+    `env_aliases`, else from the table, else from a key of `aliases`, else
+    the default. An empty variable is not set."""
+    own = f"harness.{harness}.{setting.name}"
+    # The name of a value from the environment in the messages of `check`.
+    known = setting.aliases[0] if setting.aliases else own
+    for var in dict.fromkeys((env_name(harness, setting.name), *setting.env_aliases)):
+        raw = env.get(var)
+        if raw:
+            return _check(setting, _from_env(setting, raw, var, known), known)
+    alias = next((a for a in setting.aliases if a in data), None)
+    if setting.name in table:
+        if alias is not None:
+            log.warning(
+                "config.toml has %s and %s; the client uses %s", own, alias, own
+            )
+        return _from_file(setting, table[setting.name], own)
+    if alias is not None:
+        return _from_file(setting, data[alias], alias)
+    return setting.default
+
+
+def _from_env(setting: Setting, raw: str, var: str, name: str) -> Any:
+    if setting.kind == "list":
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise ConfigError(f"{var} must be a JSON list of strings") from None
+    if setting.kind == "flag":
+        if raw.lower() not in _BOOLS:
+            raise ConfigError(f"{var} must be true or false")
+        return _BOOLS[raw.lower()]
+    if setting.kind == "minutes":
+        return _minutes(raw, name)
+    return raw
+
+
+def _from_file(setting: Setting, value: object, name: str) -> Any:
+    if setting.kind == "text":
+        # An empty value is not set.
+        return _check(setting, str(value) if value else setting.default, name)
+    if setting.kind == "flag" and not isinstance(value, bool):
+        raise ConfigError(f"{name} must be true or false")
+    if setting.kind == "minutes":
+        value = _minutes(value, name)
+    return _check(setting, value, name)
+
+
+def _check(setting: Setting, value: Any, name: str) -> Any:
+    if setting.check is not None:
+        return setting.check(value, name)
+    if setting.kind == "list" and (
+        not isinstance(value, list)
+        or not all(isinstance(a, str) and a for a in cast(list[object], value))
+    ):
+        raise ConfigError(f"{name} must be a list of non-empty strings")
+    return value
+
+
 def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
     env = dict(os.environ) if env is None else env
     path = path or Path(env.get("HYPERSPACE_CONFIG") or config_dir() / "config.toml")
@@ -455,32 +459,6 @@ def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
     if not isinstance(idle, int | float) or isinstance(idle, bool) or idle < 60:
         raise ConfigError("launcher_idle_exit must be a number of seconds >= 60")
     cfg.launcher_idle_exit = float(idle)
-    cfg.claude_bin = str(
-        env.get("HYPERSPACE_CLAUDE") or data.get("claude_bin") or "claude"
-    )
-    raw_args = env.get("HYPERSPACE_LAUNCHER_CLAUDE_ARGS")
-    if raw_args:
-        try:
-            claude_args: object = json.loads(raw_args)
-        except ValueError:
-            raise ConfigError(
-                "HYPERSPACE_LAUNCHER_CLAUDE_ARGS must be a JSON list of strings"
-            ) from None
-    else:
-        claude_args = data.get("launcher_claude_args", [])
-    cfg.launcher_claude_args = check_claude_args(claude_args)
-    cfg.agy_bin = str(env.get("HYPERSPACE_AGY") or data.get("agy_bin") or "agy")
-    raw_agy = env.get("HYPERSPACE_LAUNCHER_AGY_ARGS")
-    if raw_agy:
-        try:
-            agy_args: object = json.loads(raw_agy)
-        except ValueError:
-            raise ConfigError(
-                "HYPERSPACE_LAUNCHER_AGY_ARGS must be a JSON list of strings"
-            ) from None
-    else:
-        agy_args = data.get("launcher_agy_args", [])
-    cfg.launcher_agy_args = check_agy_args(agy_args)
     if "harnesses" in data:
         names: object = data["harnesses"]
         known = registry.names()
@@ -499,25 +477,10 @@ def load(env: dict[str, str] | None = None, path: Path | None = None) -> Config:
     if not isinstance(cap, int) or isinstance(cap, bool) or cap < 1:
         raise ConfigError("launcher_max_sessions must be a whole number >= 1")
     cfg.launcher_max_sessions = cap
-    cfg.idle_stop_minutes = _minutes(
-        env.get("HYPERSPACE_IDLE_STOP_MINUTES") or data.get("idle_stop_minutes", 65),
-        "idle_stop_minutes",
-    )
-    cfg.agy_idle_stop_minutes = _minutes(
-        env.get("HYPERSPACE_AGY_IDLE_STOP_MINUTES")
-        or data.get("agy_idle_stop_minutes", 10),
-        "agy_idle_stop_minutes",
-    )
-    plugin: object = data.get("agy_plugin", True)
-    flag = env.get("HYPERSPACE_AGY_PLUGIN")
-    if flag:
-        if flag.lower() not in _BOOLS:
-            raise ConfigError("HYPERSPACE_AGY_PLUGIN must be true or false")
-        plugin = _BOOLS[flag.lower()]
-    if not isinstance(plugin, bool):
-        raise ConfigError("agy_plugin must be true or false")
-    cfg.agy_plugin = plugin
     cfg.removed_options = [n for n in REMOVED_OPTIONS if n in data]
+    cfg.harness_tables = _harness_tables(data.get("harness", {}))
+    cfg.file_values = data
+    cfg.environ = env
     if "reach" in data:
         cfg.reach = _ways(data["reach"], "reach", trusted=False)
     _load_attach(cfg, data.get("attach", {}))
