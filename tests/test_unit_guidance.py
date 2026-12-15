@@ -25,9 +25,9 @@ def test_each_shared_skill_has_a_template() -> None:
 def test_the_skills_of_the_plugin_are_the_templates_with_the_builtin_words(
     name: str,
 ) -> None:
-    """The skills that the Claude Code plugin and the agy plugin install
-    are the rendered templates, word for word and line for line. After a
-    change of a template or a vocabulary, run
+    """The skills in `plugin/hyperspace/skills` are the templates rendered
+    with the built-in words. After a change of a template or a vocabulary,
+    run
     `python -m hyperspace_client.guidance plugin/hyperspace/skills`."""
     expected = (SKILLS / name / "SKILL.md").read_text()
     assert guidance.render_all(BUILTIN)[name] == expected

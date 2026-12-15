@@ -50,8 +50,8 @@ def _either(words: Sequence[str]) -> str:
 
 
 def _words(text: str) -> list[str]:
-    """The words of `text`. An inline code span is one word, also if it has
-    spaces, because prettier does not break it."""
+    """The words of `text`. An inline code span with spaces is one word,
+    because prettier does not break it."""
     out: list[str] = []
     for word in text.split():
         if out and out[-1].count("`") % 2 == 1:
