@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 6 of the interface (`API_VERSION`). The `hooks` part
+This is version 7 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -72,7 +72,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 6
+API_VERSION = 7
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -240,6 +240,16 @@ class Restorer(Adapter, Protocol):
 
     def find_transcripts(self, session_id: str) -> list[Path]:
         """The resumable local copies of the main log."""
+        ...
+
+    def other_copies(
+        self, session_id: str, target: Path, paths: Sequence[str]
+    ) -> list[Path]:
+        """The main logs of the local copies that a restore to `target` must
+        not keep. The restore refuses if there is one, and with --force it
+        moves each aside with `move_aside`. `paths` are the session file
+        paths of the session on the server. A local file at its restore
+        path is not such a copy: the restore compares it with the backup."""
         ...
 
     def restore_target(self, session_id: str, workspace: str, main: str) -> Path:

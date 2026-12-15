@@ -624,7 +624,9 @@ def _restore(
         target = adapter.restore_target(session_id, workspace, main)
     except RestoreRefused as exc:
         raise TeleportError(str(exc)) from None
-    others = [t for t in adapter.find_transcripts(session_id) if t != target]
+    others = adapter.other_copies(
+        session_id, target, [f["path"] for f in manifest["files"]]
+    )
     if others and not force:
         raise TeleportError(
             "a copy of this session is in another project directory: "

@@ -957,6 +957,12 @@ class ClaudeCode:
     def main_log(paths: Sequence[str]) -> str:
         return TRANSCRIPT
 
+    def other_copies(
+        self, session_id: str, target: Path, paths: Sequence[str]
+    ) -> list[Path]:
+        """Each local copy at a different place than `target`."""
+        return [t for t in self.find_transcripts(session_id) if t != target]
+
     def restore_target(self, session_id: str, workspace: str, main: str) -> Path:
         return self.project_dir(workspace) / f"{session_id}.jsonl"
 

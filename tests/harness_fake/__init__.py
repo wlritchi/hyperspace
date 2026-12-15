@@ -192,6 +192,12 @@ class FakeFiles:
     def main_log(self, paths: Sequence[str]) -> str:
         return LOG
 
+    def other_copies(
+        self, session_id: str, target: Path, paths: Sequence[str]
+    ) -> list[Path]:
+        """Each local copy at a different place than `target`."""
+        return [t for t in self.find_transcripts(session_id) if t != target]
+
     def restore_target(self, session_id: str, workspace: str, main: str) -> Path:
         return self.log_path(session_id)
 

@@ -151,6 +151,11 @@ class CodexRestorer(codex_files.CodexFiles):
             / parsed.renamed(parsed.thread, parsed.rollout)
         )
 
+    def other_copies(
+        self, session_id: str, target: Path, paths: Sequence[str]
+    ) -> list[Path]:
+        return [t for t in self.find_transcripts(session_id) if t != target]
+
     def restore_target(self, session_id: str, workspace: str, main: str) -> Path:
         path = self._local(session_id, main)
         if path is None:
