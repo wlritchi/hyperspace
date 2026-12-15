@@ -15,6 +15,9 @@ source of truth for the model, the protocol, and the security rules.
   harness plugins are in `client/src/hyperspace_client/builtin/`. They
   register in the entry point group `hyperspace.harnesses`, and `registry.py`
   loads them.
+- `harnesses/codex/`: `hyperspace-harness-codex`, the harness plugin for the
+  Codex CLI. It is a distribution of its own, so the tests do not install it:
+  they put its `src/` on the path and register it with `registry.use`.
 - `scripts/`: admin scripts. They run inside the server container, on the data
   directory.
 - `tests/`: `test_unit_*` and `test_e2e_*`. `tests/conftest.py` puts `lib/` on
@@ -26,7 +29,7 @@ source of truth for the model, the protocol, and the security rules.
   3.12, so check with `UV_PYTHON=3.12` before a push.
 - Format and lint: `uvx ruff@0.17.0 format` and `uvx ruff@0.17.0 check`.
 - Types:
-  `uvx --with-editable ./protocol --with-editable ./client pyright@1.1.408 protocol/src client/src`.
+  `uvx --with-editable ./protocol --with-editable ./client --with-editable ./harnesses/codex pyright@1.1.408 protocol/src client/src harnesses/codex/src`.
 - Markdown: `bunx prettier@3.9.10 --write '**/*.md'` (prose wraps at 78
   columns).
 - Skills: edit the templates in `client/src/hyperspace_client/skills/`, not

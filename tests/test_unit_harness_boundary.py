@@ -138,3 +138,34 @@ def test_each_allowed_entry_is_used() -> None:
                 used.add((rel, owners[number]))
                 used.add((rel, "*"))
     assert set(ALLOWED) - used == set()
+
+
+CODEX = Path(__file__).resolve().parent.parent / "harnesses/codex/src"
+
+
+def _runtime_imports(tree: ast.Module) -> set[str]:
+    """The modules that `tree` imports at run time: not in an
+    `if TYPE_CHECKING:` block."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "TYPE_CHECKING":
+            node.body = []
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module)
+        elif isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+    return found
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted(CODEX.rglob("*.py")),
+    ids=lambda p: p.relative_to(CODEX).as_posix(),
+)
+def test_the_codex_plugin_uses_only_the_harness_api(path: Path) -> None:
+    """A plugin imports nothing from the client but the harness API (see
+    "Terms" in the harness plugins spec)."""
+    found = _runtime_imports(ast.parse(path.read_text()))
+    client = {m for m in found if m.split(".")[0] == "hyperspace_client"}
+    assert client <= {"hyperspace_client.harness_api"}

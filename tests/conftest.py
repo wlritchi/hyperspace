@@ -12,7 +12,11 @@ import pytest
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _LIB = _TESTS_DIR.parent / "lib"
-for _p in (str(_LIB), str(_TESTS_DIR)):
+# The Codex plugin is not installed in the test environment, so that the
+# other tests see only the built-in harnesses. Its tests register it with
+# `registry.use`.
+_CODEX = _TESTS_DIR.parent / "harnesses" / "codex" / "src"
+for _p in (str(_LIB), str(_TESTS_DIR), str(_CODEX)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -52,6 +56,16 @@ def no_agy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HYPERSPACE_TMUX_SOCKET", f"hyperspace-test-{os.getpid()}")
     # The agy adapter writes its row logs in the client state directory.
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state-home"))
+
+
+@pytest.fixture(autouse=True)
+def no_codex(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the tests away from the user's Codex threads. The tests can run
+    inside a Codex thread, whose variables name it."""
+    for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setenv("HYPERSPACE_CODEX_BIN", "hyperspace-test-no-codex")
 
 
 @pytest.fixture(autouse=True)

@@ -22,6 +22,8 @@ loopback.
 #     "httpx2",
 #     "hyperspace-protocol",
 #     "hyperspace-client",
+#     "tomlkit",
+#     "websockets",
 # ]
 #
 # [tool.uv.sources]

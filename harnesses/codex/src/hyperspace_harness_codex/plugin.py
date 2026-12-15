@@ -1,0 +1,132 @@
+"""The parts of the Codex plugin. See "The Codex plugin" in the harness
+plugins spec. Phase 4 gives the files, the hooks, the install and the
+current session; the driver and the restorer come later."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+from hyperspace_client.harness_api import (
+    API_VERSION,
+    AttachWords,
+    Current,
+    Harness,
+    HarnessContext,
+    Setting,
+    Vocabulary,
+)
+from hyperspace_harness_codex import install, rollout
+from hyperspace_harness_codex.files import LOGS, NAME, CodexFiles, default_home
+from hyperspace_harness_codex.hooks import ASK_TOOL, Hooks
+
+# The variables of a thread that Codex gives the commands of the agent
+# (X-15). `CODEX_TOOL_CALL_ID` shows that Codex started the command itself.
+THREAD_VAR = "CODEX_THREAD_ID"
+TOOL_CALL_VAR = "CODEX_TOOL_CALL_ID"
+SESSION_VARS = (THREAD_VAR, "CODEX_SESSION_ID", TOOL_CALL_VAR)
+
+SETTINGS = (
+    Setting("bin", "text", "codex"),
+    # The Codex home. "": `$CODEX_HOME`, else `~/.codex`.
+    Setting("home", "text", ""),
+    # True: the launcher installs and updates the Codex plugin.
+    Setting("plugin", "flag", True),
+)
+
+_SANDBOX_NOTE = (
+    "run `hyperspace` commands with `sandbox_permissions: "
+    '"require_escalated"`: the CLI needs the Hyperspace configuration, local '
+    "state, and network access, which the sandbox of Codex blocks."
+)
+_SANDBOX = _SANDBOX_NOTE[0].upper() + _SANDBOX_NOTE[1:]
+
+# The words of the session brief and of the skills.
+VOCABULARY = Vocabulary(
+    ask_tool=ASK_TOOL,
+    skill_verb="read",
+    local_events="this Codex thread (a background command or a subagent)",
+    brief_lines=(_SANDBOX,),
+    skill_notes={
+        "sandbox": f"In Codex, {_SANDBOX_NOTE}",
+        "launch_sandbox": f"In Codex, {_SANDBOX_NOTE}",
+    },
+)
+
+WORDS = AttachWords(a_session="a Codex session", needs="codex", moves=False)
+
+
+def current_session(env: Mapping[str, str]) -> Current | None:
+    """The thread of the agent that runs this command. Codex sets
+    `CODEX_TOOL_CALL_ID` for each command of the agent, so the result is
+    direct."""
+    sid = env.get(THREAD_VAR)
+    if not sid:
+        return None
+    return Current(sid, THREAD_VAR, direct=bool(env.get(TOOL_CALL_VAR)))
+
+
+def home(hctx: HarnessContext) -> Path:
+    found: str = hctx.settings.get("home") or ""
+    return Path(found).expanduser() if found else default_home()
+
+
+def _files(hctx: HarnessContext) -> CodexFiles:
+    return CodexFiles(home(hctx))
+
+
+class Integration:
+    def __init__(self, hctx: HarnessContext) -> None:
+        self.codex = install.Codex(hctx.settings["bin"], home(hctx))
+        self.state_dir = hctx.state_dir
+        self.plugin: bool = hctx.settings["plugin"]
+
+    def install(self, client: str, force: bool) -> str:
+        return install.ensure(self.codex, self.state_dir, client, force=force)
+
+    def check(self, client: str | None) -> bool:
+        return install.check(
+            self.codex, self.state_dir if self.plugin else None, client
+        )
+
+
+class Tail:
+    def __init__(self, hctx: HarnessContext) -> None:
+        pass
+
+    def log(self, paths: Sequence[str]) -> str | None:
+        """The newest rollout: its name starts with its local time."""
+        logs = [p for p in paths if p.startswith(f"{LOGS}/")]
+        return max(logs) if logs else None
+
+    def prompts(self, data: bytes) -> int:
+        return sum(1 for m in rollout.messages(data) if m.role == "user")
+
+    def format_tail(self, data: bytes, turns: int) -> str:
+        found = rollout.messages(data)
+        starts = [i for i, m in enumerate(found) if m.role == "user"]
+        first = starts[-turns] if 0 < turns <= len(starts) else 0
+        lines: list[str] = []
+        for m in found[first:]:
+            if m.role == "user":
+                lines += ["", "> user", m.text]
+            elif m.text:
+                lines += ["", m.text]
+        return "\n".join(lines).strip("\n")
+
+
+HARNESS = Harness(
+    api_version=API_VERSION,
+    name=NAME,
+    display_name="Codex CLI",
+    noun="codex",
+    files=_files,
+    settings=SETTINGS,
+    session_vars=SESSION_VARS,
+    current_session=current_session,
+    vocabulary=VOCABULARY,
+    attach_words=WORDS,
+    hooks=Hooks,
+    integration=Integration,
+    tail=Tail,
+)

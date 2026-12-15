@@ -1,0 +1,7 @@
+{
+  "name": "hyperspace",
+  "version": "0.0.0",
+  "description": "Back up Codex threads to a Hyperspace server, keep their session status, and give the agent the Hyperspace brief, notices and skills",
+  "hooks": "./hooks/hooks.json",
+  "skills": "./skills/"
+}
