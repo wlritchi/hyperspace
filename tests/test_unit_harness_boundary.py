@@ -30,9 +30,7 @@ SPEC_NAME = re.compile(r"\bspecs?\b")
 ALLOWED: dict[tuple[str, str], str] = {
     ("registry.py", "DEFAULT"): "the default harness of a command",
     ("registry.py", "FIRST"): "the order of 'The current session'",
-    ("cli.py", "cmd_agy_plugin"): "phase 3: `hyperspace harness install`",
     ("cli.py", "cmd_attach"): "phase 3: attach uses only the driver primitives",
-    ("cli.py", "build_parser"): "phase 3: the `agy-plugin` command",
     ("attach.py", "*"): "phase 3: attach uses only the driver primitives",
 }
 

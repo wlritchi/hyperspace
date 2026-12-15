@@ -428,19 +428,20 @@ def cmd_logout(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
-def cmd_agy_plugin(args: argparse.Namespace, cfg: Config) -> int:
-    """Install or update the Hyperspace plugin of agy now, also if the
-    setting `agy_plugin` is off or the user disabled the plugin."""
+def cmd_harness_install(args: argparse.Namespace, cfg: Config) -> int:
+    """Install or update the Hyperspace plugin of a harness now, also if a
+    setting turns off its install by the launcher, or the user disabled the
+    plugin."""
     client = launch_common.installed_version()
     if client is None:
         raise Exit(1, "the version of this client is not known")
-    harness = registry.get("agy")
+    harness = registry.get(args.name)
     integration = require(harness, "integration", harness.integration)
     try:
         done = integration(_hctx(cfg, harness)).install(client, force=True)
     except OSError as exc:
         raise Exit(1, str(exc)) from None
-    print(f"agy plugin: {done}")
+    print(f"{harness.name} plugin: {done}")
     return 0
 
 
@@ -2712,12 +2713,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_launcher)
 
-    p = sub.add_parser("agy-plugin", help="the Hyperspace plugin of agy")
-    agy_sub = p.add_subparsers(dest="agy_command", required=True)
-    q = agy_sub.add_parser(
-        "install", help="install or update the plugin for this client version"
+    p = sub.add_parser("harness", help="the harness plugins")
+    harness_sub = p.add_subparsers(dest="harness_command", required=True)
+    q = harness_sub.add_parser(
+        "install",
+        help="install or update the Hyperspace plugin of a harness for this "
+        "client version",
     )
-    q.set_defaults(func=cmd_agy_plugin)
+    q.add_argument("name", choices=registry.names(), help="the harness")
+    q.set_defaults(func=cmd_harness_install)
+    # `<harness>-plugin install`: an alias of `harness install` from before
+    # the `harness` command (see "Compatibility" in the harness plugins spec).
+    aliases = {f"{name}-plugin" for name in registry.names()}
+    for name in registry.names():
+        p = sub.add_parser(f"{name}-plugin")
+        plugin_sub = p.add_subparsers(dest="plugin_command", required=True)
+        q = plugin_sub.add_parser(
+            "install", help="the same as `hyperspace harness install`"
+        )
+        q.set_defaults(func=cmd_harness_install, name=name)
 
     p = sub.add_parser(
         "hook", help="harness hooks: read the hook's JSON on stdin and act on it"
@@ -2734,6 +2748,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"the harness that runs the hook (default: {registry.DEFAULT})",
     )
     p.set_defaults(func=cmd_hook)
+    # The usage line shows no alias of `harness install`.
+    shown = [n for n in sub.choices if n not in aliases]
+    sub.metavar = "{" + ",".join(shown) + "}"
     return parser
 
 

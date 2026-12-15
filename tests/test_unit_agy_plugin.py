@@ -13,7 +13,7 @@ from typing import Any, cast
 
 import pytest
 
-from hyperspace_client import cli, hook_core, projects, registry
+from hyperspace_client import cli, hook_core, launch_common, projects, registry
 from hyperspace_client.builtin.agy import hooks as agy_hooks
 from hyperspace_client.builtin.agy import install as agy_install
 from hyperspace_client.builtin.agy import turns as agy_turns
@@ -791,3 +791,25 @@ def test_a_tmux_error_does_not_stop_the_tick(driver: AgyDriver) -> None:
     record_turn(driver, ended=1.0)
     driver.tmux.clients = fail  # type: ignore[method-assign]
     assert stop(driver) == []
+
+
+@pytest.mark.parametrize(
+    "argv", [["harness", "install", "agy"], ["agy-plugin", "install"]]
+)
+def test_harness_install(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    """`hyperspace harness install agy`, and the command of before the
+    `harness` command."""
+    monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(launch_common, "installed_version", lambda: "0.31.0")
+    args = cli.build_parser().parse_args(argv)
+    cfg = load(env={"HYPERSPACE_AGY": str(FAKE_AGY)}, path=tmp_path / "none.toml")
+    cfg.state_dir = tmp_path / "state"
+    assert args.func(args, cfg) == 0
+    assert capsys.readouterr().out.startswith("agy plugin: installed 0.31.0+")
+    found = agy_install.installed(str(FAKE_AGY))
+    assert found is not None and found.enabled
