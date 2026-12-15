@@ -172,8 +172,12 @@ class CodexFiles:
         title = row.display_title if row is not None else None
         return {"title": title[:_TITLE_MAX]} if title else {}
 
+    def first_meta(self, path: Path) -> dict[str, Any] | None:
+        """The `session_meta` at the start of the rollout `path`."""
+        return rollout.first_meta(_head(path))
+
     def first_cwd(self, session: LocalSession) -> str | None:
-        meta = rollout.first_meta(_head(session.transcript))
+        meta = self.first_meta(session.transcript)
         cwd = meta.get("cwd") if meta is not None else None
         return cwd if isinstance(cwd, str) else None
 

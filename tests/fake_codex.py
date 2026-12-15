@@ -13,6 +13,9 @@ Codex 0.177.4 does (see "Facts about Codex" in the harness plugins spec):
 - `codex app-server`: JSON-RPC on stdin and stdout, one message a line.
   `initialize` must come first. `hooks/list` gives the hooks of the
   installed plugins, with their trust from `config.toml`.
+- `codex app-server daemon start` and `stop`: start or stop
+  `fake_codex_daemon.py` with the Python of `FAKE_CODEX_PYTHON`, and print
+  the JSON line of Codex.
 
 `FAKE_CODEX_FAIL` names a subcommand (`plugin`, `app-server`) that fails.
 """
@@ -21,7 +24,10 @@ import hashlib
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -198,6 +204,54 @@ def app_server() -> int:
     return 0
 
 
+def _daemon_pid() -> int | None:
+    try:
+        pid = json.loads((HOME / "app-server-daemon" / "daemon.pid").read_text())["pid"]
+        os.kill(pid, 0)
+    except (OSError, ValueError, KeyError):
+        return None
+    return pid
+
+
+def _wait(check: Any) -> bool:
+    deadline = time.monotonic() + 10
+    while not check():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def daemon(args: list[str]) -> int:
+    pid = _daemon_pid()
+    if args == ["start"]:
+        if pid is not None:
+            print(json.dumps({"status": "alreadyRunning", "backend": "pid"}))
+            return 0
+        python = os.environ.get("FAKE_CODEX_PYTHON", sys.executable)
+        script = Path(__file__).resolve().parent / "fake_codex_daemon.py"
+        with open(HOME / "fake-daemon.log", "ab") as errors:
+            subprocess.Popen(
+                [python, str(script)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
+                start_new_session=True,
+            )
+        if not _wait(lambda: _daemon_pid() is not None):
+            print("fake daemon did not start", file=sys.stderr)
+            return 1
+        print(json.dumps({"status": "started", "pid": _daemon_pid()}))
+        return 0
+    if args == ["stop"]:
+        if pid is not None:
+            os.kill(pid, signal.SIGTERM)
+            _wait(lambda: _daemon_pid() is None)
+        print(json.dumps({"status": "stopped"}))
+        return 0
+    return 2
+
+
 def main(args: list[str]) -> int:
     log_call(args)
     if args and args[0] == os.environ.get("FAKE_CODEX_FAIL"):
@@ -205,6 +259,8 @@ def main(args: list[str]) -> int:
         return 1
     if args[:1] == ["plugin"]:
         return plugin(args[1:])
+    if args[:2] == ["app-server", "daemon"]:
+        return daemon(args[2:])
     if args[:1] == ["app-server"]:
         return app_server()
     print(f"fake codex: not supported: {args}", file=sys.stderr)

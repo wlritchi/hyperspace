@@ -1,6 +1,5 @@
 """The parts of the Codex plugin. See "The Codex plugin" in the harness
-plugins spec. Phase 4 gives the files, the hooks, the install and the
-current session; the driver and the restorer come later."""
+plugins spec. The restorer comes later."""
 
 from __future__ import annotations
 
@@ -16,7 +15,7 @@ from hyperspace_client.harness_api import (
     Setting,
     Vocabulary,
 )
-from hyperspace_harness_codex import install, rollout
+from hyperspace_harness_codex import driver, install, rollout
 from hyperspace_harness_codex.files import LOGS, NAME, CodexFiles, default_home
 from hyperspace_harness_codex.hooks import ASK_TOOL, Hooks
 
@@ -28,6 +27,8 @@ SESSION_VARS = (THREAD_VAR, "CODEX_SESSION_ID", TOOL_CALL_VAR)
 
 SETTINGS = (
     Setting("bin", "text", "codex"),
+    # More options of the Codex TUI, for each attach.
+    Setting("args", "list", [], check=driver.check_args),
     # The Codex home. "": `$CODEX_HOME`, else `~/.codex`.
     Setting("home", "text", ""),
     # True: the launcher installs and updates the Codex plugin.
@@ -53,7 +54,20 @@ VOCABULARY = Vocabulary(
     },
 )
 
-WORDS = AttachWords(a_session="a Codex session", needs="codex", moves=False)
+# The words of `hyperspace attach` for the sessions of Codex.
+WORDS = AttachWords(
+    running="loaded",
+    no_process="not loaded",
+    terminal=(
+        "{sid} is loaded by a Codex process outside the daemon (pid {pid}); "
+        "attach cannot connect to it"
+    ),
+    ended_note="Codex keeps no thread",
+    ended="Codex keeps no thread for it",
+    a_session="a Codex session",
+    needs="codex",
+    moves=False,
+)
 
 
 def current_session(env: Mapping[str, str]) -> Current | None:
@@ -73,6 +87,10 @@ def home(hctx: HarnessContext) -> Path:
 
 def _files(hctx: HarnessContext) -> CodexFiles:
     return CodexFiles(home(hctx))
+
+
+def _driver(hctx: HarnessContext) -> driver.DriverPart:
+    return driver.DriverPart(hctx, home(hctx))
 
 
 class Integration:
@@ -127,6 +145,7 @@ HARNESS = Harness(
     vocabulary=VOCABULARY,
     attach_words=WORDS,
     hooks=Hooks,
+    driver=_driver,
     integration=Integration,
     tail=Tail,
 )
