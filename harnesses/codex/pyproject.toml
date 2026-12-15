@@ -23,8 +23,8 @@ codex = "hyperspace_harness_codex:HARNESS"
 [tool.uv.sources]
 hyperspace-client = { path = "../../client", editable = true }
 
-# Until the plugin has a tag stream of its own, its version comes from the
-# client tags.
+# The plugin is released with the client tags, so its version comes from
+# them.
 [tool.hatch.version]
 source = "vcs"
 

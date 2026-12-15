@@ -3,6 +3,8 @@ name: Tag packages
 # On a push to main, push the next protocol-v<version> or client-v<version>
 # tag when commits changed that package. Clients pin these tags, for example
 # `hyperspace-client @ git+https://...@client-vX.Y.Z#subdirectory=client`.
+# The Codex plugin in harnesses/codex/ is released with the client tags: the
+# extra `hyperspace-client[codex]` installs it from the same commit.
 # [skip release] in the head commit opts out.
 on:
   push:
@@ -13,6 +15,8 @@ on:
       - 'client/**'
       # The agy plugin in the client package links to these skills.
       - 'plugin/hyperspace/skills/**'
+      # The Codex plugin is released with the client.
+      - 'harnesses/codex/**'
 
 concurrency:
   group: release-packages
@@ -49,8 +53,10 @@ jobs:
           for PACKAGE in protocol client; do
             PREFIX="${PACKAGE}-v"
             PATHS="${PACKAGE}/"
-            # The agy plugin in the client package links to these skills.
-            [ "${PACKAGE}" = client ] && PATHS="client/ plugin/hyperspace/skills/"
+            # The agy plugin in the client package links to these skills, and
+            # the Codex plugin is released with the client.
+            [ "${PACKAGE}" = client ] \
+              && PATHS="client/ plugin/hyperspace/skills/ harnesses/codex/"
             # Word splitting of PATHS is intended.
             # shellcheck disable=SC2086
             VERSION="$(sh .forgejo/scripts/next-version.sh "${PREFIX}" ${PATHS})"
