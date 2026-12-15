@@ -61,7 +61,8 @@ opaque string that `validate_harness` checks for its form only.
 ## Facts about Codex
 
 The facts are for `codex-cli` 0.177.4. A probe on 2026-12-14 checked each fact
-that has "(probe)".
+that has "(probe)". A fact with "(source)" comes from the source code of that
+version; the manual checks of phase 4 (see the plan) check them.
 
 - **X-1.** Each thread has one rollout file,
   `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<local time>-<thread id>.jsonl`.
@@ -129,9 +130,40 @@ that has "(probe)".
 - **X-17.** Codex runs a hook only after the user trusts it. The trust is the
   hash of the hook, in `[hooks.state."<key>"] trusted_hash` of `config.toml`.
   RPC `hooks/list` gives the key and the current hash of each hook. A program
-  can write the trust, and the daemon reads it with no restart (probe).
+  can write the trust, and the daemon reads it with no restart (probe). The
+  current hash has two parts, `<declaration hash>/<content hash>`, and
+  `config.toml` keeps them as `trusted_hash` and `trusted_content_hash`. The
+  content hash covers all files of the installed plugin version (source).
 - **X-18.** A Codex plugin is a directory with `.codex-plugin/plugin.json`,
   and it can have `hooks/hooks.json` and `skills/`.
+- **X-19.** Codex installs a plugin only from a marketplace. A local
+  marketplace is a directory with `.agents/plugins/marketplace.json`, whose
+  entries have a `source` `{"source": "local", "path": "./<plugin>"}`.
+  `codex plugin marketplace add <dir>` adds it, and does nothing if it has the
+  same path. `codex plugin add <plugin>@<marketplace>` copies the plugin to
+  `$CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<version>/`, also if that
+  version is installed. `codex plugin list --json --marketplace <name>` gives
+  the installed version and whether it is enabled. The `name` in `plugin.json`
+  must be the name of the marketplace entry. A hook command gets
+  `${PLUGIN_ROOT}`, the installed plugin directory (source).
+- **X-20.** Each hook payload has `hook_event_name`. `session_id` is the root
+  thread of the session, and `transcript_path` is the rollout of the thread
+  that runs the hook. A hook of a subagent thread also has `agent_id`, the
+  subagent thread. In `SubagentStop`, `transcript_path` is the rollout of the
+  parent, and `agent_transcript_path` is the rollout of the subagent. `Stop`
+  does not run when the user interrupts a turn: `Interrupt` runs in its place.
+  Codex limits the timeout of `Interrupt` and `SessionEnd` hooks to 3 seconds.
+  Only `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` and
+  `SubagentStart` take `additionalContext`. A `UserPromptSubmit` hook blocks
+  the prompt with `{"decision": "block", "reason": ...}` (source).
+- **X-21.** A paginated rollout keeps the messages in `event_msg` records of
+  type `item_completed`, with a `UserMessage` or an `AgentMessage` item. Older
+  rollouts have `user_message` and `agent_message` records. A subagent has its
+  parent also in `source.subagent.thread_spawn.parent_thread_id` (source).
+- **X-22.** `codex app-server` with no daemon speaks the same JSON-RPC on
+  stdin and stdout, one JSON object on each line. Each connection must send
+  `initialize` and then the notification `initialized` before other requests
+  (source).
 
 ## Terms
 
@@ -296,10 +328,10 @@ for each command.
 ## Hook events
 
 All hooks of all harnesses call one command:
-`hyperspace hook --harness <name> [<event>]`, with the payload on stdin. The
-`--harness` default stays `claude-code`, for the Claude Code plugin of today.
-`--notices` (the synchronous hook of the Claude Code plugin) asks only for the
-pending notices.
+`hyperspace hook --harness <name>`, with the payload on stdin. The payload
+names its event, so the command has no event argument. The `--harness` default
+stays `claude-code`, for the Claude Code plugin of today. `--notices` (the
+synchronous hook of the Claude Code plugin) asks only for the pending notices.
 
 The `hooks` part has these functions:
 
@@ -339,12 +371,12 @@ The vocabulary:
 | `Activity`     | `tool`                                     | `PreToolUse`                                    | `PreToolUse`                    | `PreToolUse`                                              |
 | `AskStart`     | `kind` (`question`, `permission`)          | `PreToolUse` of AskUserQuestion, `Notification` | `PreToolUse` of `ask_question`  | `PreToolUse` of `request_user_input`, `PermissionRequest` |
 | `AskEnd`       |                                            | `PostToolUse`, `PostToolUseFailure`             | `PostToolUse` after an ask      | `PostToolUse` after an ask                                |
-| `TurnEnd`      | `pending` (background work remains)        | `Stop`                                          | `Stop`                          | `Stop`                                                    |
+| `TurnEnd`      | `pending` (background work remains)        | `Stop`                                          | `Stop`                          | `Stop`, `Interrupt`                                       |
 | `Compact`      | `phase` (`pre`, `post`)                    | `PreCompact`, `PostCompact`                     |                                 | `PreCompact`, `PostCompact`                               |
 | `ChildStart`   | `child_id`                                 |                                                 |                                 | `SubagentStart`                                           |
 | `ChildEnd`     | `child_id`                                 | `SubagentStop`                                  |                                 | `SubagentStop`                                            |
 | `SessionEnd`   | `reason`                                   | `SessionEnd`                                    |                                 | `SessionEnd`                                              |
-| `Notices`      |                                            | `--notices`                                     | later `PreInvocation` of a turn |                                                           |
+| `Notices`      |                                            | `--notices`                                     | later `PreInvocation` of a turn | `PreToolUse`, after its other event                       |
 | `Other`        |                                            | `Notification` that is not a permission prompt  |                                 |                                                           |
 
 Each event also has `name` (the harness's own event, for the sync and the
@@ -527,12 +559,16 @@ hash of the content. The agy install of today becomes this kit.
 ## The Codex plugin
 
 The distribution `hyperspace-harness-codex` is in `harnesses/codex/` of this
-repository, with its own `pyproject.toml`. It depends on `hyperspace-client`
-and on a WebSocket client library. It registers the harness `codex`. The name
-`codex` is the harness name and the flavor name.
+repository, with its own `pyproject.toml`. It depends on `hyperspace-client`,
+`websockets` (the RPC client), `zstandard` (the compressed rollouts) and
+`tomlkit` (the trust write). It registers the harness `codex`. The name
+`codex` is the harness name and the flavor name. It imports only
+`hyperspace_client.harness_api` from the client, and a test checks this.
 
-Install for the tests:
-`uv tool install hyperspace-client --with ./harnesses/codex`.
+Install for the manual checks:
+`uv tool install hyperspace-client --with ./harnesses/codex`. The automatic
+tests do not install it: they put its `src/` on the path and register it with
+`registry.use`. They run a fake `codex` program, never the real one.
 
 ### Files
 
@@ -550,11 +586,13 @@ Install for the tests:
 - Metadata: the working directory from `session_meta`, the Codex version, the
   model from `turn_context`, and the title from the index: `name` if it is
   set, else `title` (X-5). The plugin reads the index read-only, and it skips
-  the title if the schema is not known.
-- `parent` is `parent_thread_id` of a subagent.
-- `depends_on` gives the thread of `history_base` (X-4). The server metadata
-  of the session gets `history_base: {thread_id}`, so that a host with no copy
-  knows the dependency before it downloads the files.
+  the title if the schema is not known. With no index row, the title is the
+  first prompt of the rollout.
+- `links.parent` in the metadata of a subagent thread is its parent thread
+  (X-1, X-21). `links.forked_from` of a fork is `forked_from_id`.
+- The metadata of a fork gets `history_base: {thread_id}` (X-4), so that a
+  host with no copy knows the dependency before it downloads the files.
+  `depends_on` gives that thread (phase 6).
 - `is_stub`: a log with only `session_meta` and no `response_item`.
 
 ### Restorer
@@ -575,26 +613,51 @@ Install for the tests:
 ### Hooks
 
 The plugin directory has `.codex-plugin/plugin.json`, a skills directory, and
-`hooks/hooks.json` with a command for each event of X-16. Each command is
-`hooks/codex-hook.sh <event>`, which runs
-`hyperspace hook --harness codex <event>` as `agy-hook.sh` does.
+`hooks/hooks.json` with a command for each event of X-16 and `Interrupt`
+(X-20). Each command is `sh "${PLUGIN_ROOT}/hooks/codex-hook.sh"`, with no
+argument: the payload names its event. The script runs
+`hyperspace hook --harness codex` as `agy-hook.sh` does. It finds the CLI from
+`HYPERSPACE_CLI`, the `PATH`, or the absolute path that the install wrote to
+`cli-path` next to the script. It does not read files from the working
+directory, which can be a repository that is not trusted. It always exits 0,
+so that a failure of Hyperspace does not stop the agent.
 
-`translate` uses the table in "Hook events". `by_user` of a `TurnStart` is
-true, except for the prompts of a wake (the wake prefix) and of a message that
-a plugin of a different program delivered (see "Open questions"). `render`
-gives
+`translate` uses the table in "Hook events". The session is the thread of
+`transcript_path`, or of `agent_transcript_path` for `SubagentStop`. An event
+with `agent_id` is an event of a subagent (X-20). It syncs the rollout of the
+subagent thread, which is a session of its own, but it sets `subagent`, so it
+changes no status. `PreToolUse` also gives `Notices`, so that the agent gets
+the pending notices at its next tool call. `Interrupt` gives `TurnEnd`, as
+`Stop` does.
+
+`by_user` of a `TurnStart` is true, except for the prompts of a wake (the wake
+prefix, which the core handles) and of a message that a plugin of a different
+program delivered (see "Open questions"). `render` gives
 `{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}` for
-context, and `{"decision": "block", "reason": ...}` to block a prompt.
+context, only for the events that take it (X-20), and
+`{"decision": "block", "reason": ...}` to block a prompt. For other events it
+gives no output.
 
 ### Install and trust
 
-`install` installs the plugin directory with the `codex plugin` command. Then
-it calls RPC `hooks/list`, and for each hook of the Hyperspace plugin it
-writes `[hooks.state."<key>"] trusted_hash = "<hash>"` to `config.toml`
-(X-17). The user decided on 2026-12-14 that the install of the plugin is the
-consent to its hooks, also after an update. The install changes only the keys
-of the Hyperspace plugin's hooks. It writes the file with an atomic rename,
-and it keeps all other content and comments.
+`install` writes a local marketplace `hyperspace` to
+`<state dir>/codex-plugin/`, with the plugin directory, the skills with the
+words of each registered harness, and the path of the CLI. Then it runs
+`codex plugin marketplace add` and `codex plugin add hyperspace@hyperspace`
+(X-19). The plugin version is the client version and a hash of the plugin
+files and the skills, so that a change of either installs again. If the
+installed plugin has the same version, the install only checks the trust. If
+the user disabled the plugin, the install changes nothing, except with
+`hyperspace harness install codex`.
+
+To trust the hooks, the install starts `codex app-server` on stdio (X-22), so
+that it needs no daemon, and calls RPC `hooks/list`. For each hook of the
+Hyperspace plugin that is not trusted, it writes
+`[hooks.state."<key>"] trusted_hash` and `trusted_content_hash` to
+`config.toml` (X-17). The user decided on 2026-12-14 that the install of the
+plugin is the consent to its hooks, also after an update. The install changes
+only the keys of the Hyperspace plugin's hooks. It writes the file with an
+atomic rename, and it keeps all other content, comments and the file mode.
 
 ### Driver
 
@@ -631,10 +694,17 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
 
 ### Integration and current session
 
-- `vocabulary`: `ask_tool` is `request_user_input`.
+- `vocabulary`: `ask_tool` is `request_user_input`. The brief and the skills
+  tell the agent to run `hyperspace` commands with
+  `sandbox_permissions: "require_escalated"`, because the sandbox of Codex
+  blocks the configuration, the state and the network of the CLI.
 - `current_session` reads `CODEX_THREAD_ID`. It is direct if
   `CODEX_TOOL_CALL_ID` is set (X-15).
 - `session_vars`: `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CODEX_TOOL_CALL_ID`.
+- Settings: `bin` (default `codex`), `home` (default `$CODEX_HOME`, else
+  `~/.codex`), and `plugin` (default true: the launcher installs and updates
+  the plugin).
+- `tail` reads the newest rollout of the thread on the server.
 
 ## Proof of the boundary
 
@@ -689,8 +759,8 @@ until phase 4.
 ## Open questions
 
 - Subagents: does a Codex subagent run in the daemon as a thread with its own
-  lock, and do its hooks come with the parent's `session_id`? The probe did
-  not start a subagent.
+  lock? Its hooks have the root thread in `session_id` and the subagent in
+  `agent_id` (X-20), but no probe started a subagent.
 - Does the session picker of Codex show threads that RPC `thread/start`
   started (`source: "vscode"`)? If not, `codex resume` with no id does not
   show launched sessions. Attach gives the id, so attach works.
@@ -699,8 +769,6 @@ until phase 4.
   as `UserPromptSubmit`, and how does the plugin tell them from the user?
 - Does `codex -C <dir>` with no prompt make a rollout before the first
   message? This decides the settle of `attach --new`.
-- Is a revert (X-3) common enough to need tests in phase 4, or can it wait for
-  phase 6?
 - Which RPC unloads a thread for `stop`? The probe did not check it. A `done`
   session does not need it, because the daemon unloads it after 60 seconds.
 - A release workflow and a tag stream for `hyperspace-harness-codex`, until it

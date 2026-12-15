@@ -187,8 +187,8 @@ What phase 3 did, in addition to the steps above:
   of phase 2 word for word.
 - `adapters/__init__.py` is removed.
 - `close_job` of the driver part stays: `launcher --close-job` is a command of
-  Claude Code jobs. `sync.before_sweep` stays until the adapter has `parent`
-  (see "Changes to the adapter" in the spec), with the Codex plugin.
+  Claude Code jobs. `sync.before_sweep` stays (see "Changes to the adapter" in
+  the spec, and the notes of phase 4).
 - The fake harness is `tests/harness_fake/`, and its tests are
   `tests/test_e2e_harness_fake.py`. It registers through `registry.use`, not
   through an entry point.
@@ -209,6 +209,70 @@ What phase 3 did, in addition to the steps above:
    vocabulary, `current_session`, `session_vars`.
 5. A small RPC client (`rpc.py`): connect to the socket, the ownership check,
    `hooks/list`, `thread/read`, `thread/start`, `turn/start`, `thread/resume`.
+
+What phase 4 did, in addition to the steps above:
+
+- Two `refactor` commits and one `fix` commit come before the `feat` commit.
+  The interface is version 4 (see "Interface version 4" in the spec):
+  `Adapter.read` (the sync reads through a `Source`, which gives the bytes of
+  `read` or of the file on disk), `Tail.log(paths)`, the kits `plugin_version`
+  and `cli_path` (moved from the agy install to `kits/plugin_dir.py`), and
+  `render_skills()`.
+- The wake prefix rule for `by_user` is in the core (`hook_core._wake_rule`),
+  not in each plugin. The user selected this on 2026-12-14. It is a `fix`:
+  before it, a resume message of the launcher reopened a `done` agy session.
+- The adapter has no method `parent`. The user selected on 2026-12-14 that a
+  plugin sets `links.parent` in `update_metadata`, and that
+  `sync.before_sweep` stays for Claude Code.
+- `hyperspace hook` has no `<event>` argument: each Codex payload has
+  `hook_event_name` (X-20).
+- `PreToolUse` gives `Notices` after its other event, so that the agent gets
+  the pending notices at its next tool call. `Interrupt` gives `TurnEnd`.
+- The install writes a local marketplace and uses `codex plugin` (X-19). The
+  trust uses `hooks/list` of a stdio `codex app-server` (X-22), so that the
+  install needs no daemon. The hash of `hooks/list` has two parts, which go to
+  `trusted_hash` and `trusted_content_hash` (X-17).
+- `files` gives `links.forked_from` and `history_base` in the metadata of a
+  fork. `depends_on` and the restorer wait for phase 6.
+- The tests do not install the package. `tests/conftest.py` puts
+  `harnesses/codex/src` on the path, and the Codex tests register the plugin
+  with `registry.use`. `tests/fake_codex.py` is the `codex` of the tests:
+  `plugin marketplace add`, `plugin add`, `plugin list` and a stdio
+  `app-server` with `hooks/list`. `tests/codex_rollouts.py` makes rollouts,
+  index rows and hook payloads in the form of 0.177.4. The facts with
+  "(source)" in the spec come from the source code, not from a probe; the
+  manual checks below check them.
+- A test checks that the plugin imports only `hyperspace_client.harness_api`
+  from the client.
+- `agy-hook.sh` reads `hooks/cli-path` in the working directory when
+  `PLUGIN_ROOT` is not set. `codex-hook.sh` reads `cli-path` next to itself.
+  The fix of `agy-hook.sh` is a change to a built-in harness, so it is a
+  follow-up.
+
+Manual checks with the real Codex CLI, in a `CODEX_HOME` for tests (see the
+memory note on Codex probes), after `uv tool install` of the client with
+`--with ./harnesses/codex`:
+
+1. `hyperspace harness install codex`: `codex plugin list` shows
+   `hyperspace@hyperspace` enabled, and `hooks/list` shows each Hyperspace
+   hook as trusted. A second run reports that the version is installed. A
+   change of a skill installs again and trusts the new hashes.
+2. A new thread: the `SessionStart` context has the brief, with the
+   `require_escalated` line. `hyperspace status` in the agent, with
+   escalation, finds the thread (current session, direct).
+3. A prompt sets `working`, the end of the turn sets `ready` with the excerpt,
+   and an interrupt (Esc) also sets `ready`.
+4. A notice (for example a `hyperspace launch` from a different session)
+   reaches the agent at its next tool call.
+5. The rollout syncs. `hyperspace tail` shows the last turns.
+6. A subagent: its thread syncs as a session with `links.parent`, and the
+   status of the parent does not change.
+7. A rename sets the title on the server at the next sync.
+8. A compressed rollout: compress a rollout with `zstd --rm`, then sync. The
+   log on the server continues with no new branch. Resume the thread and send
+   a prompt: the plain file comes back and the log continues.
+9. A fork and a revert: the fork has `history_base` in its metadata, and after
+   the revert the main log is the new rollout.
 
 ## Phase 5: the Codex driver
 
@@ -232,7 +296,8 @@ What phase 3 did, in addition to the steps above:
 - `uvx ruff@0.17.0 format` and `uvx ruff@0.17.0 check`.
 - The pyright command of `CLAUDE.md`, with the Codex package from phase 4.
 - `bunx prettier@3.9.10 --write '**/*.md'`.
-- From phase 4: `rg -i codex client/src` finds nothing.
+- From phase 4: `rg -i codex client/src` finds nothing. Run the tests with a
+  `PATH` that has no real `claude`, `agy` or `codex`.
 - Manual checks on a workstation: a Claude Code session and an agy session
   sync, attach, wake and launch as before. From phase 4, the same for a Codex
   session, in a `CODEX_HOME` for tests.
