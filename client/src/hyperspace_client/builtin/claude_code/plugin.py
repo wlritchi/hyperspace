@@ -23,6 +23,7 @@ from hyperspace_client.builtin.claude_code.settings import SETTINGS
 from hyperspace_client.builtin.claude_code.status import end_continued
 from hyperspace_client.harness_api import (
     API_VERSION,
+    AttachWords,
     Candidate,
     Current,
     DriverOptions,
@@ -67,6 +68,17 @@ VOCABULARY = Vocabulary(
 )
 
 
+# The words of `hyperspace attach` for the sessions of Claude Code.
+WORDS = AttachWords(
+    running=launcher.RUNNING,
+    stopped=launcher.STOPPED,
+    no_process="no job",
+    terminal="{sid} runs in a terminal (pid {pid}); Claude Code cannot attach to it",
+    ended_note="the job is removed",
+    ended="its job is removed",
+)
+
+
 class Driver:
     """The driver part: the launcher of background jobs."""
 
@@ -76,7 +88,6 @@ class Driver:
         self.args: list[str] = hctx.settings["args"]
         self.idle_stop: float = hctx.settings["idle_stop_minutes"] * 60.0
         self.config_dir = ClaudeCode().config_dir
-        self.run_alone: Callable[[Context, DriverOptions], int] | None = self._run_alone
         self.close_job: Callable[[Context, str], None] | None = self._close_job
 
     def unavailable(self) -> str | None:
@@ -104,19 +115,13 @@ class Driver:
             cast(ClaudeCode, ctx.adapter),
             self.claude,
             cfg.heartbeat_interval,
-            options.idle_exit,
-            before_tick=options.before_tick,
-            takeover=options.takeover,
+            None,
             resume_held=options.resume_held,
             stay=options.stay,
             claude_args=self.args,
             workspace=options.workspace,
-            version=options.version,
             **extra,
         )
-
-    def _run_alone(self, ctx: Context, options: DriverOptions) -> int:
-        return self.make(ctx, options).run()
 
     def _close_job(self, ctx: Context, job: str) -> None:
         launcher.close_after_exit(ctx, ClaudeCode(), job, self.claude)
@@ -235,6 +240,7 @@ HARNESS = Harness(
     current_session=current_session,
     resolve_current=resolve_current,
     vocabulary=VOCABULARY,
+    attach_words=WORDS,
     restorer=_adapter,
     hooks=hooks.Hooks,
     driver=Driver,

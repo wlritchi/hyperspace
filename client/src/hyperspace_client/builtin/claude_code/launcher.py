@@ -23,49 +23,47 @@ import subprocess
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 
-import httpx
-
 from hyperspace_client import attach, projects
-from hyperspace_client.api import ApiError, NotFound
-from hyperspace_client.builtin.claude_code.adapter import ClaudeCode, Job
+from hyperspace_client.api import NotFound
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode, Job, LocalRun
 from hyperspace_client.builtin.claude_code.status import end_continued
-from hyperspace_client.harness_api import LocalRun, child_env
+from hyperspace_client.drivers import Ticker, alone
+from hyperspace_client.harness_api import (
+    AttachCommand,
+    Live,
+    NewStart,
+    Restorer,
+    Settled,
+    Started,
+    child_env,
+)
 from hyperspace_client.launch_common import (
     EMPTY_JOB_AGE,
-    FOREIGN_LAUNCH,
-    IDLE_STOP,
     MAX_RESUMES,
     MAX_SESSIONS,
     RECHECK,
-    RESTART,
-    RESTORE_RETRY_MAX,
     RESUME_WINDOW,
     Detach,
     DirectLaunch,
     RunResult,
     detach,
     installed_version,
-    needs_process,
     queued_reopen,
-    save_launch_links,
     source_id,
     without_option,
 )
+from hyperspace_client.launch_common import send_heartbeat as common_heartbeat
 from hyperspace_client.state import State
 from hyperspace_client.status import clean_note, printable
 from hyperspace_client.sync import Context
-from hyperspace_client.teleport import TeleportError, back_up, restore_held
+from hyperspace_client.teleport import TeleportError, back_up
 from hyperspace_protocol import (
-    CAP_LAUNCH,
-    CAP_WAKE,
-    MAX_HEARTBEAT_SESSIONS,
-    HeartbeatRequest,
     Launch,
     LaunchRequest,
     UnclosedSession,
@@ -111,6 +109,11 @@ _MAX_OUTPUT = 64 * 1024
 # The output of `claude --bg` in a directory that the user did not trust (N-3
 # in the attach new session spec).
 UNTRUSTED = "Workspace not trusted"
+# The local states of a background job in the list of `attach`.
+RUNNING = "job running"
+STOPPED = "job stopped"
+# The longest wait for the job of a resume to show in the registry.
+JOB_WAIT = 10.0
 RunRm = Callable[[list[str]], tuple[int, str]]
 
 
@@ -189,6 +192,16 @@ def _unclosed_key(adapter: ClaudeCode) -> str:
     return f"{UNCLOSED_KEY}:{source_id(adapter.config_dir)}"
 
 
+def unclosed_sessions(state: State, adapter: ClaudeCode) -> list[UnclosedSession]:
+    """The sessions of the jobs that the launcher did not close, with the
+    reason."""
+    return [
+        {"harness": adapter.harness, "session_id": sid, "reason": e["reason"]}
+        for e in load_unclosed(state, adapter).values()
+        for sid in [e["session_id"], *e.get("also", [])]
+    ]
+
+
 def send_heartbeat(
     ctx: Context,
     adapter: ClaudeCode,
@@ -199,32 +212,18 @@ def send_heartbeat(
     launches: bool = False,
 ) -> None:
     """Send the heartbeat of `adapter`'s config directory. It includes the
-    refused jobs that the launcher recorded, because each heartbeat replaces
-    the earlier list of its source."""
-    harness = adapter.harness
-    request: HeartbeatRequest = {
-        "interval": interval,
-        "source": source_id(adapter.config_dir),
-        "sessions": [
-            {"harness": harness, "session_id": sid}
-            for sid in live[:MAX_HEARTBEAT_SESSIONS]
-        ],
-        "harnesses": [harness],
-    }
-    unclosed: list[UnclosedSession] = [
-        {"harness": harness, "session_id": sid, "reason": e["reason"]}
-        for e in load_unclosed(ctx.state, adapter).values()
-        for sid in [e["session_id"], *e.get("also", [])]
-    ]
-    if unclosed:
-        request["unclosed"] = unclosed[:MAX_HEARTBEAT_SESSIONS]
-    if wakes:
-        request["wakes"] = True
-    if launches:
-        request["launches"] = True
-    if final:
-        request["final"] = True
-    ctx.api.heartbeat(request)
+    refused jobs that the launcher recorded."""
+    common_heartbeat(
+        ctx,
+        adapter.harness,
+        adapter.config_dir,
+        live,
+        interval,
+        unclosed=unclosed_sessions(ctx.state, adapter),
+        final=final,
+        wakes=wakes,
+        launches=launches,
+    )
 
 
 def _reason(code: int, output: str) -> str:
@@ -512,11 +511,11 @@ class Launcher:
     _checked: dict[str, tuple[float, float]] = field(
         default_factory=dict[str, tuple[float, float]]
     )
-    # Job name to (end of its idle turn, time of the last check, idle time
-    # before a stop or None), for the live jobs that `stop_idle` checked.
-    _idle_checked: dict[str, tuple[float, float, float | None]] = field(
-        default_factory=dict[str, tuple[float, float, float | None]]
-    )
+    # Not used: Claude Code has no plugin that the launcher checks.
+    plugin_active: bool = False
+    # The jobs of the sessions, from the last `maintain`.
+    _jobs: dict[str, Job] = field(default_factory=dict[str, Job])
+    _core: Ticker | None = None
     # Session id to the times of its recent resumes.
     _resumes: dict[str, deque[float]] = field(default_factory=dict[str, deque[float]])
     # Session id to (next deadline, wait, last reason) for a failed removal.
@@ -536,18 +535,71 @@ class Launcher:
     # The sessions whose moved job blocks the resume (see `_moved_job`),
     # logged once until the block ends.
     _moved_logged: set[str] = field(default_factory=set[str])
-    # True while the cap on processes holds resumes, so that it logs once.
-    _capped: bool = False
-    _launch_capped: bool = False
     _marker_off_logged: bool = False
-    # The earliest time of the next restore of held sessions; None after a
-    # restore with no failure.
-    _restore_at: float | None = float("-inf")
-    _restore_wait: float = 0.0
-    # A new installed version that the last tick found.
-    _upgrade: str | None = None
+
+    @property
+    def core(self) -> Ticker:
+        """The core tick of this driver."""
+        if self._core is None:
+            self._core = Ticker(self)
+        return self._core
+
+    @property
+    def harness(self) -> str:
+        return self.adapter.harness
+
+    @property
+    def config_dir(self) -> Path:
+        return self.adapter.config_dir
+
+    @property
+    def restorer(self) -> Restorer:
+        return self.adapter
+
+    def context(self) -> Context:
+        return self.ctx
+
+    # --- The primitives of the core tick ---------------------------------------
+
+    def live(self) -> dict[str, Live]:
+        """The sessions that a live Claude Code process on this host can
+        write (see `ClaudeCode.live_processes`)."""
+        continued = self.ctx.state.continued_from(self.adapter.harness)
+        runs = self.adapter.local_runs(continued)
+        out: dict[str, Live] = {}
+        for sid in self.adapter.live_sessions(continued):
+            run = runs.get(sid)
+            out[sid] = (
+                as_live(run) if run is not None and run.kind != "stopped" else Live()
+            )
+        return out
+
+    def processes(self) -> int:
+        continued = self.ctx.state.continued_from(self.adapter.harness)
+        return len(self.adapter.live_processes(continued))
+
+    def unclosed(self) -> list[UnclosedSession]:
+        return unclosed_sessions(self.ctx.state, self.adapter)
+
+    def maintain(self, live: Mapping[str, Live]) -> None:
+        """Remove the jobs of new sessions with no message, and close the
+        stopped jobs of `done` sessions (see `sweep`). Forget the copy of a
+        session that runs again, for example after a resume by hand."""
+        self._sweep(list(live))
+        self._forget_copies(live)
+
+    def _forget_copies(self, live: Collection[str]) -> None:
+        prefix = _copied_key(self.adapter.harness, "")
+        for key, _ in self.ctx.state.items(prefix):
+            if key[len(prefix) :] in live:
+                self.ctx.state.delete(key)
 
     def sweep(self, live: list[str]) -> None:
+        """`maintain`, then the idle stop of the core."""
+        self._sweep(live)
+        self.core.stop_idle({sid: Live() for sid in self._jobs if sid in live})
+
+    def _sweep(self, live: list[str]) -> None:
         """Close the stopped jobs of `done` sessions. A job whose session is
         not beyond doubt is never closed; the heartbeat says why. Also mark
         `done` the sessions that continued in a job that copied them (see
@@ -559,6 +611,7 @@ class Launcher:
         jobs = adapter.jobs(state.continued_from(adapter.harness))
         end_continued(self.ctx, adapter, jobs=jobs)
         by_name = {j.short: j for j in jobs}
+        self._jobs = {j.session_id: j for j in jobs if j.session_id is not None}
         entries = load_unclosed(state, adapter)
         for entry in entries.values():
             if kill_unconfirmed(str(entry.get("reason", ""))):
@@ -574,9 +627,6 @@ class Launcher:
         if kept != entries:
             save_unclosed(state, adapter, kept)
         self._checked = {k: v for k, v in self._checked.items() if k in by_name}
-        self._idle_checked = {
-            k: v for k, v in self._idle_checked.items() if k in by_name
-        }
         for job in jobs:
             if job.session_id is None:
                 if job.own_id in live:
@@ -588,7 +638,6 @@ class Launcher:
                 continue
             if job.session_id in live:
                 forget_recheck(state, adapter, job.short)
-                self.stop_idle(job, job.session_id)
                 continue
             # The timers of a process stop with it. The SessionEnd hook
             # removes their records, but it does not run after a kill. `live`
@@ -612,286 +661,60 @@ class Launcher:
                 if current is not None:
                     self._checked[job.short] = (current.mtime, now)
 
-    @property
-    def harness(self) -> str:
-        return self.adapter.harness
-
-    @property
-    def config_dir(self) -> Path:
-        return self.adapter.config_dir
-
-    def final_heartbeat(self) -> None:
-        send_heartbeat(self.ctx, self.adapter, [], self.interval, final=True)
-
-    def acts_on_wakes(self) -> bool:
-        """True if this launcher resumes a session for a wake request."""
-        return self.ctx.api.has_capability(CAP_WAKE)
-
-    def stop_idle(self, job: Job, sid: str) -> None:
-        """Stop the process of the session's background job when the job is
-        idle for the time that the session's status gives (`stop_after`). A
+    def idle_since(self, session_id: str, live: Live) -> float | None:
+        """When the process of the session's background job became idle. A
         job whose process runs a task or a Monitor is not idle. A job with
         an attached client, or whose process has a cron or a wakeup, does not
-        stop. The job stays: an attach or a wake starts it again. A message
-        to the session takes the wake path, and for a `done` session the
-        server refuses it, so that the sender gets a bounce. The sweep closes
-        the job of a `done` session after its process stops."""
-        idle = self.adapter.idle_since(sid)
+        stop. The job stays: an attach or a wake starts it again. The sweep
+        closes the job of a `done` session after its process stops."""
+        job = self._jobs.get(session_id)
+        if job is None:
+            return None
+        idle = self.adapter.idle_since(session_id)
         if idle is None or idle[0] != job.short:
+            return None
+        if self.ctx.state.timers(self.adapter.harness, session_id, self.wall()):
+            return None
+        if self.adapter.attached({job.short, job.own_id, session_id}):
+            return None
+        return idle[1]
+
+    def stop(self, session_id: str, live: Live) -> None:
+        job = self._jobs.get(session_id)
+        if job is None:
             return
-        idle_for = self.wall() - idle[1]
-        if idle_for < IDLE_STOP:
-            return
-        # One check of the server for each idle period, and again after
-        # RECHECK, because the status can change on another host. Between
-        # the checks, the last status gives the time of the stop.
-        now = self.clock()
-        seen = self._idle_checked.get(job.short)
-        if (
-            seen is not None
-            and seen[0] == idle[1]
-            and now - seen[1] < RECHECK
-            and (seen[2] is None or idle_for < seen[2])
-        ):
-            return
-        harness = self.adapter.harness
-        if self.ctx.state.timers(harness, sid, self.wall()):
-            return
-        if self.adapter.attached({job.short, job.own_id, sid}):
-            return
-        with self.ctx.state.try_lock(harness, sid) as locked:
-            if not locked:
-                return
-            try:
-                after = self.stop_after(sid)
-            except NotFound:
-                after = None
-            self._idle_checked[job.short] = (idle[1], now, after)
-            if after is None or idle_for < after:
-                return
-            # A new turn can start while the server answers.
-            if self.adapter.idle_since(sid) != idle:
-                return
-            code, output = self.run_rm([self.claude, "stop", job.short])
+        code, output = self.run_rm([self.claude, "stop", job.short])
         if code == 0:
-            log.info("%s: stopped the idle job %s", sid, job.short)
+            log.info("%s: stopped the idle job %s", session_id, job.short)
         else:
             log.warning(
                 "%s: claude stop %s exited with status %d: %s",
-                sid,
+                session_id,
                 job.short,
                 code,
                 clean_note(output) or "no output",
             )
 
-    def stop_after(self, sid: str) -> float | None:
-        """The idle time after which the process of the session stops, from
-        its status on the server, or None if it does not stop. A session that
-        waits for a message stops only with `--stay`: only a wake starts it
-        again, and a launcher without `--stay` can exit first. A status write
-        that waits in the queue is newer than the server's status, so the
-        process stays while it is not `done`."""
-        harness = self.adapter.harness
-        if queued_reopen(self.ctx.state, harness, sid):
-            return None
-        event = self.ctx.api.state(harness, sid).get("status")
-        if event is None:
-            return None
-        status = event["status"]
-        if status == "done":
-            return IDLE_STOP
-        if self.idle_stop <= 0:
-            return None
-        if status == "ready":
-            return self.idle_stop
+    def launch(
+        self, item: Launch | LaunchRequest, workspace: str, launch_id: str | None
+    ) -> Started:
         if (
-            status == "waiting"
-            and event.get("wake") == "message"
-            and self.stay
-            and self.acts_on_wakes()
+            launch_id is not None
+            and any(arg.split("=", 1)[0] == "--settings" for arg in self.claude_args)
+            and not self._marker_off_logged
         ):
-            return self.idle_stop
-        return None
-
-    def resume_needed(self, live: list[str]) -> None:
-        """Resume the sessions whose lease this host holds and that need a
-        process, for status with `--resume-held` or for a pending wake."""
-        filters: dict[str, str | list[str]] = (
-            {"open": "1"} if self.resume_held else {"wake": "pending"}
-        )
-        held = self.ctx.api.all_sessions(
-            None, harness=self.adapter.harness, lease_host=self.ctx.host, **filters
-        )
-        running = len(
-            self.adapter.live_processes(
-                self.ctx.state.continued_from(self.adapter.harness)
-            )
-        )
-        waiting = 0
-        for summary in held:
-            sid = summary["session_id"]
-            if sid in live:
-                # The session runs again, for example after a resume by hand.
-                self.ctx.state.delete(_copied_key(self.adapter.harness, sid))
-            prompt = needs_process(
-                summary, self.ctx.host, sid in live, self.resume_held
-            )
-            if prompt is None:
-                continue
-            if running >= self.max_sessions:
-                waiting += 1
-            elif self.resume(sid, prompt, summary["state"]["lease"].get("workspace")):
-                running += 1
-        if waiting and not self._capped:
             log.warning(
-                "launcher: %d Claude Code processes run (at most %d); %d"
-                " resumes wait until one stops",
-                running,
-                self.max_sessions,
-                waiting,
+                "launcher: host settings disable the launch hook marker; use the launcher link"
             )
-        self._capped = bool(waiting)
+            self._marker_off_logged = True
+        return self._start(item, workspace, idle=False)
 
-    def reject_foreign_launches(self) -> None:
-        """Fail pending launches that another host made."""
-        for item in self.ctx.api.pending_launches(self.adapter.harness):
-            if item["caller"] == self.ctx.host:
-                continue
-            lid = item["launch"]
-            try:
-                self.ctx.api.claim_launch(self.adapter.harness, lid)
-                self.ctx.api.fail_launch(self.adapter.harness, lid, FOREIGN_LAUNCH)
-            except ApiError as exc:
-                if exc.status != 409:
-                    log.warning("launcher: launch %s: %s", lid, exc)
-                continue
-            except httpx.HTTPError as exc:
-                log.warning("launcher: launch %s: %s", lid, exc)
-                continue
-            log.info("launcher: rejected foreign launch %s", lid)
-
-    def launch_pending(self, launch_id: str | None = None) -> bool:
-        """Claim pending launches once, or only the caller's local request.
-        Return True if the process limit held a launch."""
-        if not self.launches or not self.ctx.api.has_capability(CAP_LAUNCH):
-            return False
-        running = len(
-            self.adapter.live_processes(
-                self.ctx.state.continued_from(self.adapter.harness)
-            )
-        )
-        candidates = (
-            [launch_id]
-            if launch_id is not None
-            else [
-                item["launch"]
-                for item in self.ctx.api.pending_launches(self.adapter.harness)
-            ]
-        )
-        if not candidates or running < self.max_sessions:
-            self._launch_capped = False
-        for lid in candidates:
-            if running >= self.max_sessions:
-                if not self._launch_capped:
-                    log.warning("launcher: process limit holds pending launches")
-                self._launch_capped = True
-                break
-            self._launch_capped = False
-            try:
-                item = self.ctx.api.claim_launch(self.adapter.harness, lid)
-            except ApiError as exc:
-                if exc.status == 409:
-                    continue
-                raise
-            workspace = item.get("workspace") or self.workspace
-            if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
-                self.ctx.api.fail_launch(
-                    self.adapter.harness,
-                    lid,
-                    "workspace must be an absolute existing directory",
-                )
-                continue
-            if not item.get("prompt"):
-                self.ctx.api.fail_launch(
-                    self.adapter.harness, lid, "launch prompt is empty"
-                )
-                continue
-            if (
-                any(arg.split("=", 1)[0] == "--settings" for arg in self.claude_args)
-                and not self._marker_off_logged
-            ):
-                log.warning(
-                    "launcher: host settings disable the launch hook marker; use the launcher link"
-                )
-                self._marker_off_logged = True
-            try:
-                result = self.run_claude(
-                    launch_argv(self.claude, self.claude_args, item),
-                    workspace,
-                    RESUME_TIMEOUT,
-                    {},
-                )
-            except OSError as exc:
-                self.ctx.api.fail_launch(
-                    self.adapter.harness, lid, str(exc).splitlines()[0]
-                )
-                continue
-            running += 1
-            job = launch_job_id(result.output)
-            sid = (
-                launch_session(self.adapter.config_dir, job, workspace) if job else None
-            )
-            if sid:
-                save_launch_links(
-                    self.ctx.state,
-                    self.adapter.harness,
-                    sid,
-                    lid,
-                    item.get("parent"),
-                    item.get("origin"),
-                )
-                try:
-                    self.ctx.api.link_launch(self.adapter.harness, lid, sid)
-                except ApiError as exc:
-                    if exc.status != 409:
-                        raise
-                    log.error("launch %s: conflicting session link: %s", lid, exc)
-            elif (
-                result.returncode is not None and result.returncode != 0 and job is None
-            ):
-                self.ctx.api.fail_launch(
-                    self.adapter.harness, lid, _reason(result.returncode, result.output)
-                )
-            else:
-                log.error("launch %s: no session reported; do not retry", lid)
-        return self._launch_capped
-
-    def launch_direct(self, item: LaunchRequest, idle: bool = False) -> DirectLaunch:
-        """Start a session on this host with no launch record. See "The
-        start" in the direct launch spec. It has no environment marker, so
-        only this method saves the links. With `idle`, the session gets no
-        first message, and the prompt of `item` is not used."""
-        if not self.launches:
-            return DirectLaunch(reason="launches are off on this host")
-        workspace = item.get("workspace") or self.workspace
-        if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
-            return DirectLaunch(
-                reason="workspace must be an absolute existing directory"
-            )
-        if not idle and not item.get("prompt"):
-            return DirectLaunch(reason="launch prompt is empty")
-        running = len(
-            self.adapter.live_processes(
-                self.ctx.state.continued_from(self.adapter.harness)
-            )
-        )
-        if running >= self.max_sessions:
-            return DirectLaunch(
-                reason=f"the host is at its limit of {self.max_sessions} "
-                "Claude Code processes"
-            )
+    def _start(
+        self, item: Launch | LaunchRequest, workspace: str, idle: bool
+    ) -> Started:
+        """Run `claude --bg` for a new session. A request with no launch id
+        gives an argv with no marker."""
         try:
-            # A request has no launch id, so the argv has no marker.
             result = self.run_claude(
                 launch_argv(self.claude, self.claude_args, cast(Launch, item), idle),
                 workspace,
@@ -899,41 +722,120 @@ class Launcher:
                 {},
             )
         except OSError as exc:
-            return DirectLaunch(reason=str(exc).splitlines()[0])
+            return Started(reason=str(exc).splitlines()[0])
         job = launch_job_id(result.output)
         sid = launch_session(self.adapter.config_dir, job, workspace) if job else None
         if sid:
-            save_launch_links(
-                self.ctx.state,
-                self.adapter.harness,
-                sid,
-                None,
-                item.get("parent"),
-                item.get("origin"),
-            )
-            return DirectLaunch(session=sid, job=job)
+            return Started(session=sid, handle=job)
         if result.returncode is not None and result.returncode != 0 and job is None:
-            return DirectLaunch(reason=_reason(result.returncode, result.output))
-        return DirectLaunch(
-            job=job, reason="no session reported; the session can run, do not retry"
+            return Started(reason=_reason(result.returncode, result.output))
+        return Started(handle=job)
+
+    def started(self, session_id: str) -> None:
+        return
+
+    # --- The primitives of attach ----------------------------------------------
+
+    def local(self, state: State) -> dict[str, Live]:
+        continued = state.continued_from(self.adapter.harness)
+        return {
+            sid: as_live(run) for sid, run in self.adapter.local_runs(continued).items()
+        }
+
+    def local_copies(self) -> set[str]:
+        return set(self.adapter.transcript_index())
+
+    def resume_attach(self, session_id: str, home: str | None) -> Live | str | None:
+        """Resume the session, then wait for its job: a running job, or after
+        `JOB_WAIT`, any job."""
+        if not self.resume(session_id, None, home):
+            return None
+        deadline = self.clock() + JOB_WAIT
+        while True:
+            found = self.local(self.ctx.state).get(session_id)
+            if found is not None and found.kind == "running":
+                break
+            if self.clock() >= deadline:
+                found = found if found is not None and found.stopped else None
+                break
+            self.sleep(0.5)
+        if found is None or found.handle is None:
+            return "resumed, but its job is not in the job list"
+        return found
+
+    def attach_argv(self, session_id: str | None, live: Live) -> AttachCommand:
+        short = live.handle or ""
+        return AttachCommand(
+            [self.claude, "attach", short],
+            f"claude attach {short}",
+            in_workspace=session_id is not None,
         )
+
+    def start_new(self, workspace: str) -> NewStart:
+        result = self.start_idle(workspace)
+        if result.session is None or result.job is None:
+            return NewStart(reason=result.reason, handle=result.job)
+        live = Live(managed=True, handle=result.job)
+        return NewStart(live, result.session, handle=result.job)
+
+    def settle(
+        self, live: Live | None, session_id: str | None = None, new: bool = False
+    ) -> Settled:
+        """Remove the job of a new session that got no message (see
+        `drop_empty`). With None, remove the old such jobs."""
+        if live is None:
+            self.drop_empty_jobs()
+            return Settled()
+        if not new or live.handle is None or session_id is None:
+            return Settled(session=session_id)
+        if self.drop_empty(live.handle, session_id):
+            return Settled(stopped=True)
+        return Settled(session=session_id)
+
+    # --- The entry points of before the core tick, for the tests ---------------
+
+    def final_heartbeat(self) -> None:
+        self.core.final_heartbeat()
+
+    def resume_needed(self, live: list[str]) -> None:
+        self._forget_copies(live)
+        self.core.resume_needed({sid: Live() for sid in live})
+
+    def reject_foreign_launches(self) -> None:
+        self.core.reject_foreign_launches()
+
+    def launch_pending(self, launch_id: str | None = None) -> bool:
+        return self.core.launch_pending(launch_id)
+
+    def launch_direct(self, item: LaunchRequest) -> DirectLaunch:
+        return self.core.launch_direct(item)
 
     def start_idle(self, workspace: str) -> DirectLaunch:
         """Start a session in `workspace` with no first message, for
         `attach --new`. Record its job, so that `drop_empty` can remove the
         job if the session gets no message."""
+        reason = self.core.refusal(workspace, None)
+        if reason is not None:
+            return DirectLaunch(reason=reason)
         item: LaunchRequest = {
             "host": self.ctx.host,
             "prompt": "",
             "workspace": workspace,
         }
-        result = self.launch_direct(item, idle=True)
-        if result.session is not None and result.job is not None:
-            self.ctx.state.put(
-                self._new_job_prefix() + result.job,
-                json.dumps({"session": result.session, "at": self.wall()}),
+        started = self._start(item, workspace, idle=True)
+        if started.session is None:
+            return DirectLaunch(
+                job=started.handle,
+                reason=started.reason
+                or "no session reported; the session can run, do not retry",
             )
-        return result
+        self.core.link(started.session, None, item)
+        if started.handle is not None:
+            self.ctx.state.put(
+                self._new_job_prefix() + started.handle,
+                json.dumps({"session": started.session, "at": self.wall()}),
+            )
+        return DirectLaunch(session=started.session, job=started.handle)
 
     def _new_job_prefix(self) -> str:
         return f"{NEW_JOB_KEY}:{source_id(self.adapter.config_dir)}:"
@@ -1337,105 +1239,31 @@ class Launcher:
             log.warning("%s: no checkpoint after the resume: %s", sid, exc)
 
     def tick(self) -> list[str]:
-        """Send a heartbeat and sweep stopped jobs. With `--resume-held`,
-        restore the held sessions. Resume the sessions that need a process.
-        With `--stay`, act on launches. Return the live sessions."""
-        live = self.adapter.live_sessions(
-            self.ctx.state.continued_from(self.adapter.harness)
-        )
-        try:
-            if self.before_tick is not None:
-                self.before_tick()
-            # Send the heartbeat before the resumes, so that a stale `live`
-            # from before a restart clears.
-            wakes = self.acts_on_wakes()
-            acts = self.stay and self.ctx.api.has_capability(CAP_LAUNCH)
-            launches = acts and self.launches is True
-            send_heartbeat(
-                self.ctx,
-                self.adapter,
-                live,
-                self.interval,
-                wakes=wakes,
-                launches=launches,
-            )
-            self.sweep(live)
-            if self.resume_held:
-                self.restore()
-            if self.resume_held or wakes:
-                self.resume_needed(live)
-            if launches:
-                self.launch_pending()
-            elif acts and self.launches == "own":
-                self.reject_foreign_launches()
-        except (ApiError, httpx.HTTPError, OSError) as exc:
-            # The next tick tries again.
-            log.warning("launcher: %s: %s", type(exc).__name__, exc)
-        return live
+        """One core tick (see `drivers.Ticker.tick`)."""
+        return self.core.tick(self.before_tick)
 
     def restore(self) -> None:
-        """With `--resume-held`: restore the held sessions at the first
-        tick. After a failure, try again at later ticks with a doubling wait,
-        until a restore has no failure."""
-        if self._restore_at is None or self.clock() < self._restore_at:
-            return
-        try:
-            result = restore_held(self.ctx, self.adapter, self.workspace)
-        except (ApiError, httpx.HTTPError, OSError) as exc:
-            log.warning("launcher: restore of held sessions: %s", exc)
-        else:
-            log.info("launcher: restored %d held sessions", result.restored)
-            if not result.failed:
-                self._restore_at = None
-                return
-        wait = max(self._restore_wait * 2, self.interval)
-        self._restore_wait = min(wait, RESTORE_RETRY_MAX)
-        self._restore_at = self.clock() + self._restore_wait
-        log.info("launcher: restore again in %d s", self._restore_wait)
+        self.core.restore()
 
     def run(self, max_ticks: int | None = None) -> int:
-        last_live = self.clock()
-        ticks = 0
-        while max_ticks is None or ticks < max_ticks:
-            ticks += 1
-            if self.takeover is not None and self.takeover():
-                # Send no last heartbeat. The sessions still run, and the new
-                # launcher sends the next heartbeat for the same source.
-                log.info("launcher: a launcher with --stay takes over; stopping")
-                return 0
-            if self.tick():
-                last_live = self.clock()
-            elif (
-                self.idle_exit is not None
-                and self.clock() - last_live >= self.idle_exit
-            ):
-                try:
-                    send_heartbeat(
-                        self.ctx, self.adapter, [], self.interval, final=True
-                    )
-                except (ApiError, httpx.HTTPError) as exc:
-                    log.warning("launcher: last heartbeat: %s", exc)
-                log.info("launcher: no live session; stopping")
-                return 0
-            if self.upgraded():
-                return RESTART
-            self.sleep(self.interval)
-        return 0
+        """The main loop of a launcher with only this driver."""
+        group = alone(
+            self.core,
+            self.idle_exit,
+            self.takeover,
+            self.before_tick,
+            self.installed,
+            self.version,
+        )
+        return group.run(max_ticks)
 
-    def upgraded(self) -> bool:
-        """True if the installed version is not the version that this
-        process runs, and the tick before found the same installed version.
-        Thus an install that is not complete does not cause a restart."""
-        found = self.installed()
-        if self.version is None or found is None or found == self.version:
-            self._upgrade = None
-            return False
-        if found != self._upgrade:
-            self._upgrade = found
-            log.info("launcher: client %s is installed", found)
-            return False
-        log.info("launcher: restart from client %s to %s", self.version, found)
-        return True
+
+def as_live(run: LocalRun) -> Live:
+    if run.kind == "terminal":
+        return Live(run.pid)
+    if run.kind == "stopped":
+        return Live(run.pid, True, run.short, stopped=True)
+    return Live(run.pid, True, run.short)
 
 
 def run_bg_trusting(

@@ -73,7 +73,7 @@ def session(
 def picker(found: list[SessionSummary], state: State) -> tuple[Picker, Recorder]:
     recorder = Recorder()
     recorder.ctx = SimpleNamespace(state=state, host="laptop")  # type: ignore[attr-defined]
-    listed = rows(found, {}, set(), "laptop")
+    listed = rows(found, {}, "laptop")
     p = Picker(
         lambda: listed,
         recorder,  # pyright: ignore[reportArgumentType]

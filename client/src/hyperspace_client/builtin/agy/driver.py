@@ -27,9 +27,16 @@ from hyperspace_client.api import ApiError
 from hyperspace_client.builtin.agy import install as agy_install
 from hyperspace_client.builtin.agy import turns as agy_turns
 from hyperspace_client.builtin.agy.adapter import HARNESS, Agy
+from hyperspace_client.drivers import Ticker
 from hyperspace_client.harness_api import (
+    AttachCommand,
+    Live,
     LocalSession,
+    NewStart,
     Pane,
+    Restorer,
+    Settled,
+    Started,
     Tmux,
     TmuxError,
     process_start,
@@ -37,32 +44,21 @@ from hyperspace_client.harness_api import (
 )
 from hyperspace_client.launch_common import (
     EMPTY_JOB_AGE,
-    FOREIGN_LAUNCH,
-    IDLE_STOP,
     MAX_RESUMES,
     MAX_SESSIONS,
-    RECHECK,
-    RESTORE_RETRY_MAX,
     RESUME_WINDOW,
     DirectLaunch,
     installed_version,
-    needs_process,
-    queued_reopen,
-    save_launch_links,
-    source_id,
     without_option,
 )
 from hyperspace_client.notices import after_sync
+from hyperspace_client.state import State
 from hyperspace_client.status import printable
 from hyperspace_client.sync import Context, Syncer
-from hyperspace_client.teleport import restore_held
 from hyperspace_protocol import (
-    CAP_LAUNCH,
-    CAP_WAKE,
-    MAX_HEARTBEAT_SESSIONS,
-    HeartbeatRequest,
     Launch,
     LaunchRequest,
+    UnclosedSession,
 )
 
 log = logging.getLogger("hyperspace")
@@ -94,8 +90,6 @@ _LOG_LINES = 5
 # of agy does not depend on the process, so the time only limits the cost of
 # a restart (see the agy plugin spec).
 IDLE_STOP_OPEN = 10 * 60.0
-# The time between two checks of the installed agy plugin.
-PLUGIN_CHECK = 600.0
 
 
 def unavailable(
@@ -110,18 +104,6 @@ def unavailable(
     return None
 
 
-@dataclass(frozen=True)
-class Live:
-    """A process that holds the presence lock of a conversation."""
-
-    pid: int
-    # True if the process is the pane of a session of the driver's tmux
-    # server; else it runs in a terminal of the user.
-    managed: bool
-    # The tmux session of a managed process.
-    tmux_session: str | None = None
-
-
 def session_name(sid: str) -> str:
     return AGY_PREFIX + sid
 
@@ -129,34 +111,6 @@ def session_name(sid: str) -> str:
 def _last_lines(text: str) -> str:
     lines = [line.rstrip() for line in printable(text).splitlines() if line.strip()]
     return " | ".join(lines[-_LOG_LINES:]) or "no output"
-
-
-@dataclass(frozen=True)
-class Started:
-    """The result of a start of agy: the conversation id, else the
-    reason of the failure."""
-
-    session: str | None = None
-    reason: str | None = None
-
-
-@dataclass(frozen=True)
-class NewStart:
-    """A new agy process with no first prompt, in the tmux session `name`."""
-
-    name: str | None = None
-    pid: int | None = None
-    reason: str | None = None
-
-
-@dataclass(frozen=True)
-class Settled:
-    """The result of a settle of a tmux session. `session` is the conversation
-    of agy that gives the name of the session. `stopped` is True if the driver
-    killed agy because it had no conversation with a log."""
-
-    session: str | None = None
-    stopped: bool = False
 
 
 @dataclass
@@ -179,7 +133,8 @@ class AgyDriver:
     # The idle time before the TUI of a `ready` session, or of a session
     # that waits for a message, stops. 0: no such stops.
     idle_stop: float = IDLE_STOP_OPEN
-    # Install and update the agy plugin in this state directory, or None.
+    # Install and update the agy plugin in this state directory, or None
+    # (see `check_plugin`).
     plugin_dir: Path | None = None
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
@@ -195,20 +150,10 @@ class AgyDriver:
     _exists_logged: set[str] = field(default_factory=set[str])
     # The new tmux sessions that keep their name, logged once.
     _kept_logged: set[str] = field(default_factory=set[str])
-    _capped: bool = False
-    # Session id to (start of its idle time, time of the last read of the
-    # status, idle time before a stop or None), as in `Launcher.stop_idle`.
-    _idle_checked: dict[str, tuple[float, float, float | None]] = field(
-        default_factory=dict[str, tuple[float, float, float | None]]
-    )
-    _plugin_checked: float | None = None
     # True if the Hyperspace plugin is installed and enabled: its hooks keep
     # the turn records.
     plugin_active: bool = False
-    # With `resume_held`: the time of the next restore of the held
-    # sessions, or None after a restore with no failure.
-    _restore_at: float | None = float("-inf")
-    _restore_wait: float = 0.0
+    _core: Ticker | None = None
 
     harness = HARNESS
 
@@ -219,6 +164,17 @@ class AgyDriver:
     @property
     def agy(self) -> str:
         return self.adapter.agy
+
+    @property
+    def core(self) -> Ticker:
+        """The core tick of this driver."""
+        if self._core is None:
+            self._core = Ticker(self, _PluginCheck(self), installed_version)
+        return self._core
+
+    @property
+    def restorer(self) -> Restorer:
+        return self.adapter
 
     def context(self) -> Context:
         """A context with the agy adapter. It reads `ctx.api` each time,
@@ -301,96 +257,22 @@ class AgyDriver:
             log.info("%s: uploaded %d bytes", sid, result.uploaded)
         return True
 
-    # --- Ticks ---------------------------------------------------------------------
+    # --- The primitives of the core tick ---------------------------------------
 
-    def acts_on_wakes(self) -> bool:
-        return self.ctx.api.has_capability(CAP_WAKE)
+    def unclosed(self) -> list[UnclosedSession]:
+        return []
 
-    def heartbeat(
-        self, live: list[str], wakes: bool, launches: bool, final: bool = False
-    ) -> None:
-        request: HeartbeatRequest = {
-            "interval": self.interval,
-            "source": source_id(self.config_dir),
-            "sessions": [
-                {"harness": HARNESS, "session_id": sid}
-                for sid in live[:MAX_HEARTBEAT_SESSIONS]
-            ],
-            "harnesses": [HARNESS],
-        }
-        if wakes:
-            request["wakes"] = True
-        if launches:
-            request["launches"] = True
-        if final:
-            request["final"] = True
-        self.ctx.api.heartbeat(request)
-
-    def final_heartbeat(self) -> None:
-        self.heartbeat([], wakes=False, launches=False, final=True)
-
-    def tick(self) -> list[str]:
-        """Send the heartbeat, sync the changed sessions, resume the sessions
-        that need a process, and act on launches. Return the live
-        sessions."""
-        found = self.live()
-        managed = {sid for sid, run in found.items() if run.managed}
-        # A process of the driver that exits can have written its last steps
-        # since the last tick.
-        exited = self._managed - set(found)
+    def maintain(self, live: Mapping[str, Live]) -> None:
+        """Settle the tmux sessions, and sync the changed sessions. A process
+        of the driver that exits can have written its last steps since the
+        last tick."""
+        managed = {sid for sid, run in live.items() if run.managed}
+        exited = self._managed - set(live)
         self._managed = managed
-        # The server skips a listed session that it does not have.
-        live = list(found)
-        try:
-            self.settle(EMPTY_JOB_AGE)
-            wakes = self.acts_on_wakes()
-            acts = self.stay and self.ctx.api.has_capability(CAP_LAUNCH)
-            launches = acts and self.launches is True
-            # The heartbeat lists a new session from the tick after its first
-            # sync.
-            self.heartbeat(live, wakes, launches)
-            self.sync_changed(exited)
-            if self.resume_held:
-                self.restore()
-            if self.resume_held or wakes:
-                self.resume_needed(found)
-            if launches:
-                self.launch_pending()
-            elif acts and self.launches == "own":
-                self.reject_foreign_launches()
-            self.check_plugin()
-            self.stop_idle(found)
-        except (ApiError, httpx.HTTPError, OSError) as exc:
-            log.warning("agy: %s: %s", type(exc).__name__, exc)
-        return live
+        self.settle_all(EMPTY_JOB_AGE)
+        self.sync_changed(exited)
 
-    # --- The plugin ----------------------------------------------------------------
-
-    def check_plugin(self) -> None:
-        """At the start and every `PLUGIN_CHECK`: install or update the
-        plugin, if the driver has a `plugin_dir`, and see if it is active."""
-        now = self.clock()
-        if (
-            self._plugin_checked is not None
-            and now - self._plugin_checked < PLUGIN_CHECK
-        ):
-            return
-        self._plugin_checked = now
-        try:
-            client = installed_version()
-            if self.plugin_dir is not None and client is not None:
-                done = agy_install.ensure(self.agy, self.plugin_dir, client)
-                if done.startswith("installed "):
-                    log.info("agy: plugin: %s", done)
-            found = agy_install.installed(self.agy)
-        except (OSError, ValueError) as exc:
-            log.warning("agy: plugin: %s", exc)
-            return
-        self.plugin_active = found is not None and found.enabled
-
-    # --- Idle stop ---------------------------------------------------------------
-
-    def idle_since(self, sid: str, pid: int) -> float | None:
+    def _turn_idle(self, sid: str, pid: int) -> float | None:
         """When the process `pid` of the session became idle, from the
         turn record of the hooks, or None if it is not idle. An open question
         is idle. A process with no turn record is idle since its start, but
@@ -404,143 +286,51 @@ class AgyDriver:
             return None
         return turn.ended
 
-    def stop_after(self, sid: str) -> float | None:
-        """The idle time after which the TUI of the session stops, from its
-        status on the server, or None if it does not stop. As
-        `Launcher.stop_after`, with the agy idle time."""
-        if queued_reopen(self.ctx.state, HARNESS, sid):
+    def idle_since(self, session_id: str, live: Live) -> float | None:
+        """When the managed TUI of the session became idle. A TUI with an
+        attached tmux client does not stop: a person can type a prompt that
+        no hook sees yet. See "Idle stop and close" in the agy plugin
+        spec."""
+        if not live.managed or live.handle is None or live.pid is None:
             return None
-        event = self.ctx.api.state(HARNESS, sid).get("status")
-        if event is None:
-            return None
-        status = event["status"]
-        if status == "done":
-            return IDLE_STOP
-        if self.idle_stop <= 0:
-            return None
-        if status == "ready":
-            return self.idle_stop
-        if (
-            status == "waiting"
-            and event.get("wake") == "message"
-            and self.stay
-            and self.acts_on_wakes()
-        ):
-            return self.idle_stop
-        return None
-
-    def stop_idle(self, found: Mapping[str, Live]) -> None:
-        """Stop the managed TUIs that are idle for the time that their
-        status gives. A TUI with an attached tmux client does not stop: a
-        person can type a prompt that no hook sees yet. See "Idle stop and
-        close" in the agy plugin spec."""
-        managed = {
-            sid: run
-            for sid, run in found.items()
-            if run.managed and run.tmux_session is not None
-        }
-        self._idle_checked = {
-            k: v for k, v in self._idle_checked.items() if k in managed
-        }
-        if not managed:
-            return
         try:
-            attached = self.tmux.clients()
+            if live.handle in self.tmux.clients():
+                return None
         except TmuxError as exc:
             log.warning("agy: no idle stop: %s", exc)
-            return
-        now = self.wall()
-        for sid, run in managed.items():
-            if run.tmux_session in attached:
-                continue
-            since = self.idle_since(sid, run.pid)
-            if since is None or now - since < IDLE_STOP:
-                continue
-            seen = self._idle_checked.get(sid)
-            if seen is not None and seen[0] == since and now - seen[1] < RECHECK:
-                after = seen[2]
-            else:
-                after = self.stop_after(sid)
-                self._idle_checked[sid] = (since, now, after)
-            if after is None or now - since < after:
-                continue
-            self._stop(sid, run, since)
+            return None
+        return self._turn_idle(session_id, live.pid)
 
-    def _stop(self, sid: str, run: Live, since: float) -> None:
-        """Stop the TUI if it is still idle since `since`, with the
-        session's sync lock held, so that no other process writes its
-        status meanwhile."""
-        name = run.tmux_session
-        if name is None:
-            return
-        with self.ctx.state.try_lock(HARNESS, sid) as locked:
-            if not locked:
-                return
-            after = self.stop_after(sid)
-            try:
-                if (
-                    after is None
-                    or self.idle_since(sid, run.pid) != since
-                    or self.wall() - since < after
-                    or name in self.tmux.clients()
-                ):
-                    self._idle_checked.pop(sid, None)
-                    return
-                self.tmux.kill(name)
-            except TmuxError as exc:
-                log.warning("%s: no idle stop: %s", sid, exc)
-                return
-        self._idle_checked.pop(sid, None)
-        log.info("%s: stopped the idle agy TUI %s", sid, name)
-
-    def restore(self) -> None:
-        """With `--resume-held`: restore the held agy sessions that have no
-        local conversation, at the first tick. After a failure, try again at
-        later ticks with a doubling wait, as the Claude Code launcher does."""
-        if self._restore_at is None or self.clock() < self._restore_at:
+    def stop(self, session_id: str, live: Live) -> None:
+        if live.handle is None:
             return
         try:
-            result = restore_held(self.context(), self.adapter, self.workspace)
-        except (ApiError, httpx.HTTPError, OSError) as exc:
-            log.warning("agy: restore of held sessions: %s", exc)
-        else:
-            log.info("agy: restored %d held sessions", result.restored)
-            if not result.failed:
-                self._restore_at = None
-                return
-        wait = max(self._restore_wait * 2, self.interval)
-        self._restore_wait = min(wait, RESTORE_RETRY_MAX)
-        self._restore_at = self.clock() + self._restore_wait
-        log.info("agy: restore again in %d s", self._restore_wait)
+            self.tmux.kill(live.handle)
+        except TmuxError as exc:
+            log.warning("%s: no idle stop: %s", session_id, exc)
+            return
+        log.info("%s: stopped the idle agy TUI %s", session_id, live.handle)
+
+    # --- The entry points of before the core tick, for the tests ---------------
+
+    def tick(self) -> list[str]:
+        """One core tick (see `drivers.Ticker.tick`)."""
+        return self.core.tick()
+
+    def final_heartbeat(self) -> None:
+        self.core.final_heartbeat()
+
+    def check_plugin(self) -> None:
+        self.core.check_plugin()
+
+    def stop_idle(self, found: Mapping[str, Live]) -> None:
+        self.core.stop_idle(found)
+
+    def restore(self) -> None:
+        self.core.restore()
 
     def resume_needed(self, found: Mapping[str, Live]) -> None:
-        filters: dict[str, str | list[str]] = (
-            {"open": "1"} if self.resume_held else {"wake": "pending"}
-        )
-        held = self.ctx.api.all_sessions(
-            None, harness=HARNESS, lease_host=self.ctx.host, **filters
-        )
-        running = len({run.pid for run in found.values()})
-        waiting = 0
-        for summary in held:
-            sid = summary["session_id"]
-            prompt = needs_process(
-                summary, self.ctx.host, sid in found, self.resume_held
-            )
-            if prompt is None:
-                continue
-            if running >= self.max_sessions:
-                waiting += 1
-            elif self.resume(sid, prompt, summary["state"]["lease"].get("workspace")):
-                running += 1
-        if waiting and not self._capped:
-            log.warning(
-                "agy: %d agy processes run (at most %d); %d resumes wait",
-                running,
-                self.max_sessions,
-                waiting,
-            )
-        self._capped = bool(waiting)
+        self.core.resume_needed(found)
 
     # --- Starts ----------------------------------------------------------------------
 
@@ -720,7 +510,7 @@ class AgyDriver:
         log.info("%s: started in %s", sid, workspace)
         return started
 
-    def _running(self) -> int:
+    def processes(self) -> int:
         """The number of agy processes: those that hold a presence lock, and
         those in a pane of the tmux server. A new agy holds no presence lock
         before its first message."""
@@ -731,66 +521,27 @@ class AgyDriver:
             log.warning("agy: %s", exc)
         return len(pids)
 
-    def launch_pending(self, launch_id: str | None = None) -> bool:
-        """Claim pending launches of agy once, or only `launch_id`. Return
-        True if the process limit held a launch."""
-        if not self.launches or not self.ctx.api.has_capability(CAP_LAUNCH):
-            return False
-        api = self.ctx.api
-        candidates = (
-            [launch_id]
-            if launch_id is not None
-            else [item["launch"] for item in api.pending_launches(HARNESS)]
-        )
-        running = self._running()
-        for lid in candidates:
-            if running >= self.max_sessions:
-                if not self._capped:
-                    log.warning("agy: process limit holds pending launches")
-                self._capped = True
-                return True
-            try:
-                item = api.claim_launch(HARNESS, lid)
-            except ApiError as exc:
-                if exc.status == 409:
-                    continue
-                raise
-            workspace = item.get("workspace") or self.workspace
-            if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
-                api.fail_launch(
-                    HARNESS, lid, "workspace must be an absolute existing directory"
-                )
-                continue
-            if not item.get("prompt"):
-                api.fail_launch(HARNESS, lid, "launch prompt is empty")
-                continue
-            marker = {"HYPERSPACE_LAUNCH": lid}
+    def launch(
+        self, item: Launch | LaunchRequest, workspace: str, launch_id: str | None
+    ) -> Started:
+        marker: dict[str, str] = {}
+        if launch_id is not None:
+            marker["HYPERSPACE_LAUNCH"] = launch_id
             for link in ("parent", "origin"):
                 value = item.get(link)
                 if value:
                     marker["HYPERSPACE_LAUNCH_" + link.upper()] = value
-            started = self.start(item, workspace, lid, marker)
-            if started.session is None:
-                api.fail_launch(HARNESS, lid, started.reason or "agy did not start")
-                continue
-            running += 1
-            sid = started.session
-            save_launch_links(
-                self.ctx.state,
-                HARNESS,
-                sid,
-                lid,
-                item.get("parent"),
-                item.get("origin"),
-            )
-            self._sync_new(sid)
-            try:
-                api.link_launch(HARNESS, lid, sid)
-            except ApiError as exc:
-                if exc.status != 409:
-                    raise
-                log.error("launch %s: conflicting session link: %s", lid, exc)
-        return False
+        tag = launch_id or f"direct-{os.getpid()}"
+        started = self.start(item, workspace, tag, marker or None)
+        if started.session is None:
+            return Started(reason=started.reason or "agy did not start")
+        return Started(started.session, handle=session_name(started.session))
+
+    def started(self, session_id: str) -> None:
+        self._sync_new(session_id)
+
+    def launch_pending(self, launch_id: str | None = None) -> bool:
+        return self.core.launch_pending(launch_id)
 
     def _send_project(self, sid: str) -> None:
         """Send the saved project of a session. The hook of the first message
@@ -809,50 +560,10 @@ class AgyDriver:
             self.sync(session)
 
     def launch_direct(self, item: LaunchRequest) -> DirectLaunch:
-        """Start a session on this host with no launch record (see the
-        direct launch spec)."""
-        if not self.launches:
-            return DirectLaunch(reason="launches are off on this host")
-        workspace = item.get("workspace") or self.workspace
-        if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
-            return DirectLaunch(
-                reason="workspace must be an absolute existing directory"
-            )
-        if not item.get("prompt"):
-            return DirectLaunch(reason="launch prompt is empty")
-        if self._running() >= self.max_sessions:
-            return DirectLaunch(
-                reason=f"the host is at its limit of {self.max_sessions} agy processes"
-            )
-        started = self.start(item, workspace, f"direct-{os.getpid()}")
-        if started.session is None:
-            return DirectLaunch(reason=started.reason)
-        save_launch_links(
-            self.ctx.state,
-            HARNESS,
-            started.session,
-            None,
-            item.get("parent"),
-            item.get("origin"),
-        )
-        self._sync_new(started.session)
-        return DirectLaunch(session=started.session, job=session_name(started.session))
+        return self.core.launch_direct(item)
 
     def reject_foreign_launches(self) -> None:
-        """Fail pending launches of agy that another host made."""
-        api = self.ctx.api
-        for item in api.pending_launches(HARNESS):
-            if item["caller"] == self.ctx.host:
-                continue
-            lid = item["launch"]
-            try:
-                api.claim_launch(HARNESS, lid)
-                api.fail_launch(HARNESS, lid, FOREIGN_LAUNCH)
-            except ApiError as exc:
-                if exc.status != 409:
-                    log.warning("agy: launch %s: %s", lid, exc)
-                continue
-            log.info("agy: rejected foreign launch %s", lid)
+        self.core.reject_foreign_launches()
 
     # --- New sessions from attach, and settles ----------------------------------
 
@@ -861,14 +572,9 @@ class AgyDriver:
         There is no trust check: agy makes no conversation and runs nothing
         before the first message, and the user can answer the trust prompt
         (H-1 and H-2 in the attach new harness spec)."""
-        if not self.launches:
-            return NewStart(reason="launches are off on this host")
-        if not Path(workspace).is_absolute() or not Path(workspace).is_dir():
-            return NewStart(reason="workspace must be an absolute existing directory")
-        if self._running() >= self.max_sessions:
-            return NewStart(
-                reason=f"the host is at its limit of {self.max_sessions} agy processes"
-            )
+        reason = self.core.refusal(workspace, None)
+        if reason is not None:
+            return NewStart(reason=reason)
         name = NEW_PREFIX + secrets.token_hex(4)
         try:
             self.tmux.new(name, workspace, self._env(), [self.agy, *self.agy_args])
@@ -878,7 +584,43 @@ class AgyDriver:
         if pid is None:
             return NewStart(reason="agy exited at its start")
         log.info("agy: started %s in %s", name, workspace)
-        return NewStart(name, pid)
+        return NewStart(Live(pid, True, name), handle=name)
+
+    def settle(
+        self, live: Live | None, session_id: str | None = None, new: bool = False
+    ) -> Settled:
+        """Settle the tmux session of `live` when its attach ends (see
+        `finish`). With None, settle each tmux session of the driver that is
+        at least `EMPTY_JOB_AGE` seconds old (see `settle_all`)."""
+        if live is None:
+            self.settle_all(EMPTY_JOB_AGE)
+            return Settled()
+        if live.pid is None:
+            return Settled()
+        return self.finish(live.pid)
+
+    # --- The primitives of attach ----------------------------------------------
+
+    def local(self, state: State) -> dict[str, Live]:
+        return self.live()
+
+    def local_copies(self) -> set[str]:
+        return self.adapter.conversation_ids()
+
+    def resume_attach(self, session_id: str, home: str | None) -> Live | str | None:
+        """Resume the session in tmux. Do not wait for agy: the user sees the
+        pane at once, and can answer a prompt of agy."""
+        if not self.resume(session_id, None, home, wait=False):
+            return None
+        name = session_name(session_id)
+        return Live(self.tmux.sessions().get(name), True, name)
+
+    def attach_argv(self, session_id: str | None, live: Live) -> AttachCommand:
+        # Before a settle, the tmux session of the pane can have the name of
+        # the conversation before `/clear`.
+        name = live.handle or session_name(session_id or "")
+        shown = session_id[:8] if session_id is not None else name
+        return AttachCommand(self.tmux.attach_argv(name), f"tmux attach to {shown}")
 
     def finish(self, pid: int) -> Settled:
         """Settle the tmux session of the agy process `pid` when its attach
@@ -894,7 +636,7 @@ class AgyDriver:
             return Settled()
         return self._settle(*found, min_age=0.0, names=set(panes))
 
-    def settle(self, min_age: float) -> None:
+    def settle_all(self, min_age: float) -> None:
         """Settle each tmux session of a managed agy process. Stop agy with
         no conversation with a log only in a session at least `min_age`
         seconds old: `attach --new` can end before it settles its session, for
@@ -967,3 +709,20 @@ class AgyDriver:
 
 def trust_reason(workspace: str) -> str:
     return f"agy does not trust {workspace}; run agy there once and choose Yes"
+
+
+@dataclass
+class _PluginCheck:
+    """The check of the agy plugin for a driver that a test makes: install
+    the plugin in `plugin_dir` of the driver, if it has one."""
+
+    driver: AgyDriver
+
+    def install(self, client: str, force: bool) -> str:
+        assert self.driver.plugin_dir is not None
+        return agy_install.ensure(
+            self.driver.agy, self.driver.plugin_dir, client, force=force
+        )
+
+    def check(self, client: str | None) -> bool:
+        return agy_install.check(self.driver.agy, self.driver.plugin_dir, client)

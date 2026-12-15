@@ -462,7 +462,7 @@ def test_settle_keeps_the_name_of_the_open_conversation(
     # A launch or a resume can hold a conversation with no log yet.
     driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [SID]})
     tmux.by_name = {f"agy-{SID}": pane(10, tmp_path)}
-    driver.settle(0.0)
+    driver.settle_all(0.0)
     assert list(tmux.by_name) == [f"agy-{SID}"]
     assert synced == [] and tmux.killed == []
 
@@ -473,7 +473,7 @@ def test_settle_names_the_session_after_clear_and_a_message(
     driver, tmux, synced = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
     conversation(tmp_path / "agy", OTHER, [prompt(0, "hello")])
     tmux.by_name = {f"agy-{SID}": pane(10, tmp_path)}
-    driver.settle(0.0)
+    driver.settle_all(0.0)
     assert list(tmux.by_name) == [f"agy-{OTHER}"]
     assert synced == [OTHER]
     assert driver.ctx.state.session("agy", OTHER).workspace == str(tmp_path)
@@ -488,7 +488,7 @@ def test_settle_keeps_the_name_if_the_target_exists(
         f"agy-{SID}": pane(10, tmp_path),
         f"agy-{OTHER}": pane(11, tmp_path),
     }
-    driver.settle(0.0)
+    driver.settle_all(0.0)
     assert set(tmux.by_name) == {f"agy-{SID}", f"agy-{OTHER}"}
     assert tmux.by_name[f"agy-{SID}"].pid == 10
     assert synced == [OTHER]
@@ -500,7 +500,7 @@ def test_settle_keeps_a_session_whose_pane_holds_no_lock(
     # agy starts or exits, or the pane is not agy.
     driver, tmux, _ = settle_driver(tmp_path, monkeypatch, {})
     tmux.by_name = {f"agy-{SID}": pane(10, tmp_path)}
-    driver.settle(0.0)
+    driver.settle_all(0.0)
     assert list(tmux.by_name) == [f"agy-{SID}"] and tmux.killed == []
 
 
@@ -530,7 +530,7 @@ def test_settle_after_clear_keeps_a_young_session(
 ) -> None:
     driver, tmux, _ = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
     tmux.by_name = {f"agy-{SID}": Pane(10, 900.0, False, str(tmp_path))}
-    driver.settle(600.0)
+    driver.settle_all(600.0)
     [name] = tmux.by_name
     assert name.startswith(NEW_PREFIX) and tmux.killed == []
 
@@ -541,7 +541,7 @@ def test_settle_leaves_the_sessions_of_launches(
     driver, tmux, _ = settle_driver(tmp_path, monkeypatch, {10: [OTHER]})
     conversation(tmp_path / "agy", OTHER, [prompt(0, "hello")])
     tmux.by_name = {"launch-abc": pane(10, tmp_path), "other": pane(11, tmp_path)}
-    driver.settle(0.0)
+    driver.settle_all(0.0)
     assert set(tmux.by_name) == {"launch-abc", "other"}
 
 

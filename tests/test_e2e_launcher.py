@@ -63,7 +63,7 @@ from hyperspace_client.cli import (
     status_label,
 )
 from hyperspace_client.config import Config, ConfigError, load
-from hyperspace_client.drivers import Group
+from hyperspace_client.drivers import Group, Ticker
 from hyperspace_client.launch_common import (
     FOREIGN_LAUNCH,
     IDLE_STOP,
@@ -990,10 +990,10 @@ def test_only_a_launcher_without_stay_stops_for_a_takeover(
     checks: bool,
 ) -> None:
     monkeypatch.setenv("HYPERSPACE_LAUNCHER_MAX_SESSIONS", "25")
-    seen: list[Launcher] = []
+    seen: list[Group] = []
     code, _, _ = start_launcher(monkeypatch, server, tmp_path, argv, seen=seen)
     assert code == 0
-    assert (seen[0].takeover is not None) == checks
+    assert (not seen[0].stays) == checks
     (path,) = (tmp_path / "xdg").rglob("launcher--*.lock")
     holder = json.loads(path.read_text())
     assert (holder["stays"], holder["max_sessions"]) == (not checks, 25)
@@ -1028,7 +1028,7 @@ def start_launcher(
     argv: list[str],
     config: str = "",
     result: int = 0,
-    seen: list[Launcher] | None = None,
+    seen: list[Group] | None = None,
     **errors: list[Exception],
 ) -> tuple[int, list[float], list[str]]:
     """Run `hyperspace launcher` with the in-process server and the
@@ -1057,28 +1057,29 @@ def start_launcher(
     sleeps: list[float] = []
     ran: list[str] = []
 
-    def run(self: Launcher, max_ticks: int | None = None) -> int:
-        options = [o for o in ("stay", "resume_held") if getattr(self, o)]
-        ran.append("+".join(options) or "hook")
-        if seen is not None:
-            seen.append(self)
-        return result
-
     def group_run(self: Group, max_ticks: int | None = None) -> int:
-        # A launcher with --stay runs its drivers in a group. Run the Claude
-        # Code driver as the launcher with no agy driver did.
+        # Record the options of the Claude Code driver, and stop.
+        for ticker in self.running():
+            run = cast(Ticker, ticker).driver
+            if isinstance(run, Launcher):
+                options = [o for o in ("stay", "resume_held") if getattr(run, o)]
+                ran.append("+".join(options) or "hook")
+                if seen is not None:
+                    seen.append(self)
+                return result
+        return 1
+
+    check = Group.check
+
+    def group_check(self: Group) -> None:
         for slot in self.slots:
             if slot.harness == HARNESS:
                 # CI has no `claude` on the PATH.
-                slot.unavailable = lambda: None
-        self.check()
-        for driver in self.running():
-            if isinstance(driver, Launcher):
-                return driver.run(max_ticks)
-        return 1
+                slot.unavailable = None
+        check(self)
 
     monkeypatch.setattr("hyperspace_client.cli._context", context)
-    monkeypatch.setattr(Launcher, "run", run)
+    monkeypatch.setattr(Group, "check", group_check)
     monkeypatch.setattr(Group, "run", group_run)
     monkeypatch.setattr("time.sleep", sleeps.append)
     return main(["launcher", *argv]), sleeps, ran
@@ -2987,9 +2988,7 @@ def test_boot_restores_held_sessions(
         calls.append(workspace)
         return HeldRestore(0, [])
 
-    monkeypatch.setattr(
-        "hyperspace_client.builtin.claude_code.launcher.restore_held", restore_held
-    )
+    monkeypatch.setattr("hyperspace_client.drivers.restore_held", restore_held)
     runner(ctx, host, Bg(), Clock(), workspace="/w").run(max_ticks=3)
     launcher(ctx, host, Rm(ctx), Clock()).run(max_ticks=1)
     assert calls == ["/w"]
@@ -3065,9 +3064,7 @@ def test_restore_retry_backs_off(
             return HeldRestore(0, ["s1"])
         return HeldRestore(1, [])
 
-    monkeypatch.setattr(
-        "hyperspace_client.builtin.claude_code.launcher.restore_held", restore_held
-    )
+    monkeypatch.setattr("hyperspace_client.drivers.restore_held", restore_held)
     run = runner(ctx, host, Bg(), clock)
     run.run(max_ticks=20)
     # One tick each 60 s; the waits are 60, 120 and 240 s, then no more
@@ -3651,9 +3648,11 @@ def test_launch_cli_local(
 
     monkeypatch.setattr("hyperspace_client.cli._context", context)
     sid = str(uuid.uuid4())
-    original = Launcher.launch_pending
+    original = Ticker.launch_pending
 
-    def start(run: Launcher, launch_id: str | None = None) -> None:
+    def start(ticker: Ticker, launch_id: str | None = None) -> None:
+        run = cast(Launcher, ticker.driver)
+
         def bg(
             argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
         ) -> RunResult:
@@ -3663,9 +3662,9 @@ def test_launch_cli_local(
             return RunResult(0, "backgrounded · localjob")
 
         run.run_claude = bg
-        original(run, launch_id)
+        original(ticker, launch_id)
 
-    monkeypatch.setattr(Launcher, "launch_pending", start)
+    monkeypatch.setattr(Ticker, "launch_pending", start)
     local = State(tmp_path / "register")
     ctx = context(load(), local)
     register_host(ctx)
@@ -3713,9 +3712,11 @@ def _direct_cli(
         ),
     )
     calls: list[tuple[list[str], str]] = []
-    original = Launcher.launch_direct
+    original = Ticker.launch_direct
 
-    def start(run: Launcher, item: LaunchRequest) -> launch_common.DirectLaunch:
+    def start(ticker: Ticker, item: LaunchRequest) -> launch_common.DirectLaunch:
+        run = cast(Launcher, ticker.driver)
+
         def bg(
             argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
         ) -> RunResult:
@@ -3728,9 +3729,9 @@ def _direct_cli(
             return RunResult(0, f"backgrounded · {path.stem[:8]}")
 
         run.run_claude = bg
-        return original(run, item)
+        return original(ticker, item)
 
-    monkeypatch.setattr(Launcher, "launch_direct", start)
+    monkeypatch.setattr(Ticker, "launch_direct", start)
     return calls
 
 
@@ -3794,13 +3795,13 @@ def test_direct_launch_cli_uses_the_running_limit(
         launch_common, "running_limit", lambda state_dir, host, config_dir: 7
     )
     seen: list[int] = []
-    wrapped = Launcher.launch_direct
+    wrapped = Ticker.launch_direct
 
-    def record(run: Launcher, item: LaunchRequest) -> launch_common.DirectLaunch:
-        seen.append(run.max_sessions)
-        return wrapped(run, item)
+    def record(ticker: Ticker, item: LaunchRequest) -> launch_common.DirectLaunch:
+        seen.append(ticker.driver.max_sessions)
+        return wrapped(ticker, item)
 
-    monkeypatch.setattr(Launcher, "launch_direct", record)
+    monkeypatch.setattr(Ticker, "launch_direct", record)
     monkeypatch.chdir(tmp_path)
     assert main(["launch", "hi"]) == 0
     assert seen == [7] and len(calls) == 1
@@ -4230,10 +4231,10 @@ def test_launch_cli_local_error(
     register_host(ctx)
     monkeypatch.setattr("hyperspace_client.cli._context", lambda cfg, state: ctx)
 
-    def broken(run: Launcher, launch_id: str | None = None) -> bool:
+    def broken(ticker: Ticker, launch_id: str | None = None) -> bool:
         raise RuntimeError("local pass failed")
 
-    monkeypatch.setattr(Launcher, "launch_pending", broken)
+    monkeypatch.setattr(Ticker, "launch_pending", broken)
     monkeypatch.setenv("HYPERSPACE_HOST", ctx.host)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
     assert main(["launch", "--json", "hi"]) == 1

@@ -760,10 +760,10 @@ def test_stop_times_by_status(driver: AgyDriver) -> None:
         {"seq": 7, "status": "waiting", "wake": "message"},
     ):
         api.status = status
-        driver._idle_checked.clear()  # pyright: ignore[reportPrivateUsage]
+        driver.core._idle_checked.clear()  # pyright: ignore[reportPrivateUsage]
         assert stop(driver) == []
     driver.stay = True
-    driver._idle_checked.clear()  # pyright: ignore[reportPrivateUsage]
+    driver.core._idle_checked.clear()  # pyright: ignore[reportPrivateUsage]
     assert stop(driver) == [f"agy-{SID}"]
 
 

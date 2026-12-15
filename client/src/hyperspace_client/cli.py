@@ -39,6 +39,7 @@ from hyperspace_client.config import Config, ConfigError
 from hyperspace_client.credentials import CredentialError
 from hyperspace_client.harness_api import (
     Adapter,
+    Driver,
     DriverOptions,
     DriverPart,
     Harness,
@@ -1490,9 +1491,6 @@ def _print_tree(
 def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     state = State(cfg.state_dir)
     ctx = _context(cfg, state)
-    # The default harness has background jobs (phase 3 of the harness
-    # plugins plan replaces this with the driver primitives of each harness).
-    adapter = cast(attach.JobFiles, ctx.adapter)
     cwd = str(Path.cwd().resolve())
     stalled_after = STALLED_AFTER * 60
     if args.new and args.session:
@@ -1561,21 +1559,10 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         def remotes() -> dict[str, reach.Remote]:
             return remotes_of(hosts())
 
-        agy: attach.TmuxDriver | None = None
-        tmux_harness = registry.find(attach.AGY)
-        if tmux_harness is not None and tmux_harness.driver is not None:
-            tmux_driver = tmux_harness.driver(_hctx(cfg, tmux_harness))
-            if tmux_driver.unavailable() is None:
-                agy = cast(
-                    attach.TmuxDriver,
-                    tmux_driver.make(
-                        _harness_context(cfg, ctx, tmux_harness),
-                        DriverOptions(workspace=cwd),
-                    ),
-                )
+        here = _attach_drivers(cfg, ctx, cwd)
         source = attach.Source(
             state,
-            adapter,
+            here,
             cfg.host,
             attach.SAVED_LIST.format(
                 ctx.api.cache_identity, json.dumps(filters, sort_keys=True)
@@ -1583,33 +1570,25 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             sessions,
             hosts,
             remotes_of,
-            agy,
         )
         load = source.load
 
         def cells(s: SessionSummary) -> attach.Cells:
             return status_row(s, time.time(), stalled_after)
 
-        jobs = _driver(cfg, registry.get(registry.DEFAULT)).make(
-            ctx,
-            DriverOptions(launches=cfg.launches, workspace=cwd, interactive=True),
-        )
-        jobs.max_sessions = _local_limit(cfg, jobs.config_dir)[0]
         actions = attach.Actions(
             ctx,
-            adapter,
-            cast(attach.JobDriver, jobs),
-            cfg.harness_settings(registry.get(registry.DEFAULT))["bin"],
+            here,
             cwd,
             no_remote=args.no_remote,
             kube_context=cfg.attach_kube_context,
             remotes=remotes,
-            agy=agy,
             harnesses=new_harnesses(cfg),
         )
-        actions.launcher.drop_empty_jobs()
-        if agy is not None:
-            agy.settle(launch_common.EMPTY_JOB_AGE)
+        # `attach --new` can end before it settles a new session, for example
+        # when an SSH connection breaks.
+        for driver in here.values():
+            driver.settle(None)
         if args.new:
             if not attach.on_terminal():
                 raise Exit(2, "--new needs a terminal")
@@ -1651,6 +1630,25 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     finally:
         ctx.api.close()
         state.close()
+
+
+def _attach_drivers(cfg: Config, ctx: Context, cwd: str) -> dict[str, Driver]:
+    """The driver of each harness that this host can run, for `attach`. As
+    in the launcher, the default harness has no check."""
+    out: dict[str, Driver] = {}
+    for plugin in registry.harnesses():
+        if plugin.driver is None:
+            continue
+        part = plugin.driver(_hctx(cfg, plugin))
+        if plugin.name != registry.DEFAULT and part.unavailable() is not None:
+            continue
+        driver = part.make(
+            _harness_context(cfg, ctx, plugin),
+            DriverOptions(launches=cfg.launches, workspace=cwd, interactive=True),
+        )
+        driver.max_sessions = _local_limit(cfg, driver.config_dir)[0]
+        out[plugin.name] = driver
+    return out
 
 
 def parse_age(text: str) -> float:
@@ -1827,7 +1825,7 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
                 driver.max_sessions = limit
                 capped = False
                 try:
-                    capped = driver.launch_pending(lid)
+                    capped = drivers.Ticker(driver).launch_pending(lid)
                 except Exception as exc:  # noqa: BLE001
                     log.error("launch %s: local pass: %s", lid, exc)
                 try:
@@ -1901,7 +1899,7 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
         DriverOptions(launches=cfg.launches, workspace=cwd),
     )
     made.max_sessions = _local_limit(cfg, made.config_dir)[0]
-    result = made.launch_direct(item)
+    result = drivers.Ticker(made).launch_direct(item)
     record: dict[str, str] = {"state": "started" if result.session else "failed"}
     record["host"] = cfg.host
     for key in ("session", "job", "reason"):
@@ -1955,66 +1953,7 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             if not args.if_absent:
                 raise Exit(1, "the configuration permits no harness of --harness")
             return 0
-        alone = _alone(cfg, names)
-        if alone is None:
-            return _run_drivers(args, cfg, state, names, stay, version)
-        plugin, driver, run_alone = alone
-        with launch_common.host_lock(
-            cfg.state_dir,
-            cfg.host,
-            driver.config_dir,
-            stays=stay,
-            max_sessions=cfg.launcher_max_sessions,
-        ) as lock:
-            if lock is None:
-                if not args.if_absent:
-                    raise Exit(1, "a launcher already runs for this host")
-                return 0
-            ctx = _context(cfg, state)
-            ctx.api.list_timeout = launch_common.LIST_TIMEOUT
-            _warn_removed(cfg)
-
-            def before_tick() -> None:
-                _refresh_token(cfg, ctx)
-
-            def takeover() -> bool:
-                return launch_common.takeover_waits(
-                    cfg.state_dir, cfg.host, driver.config_dir
-                )
-
-            try:
-                # A runner's main process must not stop when the server is
-                # not available for a short time at its start.
-                if not launch_common.connect(
-                    ctx,
-                    retry=stay,
-                    advertised=reach.advertised(cfg.reach),
-                    harnesses=new_harnesses(cfg),
-                ):
-                    log.warning("launcher: the server does not support liveness")
-                    return 0
-                code = run_alone(
-                    _harness_context(cfg, ctx, plugin),
-                    DriverOptions(
-                        idle_exit=None if stay else cfg.launcher_idle_exit,
-                        before_tick=before_tick,
-                        takeover=None if stay else takeover,
-                        resume_held=args.resume_held or args.runner,
-                        stay=stay,
-                        launches=cfg.launches,
-                        max_sessions=cfg.launcher_max_sessions,
-                        launcher=True,
-                        workspace=str(Path.cwd().resolve()),
-                        version=version,
-                    ),
-                )
-            finally:
-                ctx.api.close()
-            if code == launch_common.RESTART:
-                # The new process opens the state database again.
-                state.close()
-                launch_common.reexec(lock)
-            return code
+        return _run_drivers(args, cfg, state, names, stay, version)
     finally:
         state.close()
 
@@ -2062,23 +2001,6 @@ def _launcher_harnesses(args: argparse.Namespace, cfg: Config, stay: bool) -> li
     return [h for h in names if h in wanted and h in allowed]
 
 
-def _alone(
-    cfg: Config, names: list[str]
-) -> tuple[Harness, DriverPart, Callable[[Context, DriverOptions], int]] | None:
-    """The harness, the driver and its main loop, for a launcher with only
-    one harness whose driver has its own main loop (`run_alone`). Else None:
-    the drivers run in a `drivers.Group`."""
-    if len(names) != 1:
-        return None
-    plugin = registry.find(names[0])
-    if plugin is None or plugin.driver is None:
-        return None
-    driver = plugin.driver(_hctx(cfg, plugin))
-    if driver.run_alone is None:
-        return None
-    return plugin, driver, driver.run_alone
-
-
 def _run_drivers(
     args: argparse.Namespace,
     cfg: Config,
@@ -2088,10 +2010,10 @@ def _run_drivers(
     version: str | None,
 ) -> int:
     """Run a launcher with the drivers of `names` (see "Harness drivers in
-    the launcher" in the agy sessions spec)."""
+    the launcher" in the agy sessions spec). It takes the host locks before
+    it connects to the server."""
     ctx = _context(cfg, state)
     ctx.api.list_timeout = launch_common.LIST_TIMEOUT
-    _warn_removed(cfg)
     options = DriverOptions(
         resume_held=args.resume_held or args.runner,
         stay=stay,
@@ -2100,19 +2022,29 @@ def _run_drivers(
         launcher=True,
         workspace=str(Path.cwd().resolve()),
     )
+    # The launcher of the session start hook has only the default harness. It
+    # does not check that the host can run the harness: the sessions of the
+    # hook run, and they need the heartbeat.
+    default_only = names == [registry.DEFAULT]
     slots: list[drivers.Slot] = []
     for name in names:
         plugin = registry.find(name)
         if plugin is None or plugin.driver is None:
             continue
-        driver = plugin.driver(_hctx(cfg, plugin))
+        part = plugin.driver(_hctx(cfg, plugin))
 
-        def make(
-            plugin: Harness = plugin, driver: DriverPart = driver
-        ) -> drivers.Driver:
-            return driver.make(_harness_context(cfg, ctx, plugin), options)
+        def make(plugin: Harness = plugin, part: DriverPart = part) -> drivers.Ticker:
+            integration = (
+                plugin.integration(_hctx(cfg, plugin)) if plugin.integration else None
+            )
+            return drivers.Ticker(
+                part.make(_harness_context(cfg, ctx, plugin), options),
+                integration,
+                launch_common.installed_version,
+            )
 
-        slots.append(drivers.Slot(name, driver.config_dir, driver.unavailable, make))
+        check = None if default_only else part.unavailable
+        slots.append(drivers.Slot(name, part.config_dir, check, make))
     group = drivers.Group(
         slots,
         cfg.state_dir,
@@ -2125,6 +2057,20 @@ def _run_drivers(
         version=version,
     )
     try:
+        group.check()
+        if not group.running():
+            if args.if_absent:
+                return 0
+            raise Exit(
+                1,
+                "a launcher already runs for this host"
+                if default_only
+                else "no driver started: a launcher already runs for this host, "
+                "or the host has no harness",
+            )
+        _warn_removed(cfg)
+        # A runner's main process must not stop when the server is not
+        # available for a short time at its start.
         if not launch_common.connect(
             ctx,
             retry=stay,
@@ -2134,15 +2080,8 @@ def _run_drivers(
             log.warning("launcher: the server does not support liveness")
             return 0
         code = group.run()
-        if code == 1:
-            if not args.if_absent:
-                raise Exit(
-                    1,
-                    "no driver started: a launcher already runs for this host, "
-                    "or the host has no harness",
-                )
-            return 0
         if code == launch_common.RESTART:
+            # The new process opens the state database again.
             ctx.api.close()
             state.close()
             launch_common.reexec(group.locks)

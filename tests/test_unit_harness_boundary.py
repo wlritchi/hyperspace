@@ -25,13 +25,10 @@ WORD = re.compile(r"(?<![a-z])(claude|agy|codex|antigravity)", re.IGNORECASE)
 SPEC_NAME = re.compile(r"\bspecs?\b")
 
 # The top-level definitions of the core that can name a harness, with the
-# reason. Phases 2 and 3 of the harness plugins plan remove the entries
-# that have a phase.
+# reason.
 ALLOWED: dict[tuple[str, str], str] = {
     ("registry.py", "DEFAULT"): "the default harness of a command",
     ("registry.py", "FIRST"): "the order of 'The current session'",
-    ("cli.py", "cmd_attach"): "phase 3: attach uses only the driver primitives",
-    ("attach.py", "*"): "phase 3: attach uses only the driver primitives",
 }
 
 

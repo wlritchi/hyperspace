@@ -16,9 +16,9 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -38,14 +38,13 @@ from hyperspace_client.attach import (
     Actions,
     Picker,
     Row,
-    rows,
 )
 from hyperspace_client.builtin.agy import driver as agy_driver
 from hyperspace_client.builtin.claude_code import launcher as launcher_mod
-from hyperspace_client.builtin.claude_code.launcher import Launcher
+from hyperspace_client.builtin.claude_code.adapter import LocalRun
+from hyperspace_client.builtin.claude_code.launcher import Launcher, as_live
 from hyperspace_client.cli import status_row
 from hyperspace_client.config import Config
-from hyperspace_client.harness_api import LocalRun
 from hyperspace_client.launch_common import RunResult
 from hyperspace_client.reach import SSH, Remote, Way
 from hyperspace_client.sync import Context, Syncer, register_host
@@ -70,6 +69,18 @@ def summary(
         "metadata": {"workspace": WS, **metadata},
         "state": {"state": state, "lease": lease},  # pyright: ignore[reportReturnType]
     }
+
+
+def rows(
+    sessions: Sequence[SessionSummary],
+    local: Mapping[str, LocalRun],
+    transcripts: Collection[str],
+    host: str,
+    remotes: Mapping[str, Remote] | None = None,
+) -> list[Row]:
+    """`attach.rows` with the local state of the default harness only."""
+    runs = {sid: as_live(run) for sid, run in local.items()}
+    return attach.rows(sessions, {H: (runs, transcripts)}, host, remotes)
 
 
 # --- Rows ------------------------------------------------------------------------
@@ -318,22 +329,29 @@ class Terminal:
         return 0
 
 
+def launcher(ctx: Context, fake: FakeClaude, clock: Clock | None = None) -> Launcher:
+    clock = clock or Clock()
+    return Launcher(
+        ctx,
+        fake.adapter,
+        "claude",
+        60,
+        None,
+        run_claude=Bg(fake.root),
+        sleep=clock.sleep,
+        clock=clock,
+    )
+
+
+def launcher_of(a: Actions) -> Launcher:
+    return cast(Launcher, a.drivers[H])
+
+
 def actions(ctx: Context, fake: FakeClaude, term: Terminal, cwd: Path) -> Actions:
     clock = Clock()
     return Actions(
         ctx,
-        fake.adapter,
-        Launcher(
-            ctx,
-            fake.adapter,
-            "claude",
-            60,
-            None,
-            run_claude=Bg(fake.root),
-            sleep=clock.sleep,
-            clock=clock,
-        ),
-        "claude",
+        {H: launcher(ctx, fake, clock)},
         str(cwd),
         ask=term.ask,
         say=term.say,
@@ -357,7 +375,7 @@ def synced(ctx: Context, fake: FakeClaude, workspace: Path | None = None) -> str
 def row_of(ctx: Context, fake: FakeClaude, sid: str) -> Row:
     found = attach.load_rows(
         ctx.state,
-        fake.adapter,
+        {H: launcher(ctx, fake)},
         ctx.host,
         lambda: list(ctx.api.all_sessions(None, open="1")),
     )
@@ -376,7 +394,7 @@ def test_a_session_with_no_job_resumes_with_no_prompt_and_attaches(
     term = Terminal()
     a = actions(ctx, fake, term, tmp_path)
     assert a.do(row) is None
-    bg = a.launcher.run_claude
+    bg = launcher_of(a).run_claude
     assert isinstance(bg, Bg)
     assert bg.calls[0][-3:] == ["--bg", "--resume", sid]
     assert term.attached == [(["claude", "attach", sid[:8]], str(workspace))]
@@ -426,7 +444,7 @@ def test_a_resume_that_would_open_the_session_of_a_moved_job_is_refused(
         f" {other} and has a worktree, so a resume would open that session; to"
         f" resume this session, remove the job (claude rm {sid[:8]})"
     )
-    bg = a.launcher.run_claude
+    bg = launcher_of(a).run_claude
     assert isinstance(bg, Bg)
     assert bg.calls == []
     assert json.loads(state.read_text())["resumeSessionId"] == other
@@ -446,7 +464,7 @@ def test_a_stopped_job_is_attached_not_resumed(
     term = Terminal()
     a = actions(ctx, fake, term, tmp_path)
     assert a.do(row) is None
-    assert a.launcher.run_claude.calls == []  # pyright: ignore[reportFunctionMemberAccess]
+    assert launcher_of(a).run_claude.calls == []  # pyright: ignore[reportFunctionMemberAccess]
     assert term.attached == [(["claude", "attach", sid[:8]], str(workspace))]
 
 
@@ -526,7 +544,7 @@ def test_a_steal_needs_the_name_of_the_host(
 def test_a_stale_copy_needs_a_confirmation(
     ctx: Context, fake: FakeClaude, tmp_path: Path
 ) -> None:
-    run = LocalRun("running", "aaaa1111", 10)
+    run = as_live(LocalRun("running", "aaaa1111", 10))
     row = rows([summary({"state": "held", "host": "agent-1"})], {}, set(), "laptop")[0]
     row = Row(row.summary, HERE, ATTACH, run, "agent-1")
     term = Terminal("n")
@@ -539,7 +557,7 @@ def test_rows_with_no_action_give_a_message(
 ) -> None:
     s = summary({"state": "held", "host": "laptop"})
     a = actions(ctx, fake, Terminal(), tmp_path)
-    terminal = Row(s, HERE, TERMINAL, LocalRun("terminal", None, 42))
+    terminal = Row(s, HERE, TERMINAL, as_live(LocalRun("terminal", None, 42)))
     assert "pid 42" in (a.message(terminal) or "")
     conflicted = Row(s, HERE, CONFLICTED)
     assert f"hyperspace show {s['session_id']}" in (a.message(conflicted) or "")
@@ -989,7 +1007,7 @@ def test_the_source_saves_the_list_for_the_next_start(
     sid = synced(ctx, fake, tmp_path)
     source = attach.Source(
         ctx.state,
-        fake.adapter,
+        {H: launcher(ctx, fake)},
         ctx.host,
         attach.SAVED_LIST.format(ctx.api.cache_identity, "open"),
         lambda: list(ctx.api.all_sessions(None, open="1")),
@@ -1242,7 +1260,7 @@ def test_a_host_registers_its_ways_and_its_rows_get_them(
 
     found = attach.load_rows(
         ctx.state,
-        fake.adapter,
+        {H: launcher(ctx, fake)},
         ctx.host,
         lambda: list(ctx.api.all_sessions(None, open="1")),
         remotes,
@@ -1300,8 +1318,8 @@ def new_actions(
 ) -> tuple[Actions, NewBg, Rm]:
     bg, rm = NewBg(fake.root), Rm()
     a = actions(ctx, fake, term, cwd)
-    a.launcher.run_claude = bg
-    a.launcher.run_rm = rm
+    launcher_of(a).run_claude = bg
+    launcher_of(a).run_rm = rm
     a.remotes = lambda: remotes or {}
     return a, bg, rm
 
@@ -1366,7 +1384,7 @@ def test_the_launcher_removes_an_old_empty_new_job(
 ) -> None:
     term = Terminal()
     a, bg, rm = new_actions(ctx, fake, term, tmp_path)
-    launcher = a.launcher
+    launcher = launcher_of(a)
     now = [10_000.0]
     launcher.wall = lambda: now[0]
     result = launcher.start_idle(str(tmp_path))
@@ -1385,7 +1403,7 @@ def test_a_new_session_follows_the_launcher_rules(
 ) -> None:
     term = Terminal()
     a, bg, _ = new_actions(ctx, fake, term, tmp_path)
-    a.launcher.launches = False
+    launcher_of(a).launches = False
     message, sid = a.new(list, ctx.host, str(tmp_path))
     assert sid is None and message is not None and "launches are off" in message
     assert bg.calls == []
@@ -1931,12 +1949,12 @@ def test_the_launcher_removes_the_project_with_an_old_empty_new_job(
     ctx: Context, fake: FakeClaude, tmp_path: Path
 ) -> None:
     a, bg, rm = new_actions(ctx, fake, Terminal(), tmp_path)
-    a.launcher.wall = lambda: 10_000.0
-    result = a.launcher.start_idle(str(tmp_path))
+    launcher_of(a).wall = lambda: 10_000.0
+    result = launcher_of(a).start_idle(str(tmp_path))
     assert result.session == bg.sid
     projects.save_project(ctx.state, "claude-code", bg.sid, "p1", "user", None)
-    a.launcher.wall = lambda: 10_600.0
-    a.launcher.drop_empty_jobs()
+    launcher_of(a).wall = lambda: 10_600.0
+    launcher_of(a).drop_empty_jobs()
     assert rm.calls == [["claude", "rm", bg.sid[:8]]]
     assert ctx.state.items("launch_project:") == []
 

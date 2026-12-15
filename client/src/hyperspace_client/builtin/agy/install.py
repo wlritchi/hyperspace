@@ -141,3 +141,15 @@ def ensure(agy: str, state_dir: Path, client: str, force: bool = False) -> str:
         return f"{want} is installed"
     install(agy, stage(state_dir, want, cli_path()))
     return f"installed {want}"
+
+
+def check(agy: str, plugin_dir: Path | None, client: str | None) -> bool:
+    """Install or update the plugin in `plugin_dir` for client version
+    `client`, if neither is None. Return True if the plugin is installed and
+    enabled."""
+    if plugin_dir is not None and client is not None:
+        done = ensure(agy, plugin_dir, client)
+        if done.startswith("installed "):
+            log.info("agy: plugin: %s", done)
+    found = installed(agy)
+    return found is not None and found.enabled

@@ -33,7 +33,6 @@ from typing import IO, TYPE_CHECKING, Any, cast
 from hyperspace_client.harness_api import (
     STUB_MAX,
     LocalFile,
-    LocalRun,
     LocalSession,
     aside_path,
     decode_segment,
@@ -900,6 +899,19 @@ def tool_calls(record: dict[str, Any]) -> int:
         for i in items
         if isinstance(i, dict) and i.get("type") == "tool_use"  # pyright: ignore[reportUnknownMemberType]
     )
+
+
+@dataclass(frozen=True)
+class LocalRun:
+    """The local state of a session on this host (see `ClaudeCode.local_runs`)."""
+
+    # "running": a live process that the driver manages; "stopped": a
+    # managed session with no live process; "terminal": a live process that
+    # the driver does not manage.
+    kind: str
+    # The name that the attach command of the driver takes.
+    short: str | None = None
+    pid: int | None = None
 
 
 class ClaudeCode:

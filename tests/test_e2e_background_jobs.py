@@ -51,6 +51,7 @@ from hyperspace_client.cli import (
     set_status,
 )
 from hyperspace_client.config import Config
+from hyperspace_client.drivers import Ticker
 from hyperspace_client.harness_api import STUB_MAX
 from hyperspace_client.hook_core import session_brief
 from hyperspace_client.launch_common import RunResult
@@ -1468,11 +1469,11 @@ def test_a_launch_from_a_job_has_the_session_of_the_job_as_its_origin(
     )
     items: list[LaunchRequest] = []
 
-    def direct(run: Launcher, item: LaunchRequest) -> launch_common.DirectLaunch:
+    def direct(ticker: Ticker, item: LaunchRequest) -> launch_common.DirectLaunch:
         items.append(item)
         return launch_common.DirectLaunch(session=str(uuid.uuid4()))
 
-    monkeypatch.setattr(Launcher, "launch_direct", direct)
+    monkeypatch.setattr(Ticker, "launch_direct", direct)
     argv = ["launch", "follow up"]
     if path == "server":
         argv[1:1] = ["--host", "agent-1"]

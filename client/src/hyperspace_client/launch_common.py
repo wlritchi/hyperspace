@@ -30,7 +30,13 @@ from hyperspace_client.api import ApiError
 from hyperspace_client.reach import Way
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, register_host
-from hyperspace_protocol import CAP_LIVENESS, SessionSummary
+from hyperspace_protocol import (
+    CAP_LIVENESS,
+    MAX_HEARTBEAT_SESSIONS,
+    HeartbeatRequest,
+    SessionSummary,
+    UnclosedSession,
+)
 
 log = logging.getLogger("hyperspace")
 
@@ -448,6 +454,40 @@ def needs_process(
     if state.get("wake_request") is not None:
         return f"{message}\n{RESUME_WAKE}" if message else RESUME_WAKE
     return message
+
+
+def send_heartbeat(
+    ctx: Context,
+    harness: str,
+    config_dir: Path,
+    live: Sequence[str],
+    interval: int,
+    unclosed: Sequence[UnclosedSession] = (),
+    final: bool = False,
+    wakes: bool = False,
+    launches: bool = False,
+) -> None:
+    """Send the heartbeat of the harness config directory `config_dir`. It
+    includes the sessions that the driver did not close (`unclosed`),
+    because each heartbeat replaces the earlier list of its source."""
+    request: HeartbeatRequest = {
+        "interval": interval,
+        "source": source_id(config_dir),
+        "sessions": [
+            {"harness": harness, "session_id": sid}
+            for sid in live[:MAX_HEARTBEAT_SESSIONS]
+        ],
+        "harnesses": [harness],
+    }
+    if unclosed:
+        request["unclosed"] = list(unclosed[:MAX_HEARTBEAT_SESSIONS])
+    if wakes:
+        request["wakes"] = True
+    if launches:
+        request["launches"] = True
+    if final:
+        request["final"] = True
+    ctx.api.heartbeat(request)
 
 
 def save_launch_links(

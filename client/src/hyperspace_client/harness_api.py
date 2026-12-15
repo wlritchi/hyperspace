@@ -7,11 +7,12 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-Version 2 of the interface is that of phase 2 of the harness plugins plan.
+Version 3 of the interface is that of phase 3 of the harness plugins plan.
 Its `hooks` part translates the hook payloads of the harness into the events
-of `HookEvent`, and `hook_core` does the work of each event. Its `driver`,
-`sync` and `backfill` parts wrap the code of the built-in harnesses. Later
-phases change them and increment `API_VERSION`.
+of `HookEvent`, and `hook_core` does the work of each event. Its `driver`
+part gives the primitives of "Drivers" in the spec, and `drivers` does the
+work of each tick of the launcher. Its `sync` and `backfill` parts wrap the
+code of the built-in harnesses.
 """
 
 from __future__ import annotations
@@ -38,10 +39,10 @@ from hyperspace_client.kits.tmux import (
 
 if TYPE_CHECKING:
     from hyperspace_client.config import Config
-    from hyperspace_client.launch_common import Detach, DirectLaunch
+    from hyperspace_client.launch_common import Detach
     from hyperspace_client.state import State
     from hyperspace_client.sync import Context
-    from hyperspace_protocol import LaunchRequest
+    from hyperspace_protocol import Launch, LaunchRequest, UnclosedSession
 
 # The kits that this module re-exports (see "Drivers" in the harness plugins
 # spec).
@@ -62,7 +63,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 2
+API_VERSION = 3
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -282,19 +283,6 @@ class Restorer(Adapter, Protocol):
 # The largest main log that can be a stub (see `Adapter.is_stub`). A fork
 # reads a main log up to this size to check it.
 STUB_MAX = 64 * 1024
-
-
-@dataclass(frozen=True)
-class LocalRun:
-    """The local state of a session on this host, for `hyperspace attach`."""
-
-    # "running": a live process that the driver manages; "stopped": a
-    # managed session with no live process; "terminal": a live process that
-    # the driver does not manage.
-    kind: str
-    # The name that the attach command of the driver takes.
-    short: str | None = None
-    pid: int | None = None
 
 
 class ConfigError(Exception):
@@ -533,6 +521,13 @@ class Integration(Protocol):
         OSError if the harness fails."""
         ...
 
+    def check(self, client: str | None) -> bool:
+        """Install or update the plugin for client version `client`, if the
+        settings of the harness permit it (None: do not install). Return
+        True if the plugin is installed and enabled. Raise OSError or
+        ValueError if the harness fails."""
+        ...
+
 
 class SyncSteps(Protocol):
     """The `sync` part of interface version 2: the work of a harness before
@@ -606,25 +601,141 @@ class DriverOptions:
     launches: bool | Literal["own"] | None = None
     stay: bool = False
     resume_held: bool = False
-    # The driver runs in a launcher: it uses the idle stop of the
-    # configuration, and keeps the plugin of the harness up to date.
+    # The driver runs in a launcher: it uses the idle stop of the settings.
     launcher: bool = False
     # The driver runs for `attach`: a start can ask the user a question on
     # this terminal.
     interactive: bool = False
-    # For `run_alone` only: stop after this many seconds with no live
-    # session (None: never), the work before each tick, the check for a
-    # launcher that waits for the host lock, and the version of the client.
-    idle_exit: float | None = None
-    before_tick: Callable[[], None] | None = None
-    takeover: Callable[[], bool] | None = None
-    version: str | None = None
+
+
+@dataclass(frozen=True)
+class Live:
+    """A session that a process on this host runs, or a session of the
+    driver with no live process (see "Drivers" in the harness plugins
+    spec)."""
+
+    pid: int | None = None
+    # True if the driver started the process and can stop it. False: the
+    # process runs in a terminal of the user.
+    managed: bool = False
+    # The name of the process for the driver, for example a background job
+    # or a tmux session.
+    handle: str | None = None
+    # True for a session of the driver with no live process, for example a
+    # stopped background job.
+    stopped: bool = False
+
+    @property
+    def kind(self) -> str:
+        """ "running", "stopped" or "terminal"."""
+        if not self.managed:
+            return "terminal"
+        return "stopped" if self.stopped else "running"
+
+
+@dataclass(frozen=True)
+class Started:
+    """The result of `Driver.launch`: the new session, else the reason of
+    the failure. With neither, the harness can run a session that the driver
+    cannot find: the launch must not start again."""
+
+    session: str | None = None
+    reason: str | None = None
+    # The driver's name of the new process.
+    handle: str | None = None
+
+
+@dataclass(frozen=True)
+class NewStart:
+    """The result of `Driver.start_new`: the new process, else the reason of
+    the failure. `session` is the new session, if the harness made it before
+    its first message."""
+
+    live: Live | None = None
+    session: str | None = None
+    reason: str | None = None
+    # The driver's name of the process, also after a failure.
+    handle: str | None = None
+
+    @property
+    def pid(self) -> int | None:
+        return self.live.pid if self.live is not None else None
+
+
+@dataclass(frozen=True)
+class Settled:
+    """The result of `Driver.settle`. `session` is the session of the
+    process. `stopped` is True if the driver stopped the process because its
+    session got no message."""
+
+    session: str | None = None
+    stopped: bool = False
+
+
+@dataclass(frozen=True)
+class AttachCommand:
+    """The command that connects this terminal to a live session."""
+
+    argv: list[str]
+    # The command in messages, for example "tmux attach to <name>".
+    label: str
+    # True: run it in the workspace of the session, if that is a directory
+    # here; else in the current directory.
+    in_workspace: bool = False
+
+
+@dataclass(frozen=True)
+class AttachWords:
+    """The words of `hyperspace attach` for the sessions of a harness."""
+
+    # The local state of a session in the list: with a running managed
+    # process, with a stopped one, and held with no process.
+    running: str = "running"
+    stopped: str = "stopped"
+    no_process: str = "not running"
+    # The message for a session that runs in a terminal of the user. It has
+    # the fields `{sid}` and `{pid}`.
+    terminal: str = (
+        "{sid} runs in a terminal outside Hyperspace (pid {pid}); attach "
+        "cannot connect to it"
+    )
+    # What the driver did when a new session got no message (`Settled`):
+    # after a semicolon, and in a sentence ("..., so <ended>.").
+    ended_note: str = "the process is stopped"
+    ended: str = "the process is stopped"
+    # "a session" of this harness, in "Starting a session in ...".
+    a_session: str = "a session"
+    # What a host needs to run the sessions of the harness, in "this host
+    # cannot run <noun> sessions (<needs>)".
+    needs: str = ""
+    # False: attach does not restore the sessions of the harness, or move
+    # them to another host.
+    moves: bool = True
 
 
 class Driver(Protocol):
-    """A driver of interface version 2, as the core uses it."""
+    """A driver of interface version 3: the primitives of "Drivers" in the
+    harness plugins spec. `drivers.Ticker` does each tick with them. The
+    options of `DriverOptions` are attributes, so that a command or a test
+    can change them."""
 
+    ctx: Context
+    interval: int
+    stay: bool
+    resume_held: bool
+    launches: bool | Literal["own"]
     max_sessions: int
+    # The idle time before the process of a `ready` session, or of a session
+    # that waits for a message, stops. 0: no such stops.
+    idle_stop: float
+    workspace: str
+    # True if the plugin of Hyperspace in the harness is active (see
+    # `Integration.check`).
+    plugin_active: bool
+    sleep: Callable[[float], None]
+    # Monotonic time, and the time since the epoch.
+    clock: Callable[[], float]
+    wall: Callable[[], float]
 
     @property
     def harness(self) -> str: ...
@@ -632,31 +743,105 @@ class Driver(Protocol):
     @property
     def config_dir(self) -> Path: ...
 
-    def tick(self) -> list[str]:
-        """One tick of the driver in a launcher. Return the live sessions."""
+    @property
+    def restorer(self) -> Restorer | None:
+        """The restorer of the held sessions, or None."""
         ...
 
-    def final_heartbeat(self) -> None: ...
-
-    def launch_pending(self, launch_id: str | None = None) -> bool:
-        """Start the pending launches of this host, or only `launch_id`.
-        Return True if the cap on processes held a launch."""
+    def context(self) -> Context:
+        """`ctx` with the adapter of this harness."""
         ...
 
-    def launch_direct(self, item: LaunchRequest) -> DirectLaunch:
-        """Start a session with no launch record."""
+    def live(self) -> dict[str, Live]:
+        """The sessions that a live process on this host can write, for the
+        heartbeat."""
+        ...
+
+    def processes(self) -> int:
+        """The number of processes of the harness on this host, for the
+        cap."""
+        ...
+
+    def unclosed(self) -> list[UnclosedSession]:
+        """The sessions that the driver did not close, with the reason, for
+        the heartbeat."""
+        ...
+
+    def maintain(self, live: Mapping[str, Live], /) -> None:
+        """The work of each tick that only this harness has, after the
+        heartbeat."""
+        ...
+
+    def idle_since(self, session_id: str, live: Live, /) -> float | None:
+        """The time since the epoch at which the process of the session
+        became idle, or None if it is not idle or must not stop."""
+        ...
+
+    def stop(self, session_id: str, live: Live, /) -> None:
+        """Stop the process of the session, and keep the session."""
+        ...
+
+    def resume(
+        self, session_id: str, prompt: str | None, home: str | None = None, /
+    ) -> bool:
+        """Give the session a process, with `prompt` as its first message.
+        Start in `home` (the lease workspace) if it is here. Return True if
+        the process started."""
+        ...
+
+    def launch(
+        self, item: Launch | LaunchRequest, workspace: str, launch_id: str | None, /
+    ) -> Started:
+        """Start a new session with the prompt of `item`. `launch_id` is
+        None for a direct launch."""
+        ...
+
+    def started(self, session_id: str, /) -> None:
+        """The work after the core saved the links of a new session."""
+        ...
+
+    def local(self, state: State, /) -> dict[str, Live]:
+        """For `attach`: the sessions of `live`, and the sessions of the
+        driver with no live process. `state` is the state of this
+        thread."""
+        ...
+
+    def local_copies(self) -> set[str]:
+        """For `attach`: the sessions with a local copy that a resume can
+        start."""
+        ...
+
+    def resume_attach(self, session_id: str, home: str | None, /) -> Live | str | None:
+        """For `attach`: resume the session with no prompt. Return the
+        process to attach to, else the reason, or None if the reason is the
+        last message that the driver logged for the session."""
+        ...
+
+    def attach_argv(self, session_id: str | None, live: Live, /) -> AttachCommand:
+        """The command that connects this terminal to `live`. `session_id`
+        is None for a new session."""
+        ...
+
+    def start_new(self, workspace: str, /) -> NewStart:
+        """For `attach --new`: start a new session with no prompt."""
+        ...
+
+    def settle(
+        self, live: Live | None, session_id: str | None = None, new: bool = False, /
+    ) -> Settled:
+        """After an attach to `live` ends, settle its process. With `new`,
+        `live` and `session_id` are from `start_new`: stop the session if it
+        got no message. With None, settle the old processes of `start_new`
+        that an attach did not settle."""
         ...
 
 
 class DriverPart(Protocol):
-    """The `driver` part of interface version 2."""
+    """The `driver` part of interface version 3."""
 
     # The harness config directory: the name of the host lock of the
     # launcher, and the source of the heartbeat.
     config_dir: Path
-    # The main loop of a launcher with only this harness, if the driver has
-    # its own. Return the exit code of the launcher.
-    run_alone: Callable[[Context, DriverOptions], int] | None
     # `launcher --close-job`: close a background job after its process
     # exits, if the harness has background jobs.
     close_job: Callable[[Context, str], None] | None
@@ -728,6 +913,7 @@ class Harness:
     resolve_current: Callable[[str, State | None], str | None] | None = None
     # The words of the brief. None: the harness gets no brief.
     vocabulary: Vocabulary | None = None
+    attach_words: AttachWords = AttachWords()
     restorer: Callable[[HarnessContext], Restorer] | None = None
     hooks: Callable[[HarnessContext], Hooks] | None = None
     driver: Callable[[HarnessContext], DriverPart] | None = None

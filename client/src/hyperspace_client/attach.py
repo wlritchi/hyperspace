@@ -1,7 +1,7 @@
 """`hyperspace attach`: a list of the open sessions of the account, and of
 the recently done sessions. The user selects a session, and the terminal
-connects to it in Claude Code, or in the driver's tmux server for an agy
-session (see the attach spec and the agy sessions spec)."""
+connects to it with the command of the session's driver (see the attach
+spec, and "Drivers" in the harness plugins spec)."""
 
 from __future__ import annotations
 
@@ -25,14 +25,13 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import httpx
 
-from hyperspace_client import projects, typeahead
+from hyperspace_client import projects, registry, typeahead
 from hyperspace_client.api import ApiError
-from hyperspace_client.harness_api import LocalRun, Restorer, process_start
-from hyperspace_client.launch_common import DirectLaunch
+from hyperspace_client.harness_api import AttachWords, Driver, Live, process_start
 from hyperspace_client.reach import Remote, Way, argv, new_argv, pin, workspace_ok
 from hyperspace_client.state import State
 from hyperspace_client.status import printable
@@ -42,98 +41,6 @@ from hyperspace_client.typeahead import Choice, Question, directories
 from hyperspace_protocol import ROOT, SessionSummary
 
 log = logging.getLogger("hyperspace")
-
-CLAUDE_CODE = "claude-code"
-AGY = "agy"
-
-
-# What attach uses of the two built-in drivers. Phase 3 of the harness
-# plugins plan replaces these with the driver primitives of each harness.
-
-
-class JobFiles(Restorer, Protocol):
-    """The adapter of a harness whose sessions are background jobs."""
-
-    def local_runs(
-        self, continued_from: Mapping[str, Collection[str]] | None = None
-    ) -> Mapping[str, LocalRun]: ...
-
-
-class JobDriver(Protocol):
-    """The driver of a harness whose sessions are background jobs."""
-
-    def start_idle(self, workspace: str) -> DirectLaunch: ...
-
-    def drop_empty(self, short: str, sid: str) -> bool: ...
-
-    def drop_empty_jobs(self) -> None: ...
-
-    def resume(self, sid: str, prompt: str | None, home: str | None = None) -> bool: ...
-
-
-class Settled(Protocol):
-    @property
-    def session(self) -> str | None: ...
-
-    @property
-    def stopped(self) -> bool: ...
-
-
-class NewStart(Protocol):
-    @property
-    def name(self) -> str | None: ...
-
-    @property
-    def pid(self) -> int | None: ...
-
-    @property
-    def reason(self) -> str | None: ...
-
-
-class Live(Protocol):
-    @property
-    def pid(self) -> int: ...
-
-    @property
-    def managed(self) -> bool: ...
-
-    @property
-    def tmux_session(self) -> str | None: ...
-
-
-class Tmux(Protocol):
-    def sessions(self) -> dict[str, int]: ...
-
-    def attach_argv(self, name: str) -> list[str]: ...
-
-
-class Conversations(Protocol):
-    def conversation_ids(self) -> set[str]: ...
-
-
-class TmuxDriver(Protocol):
-    """The driver of a harness whose sessions run in its tmux server."""
-
-    @property
-    def tmux(self) -> Tmux: ...
-
-    @property
-    def adapter(self) -> Conversations: ...
-
-    def tmux_name(self, sid: str) -> str: ...
-
-    def resume(
-        self, sid: str, prompt: str | None, home: str | None = None, wait: bool = True
-    ) -> bool: ...
-
-    def finish(self, pid: int) -> Settled: ...
-
-    def start_new(self, workspace: str) -> NewStart: ...
-
-    def live(self) -> Mapping[str, Live]: ...
-
-    def settle(self, min_age: float) -> None: ...
-
 
 # The groups of the list, in their sequence.
 HERE = "here"
@@ -170,22 +77,17 @@ REFRESHING = "refreshing…"
 # The state key of the last list from the server, for each server identity
 # and filter: a JSON object with `sessions` and `hosts`.
 SAVED_LIST = "attach_list:{}:{}"
-# The longest wait for the job of a resume to show in the registry.
-JOB_WAIT = 10.0
 # The sort key and the cells of a row: session, status, where, age, title,
 # note (`status_row` in the CLI).
 Cells = tuple[int, float, list[str]]
 # The most output that `run_on_terminal` keeps.
 _MAX_OUTPUT = 64 * 1024
-# The harnesses that `attach --new` can start, in the sequence of the
-# harness question, with their names for the user.
-HARNESS_NAMES = {CLAUDE_CODE: "Claude Code", AGY: "Antigravity CLI"}
 # The state key of the harness that the user selected last for a new
 # session.
 LAST_HARNESS = "attach_new_harness"
-# The local runs and the sessions with a local copy, of a harness that is
-# not Claude Code.
-Local = tuple[Mapping[str, LocalRun], Collection[str]]
+# The local runs and the sessions with a local copy of a harness (see
+# `Driver.local` and `Driver.local_copies`).
+Local = tuple[Mapping[str, Live], Collection[str]]
 # The escape sequences of a terminal: CSI, OSC and the short ones.
 ESCAPES = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])"
@@ -212,12 +114,28 @@ EXPANDED = "attach_expanded:{}"
 ACT_COLORS = ("yellow", "red")
 
 
+def harness_names() -> dict[str, str]:
+    """The name for the user of each harness, in the sequence of the
+    harness question of `attach --new`."""
+    return {h.name: h.display_name for h in registry.harnesses()}
+
+
+def _words(harness: str) -> AttachWords:
+    found = registry.find(harness)
+    return found.attach_words if found is not None else AttachWords()
+
+
+def _noun(harness: str) -> str:
+    found = registry.find(harness)
+    return found.process_noun if found is not None else harness
+
+
 @dataclass(frozen=True)
 class Row:
     summary: SessionSummary
     group: str
     action: str
-    local: LocalRun | None = None
+    local: Live | None = None
     # The host that holds the lease, or has a reservation for it, if that is
     # a different host.
     holder: str | None = None
@@ -238,16 +156,15 @@ class Row:
 
     def local_label(self) -> str:
         """The local state of a row in the first group."""
-        agy = self.harness == AGY
+        words = _words(self.harness)
         if self.action == CONFLICTED:
             label = "conflicted"
         elif self.local is None:
-            idle = "not running" if agy else "no job"
-            label = idle if self.action == RESUME else "no local copy"
+            label = words.no_process if self.action == RESUME else "no local copy"
         elif self.local.kind == "running":
-            label = "in tmux" if agy else "job running"
+            label = words.running
         elif self.local.kind == "stopped":
-            label = "job stopped"
+            label = words.stopped
         else:
             label = f"in terminal (pid {self.local.pid})"
         if self.holder is not None:
@@ -257,25 +174,20 @@ class Row:
 
 def rows(
     sessions: Sequence[SessionSummary],
-    local: Mapping[str, LocalRun],
-    transcripts: Collection[str],
+    local: Mapping[str, Local],
     host: str,
     remotes: Mapping[str, Remote] | None = None,
-    others: Mapping[str, Local] | None = None,
 ) -> list[Row]:
-    """The row of each session. `local` is `JobFiles.local_runs()`,
-    `transcripts` the session ids with a local transcript, `remotes` the
-    ways to reach each other host, and `others` the same as `local` and
-    `transcripts` for each other harness."""
+    """The row of each session. `local` has the local runs and the local
+    copies of each harness that this host can run, and `remotes` the ways
+    to reach each other host."""
     out: list[Row] = []
     for s in sessions:
         sid = s["session_id"]
         state = s["state"]
         lease = state["lease"]
         holder = lease.get("host")
-        runs, copies = local, transcripts
-        if s["harness"] != CLAUDE_CODE:
-            runs, copies = (others or {}).get(s["harness"], ({}, ()))
+        runs, copies = local.get(s["harness"], ({}, ()))
         run = runs.get(sid)
         mine = lease["state"] == "held" and holder == host
         free = lease["state"] == "free" or (
@@ -348,14 +260,14 @@ class _Collect(logging.Handler):
 
 
 class Suspended(KeyboardInterrupt):
-    """Ctrl+Z before Claude Code has the terminal. It cancels the action, as
+    """Ctrl+Z before the command has the terminal. It cancels the action, as
     Ctrl+C does (see "Return to the list" in the attach spec)."""
 
 
 def run_attach(argv: list[str], cwd: str) -> int:
-    """Run `claude attach` in this terminal, in a process group of its own.
-    That group gets the terminal, so Ctrl+C goes only to the command. After
-    Claude Code sets raw mode, Ctrl+Z ends `claude attach` (attach spec, A-2).
+    """Run an attach command in this terminal, in a process group of its
+    own. That group gets the terminal, so Ctrl+C goes only to the command.
+    After the command sets raw mode, Ctrl+Z ends it (attach spec, A-2).
     A Ctrl+Z before that stops the command. Then kill it, take the terminal
     back, and raise Suspended."""
     try:
@@ -474,13 +386,12 @@ def run_on_terminal(
 @dataclass
 class Actions:
     """The actions of the rows. Each action runs in the normal terminal, not
-    in curses, because it can ask questions and Claude Code takes the
+    in curses, because it can ask questions and the attach command takes the
     terminal."""
 
     ctx: Context
-    adapter: JobFiles
-    launcher: JobDriver
-    claude: str
+    # The driver of each harness that this host can run.
+    drivers: Mapping[str, Driver]
     # The directory of the command: the last choice for a workspace.
     cwd: str
     ask: Callable[[str], str] = input
@@ -496,10 +407,8 @@ class Actions:
     chosen: dict[str, Way] = field(default_factory=dict[str, Way])
     # The ways to reach each other host, for a new session.
     remotes: Callable[[], Mapping[str, Remote]] = dict
-    # The agy driver, if this host can run agy.
-    agy: TmuxDriver | None = None
     # The harnesses that `attach --new` can start on this host.
-    harnesses: Sequence[str] = (CLAUDE_CODE,)
+    harnesses: Sequence[str] = (registry.DEFAULT,)
 
     def tell(self, text: str) -> None:
         """Write a line. Text from the server can hold escape sequences."""
@@ -513,17 +422,10 @@ class Actions:
         sid = row.session_id
         if row.action == TERMINAL:
             assert row.local is not None
-            if row.harness == AGY:
-                return (
-                    f"{sid[:8]} runs in a terminal outside Hyperspace (pid "
-                    f"{row.local.pid}); attach cannot connect to it"
-                )
-            return (
-                f"{sid[:8]} runs in a terminal (pid {row.local.pid}); "
-                "Claude Code cannot attach to it"
-            )
-        if row.harness == AGY:
-            return self._agy_message(row)
+            return _words(row.harness).terminal.format(sid=sid[:8], pid=row.local.pid)
+        refused = self._refusal(row)
+        if refused is not None:
+            return refused
         if row.action == CONFLICTED:
             return (
                 f"{sid[:8]} is conflicted: see `hyperspace show {sid}`; "
@@ -531,21 +433,28 @@ class Actions:
             )
         return None
 
-    def _agy_message(self, row: Row) -> str | None:
-        """The message of an agy row that attach cannot act on: Hyperspace
-        does not restore agy sessions yet (see "Later parts" in the agy
-        sessions spec)."""
+    def _cannot_run(self, harness: str) -> str:
+        needs = _words(harness).needs
+        why = f" ({needs})" if needs else ""
+        return f"this host cannot run {_noun(harness)} sessions{why}"
+
+    def _refusal(self, row: Row) -> str | None:
+        """The message of a row of a harness that this host cannot run, or
+        whose sessions attach does not restore or move."""
         sid = row.session_id
-        if row.action in (ATTACH, RESUME) and self.agy is None:
-            return f"{sid[:8]}: this host cannot run agy sessions (agy or tmux)"
+        if row.action in (ATTACH, RESUME) and row.harness not in self.drivers:
+            return f"{sid[:8]}: {self._cannot_run(row.harness)}"
+        if _words(row.harness).moves:
+            return None
+        noun = _noun(row.harness)
         if row.action in (RESTORE, BRING_HERE):
             return (
-                f"{sid[:8]}: this host has no copy of the agy conversation, "
-                "and Hyperspace cannot restore agy sessions"
+                f"{sid[:8]}: this host has no copy of the {noun} conversation, "
+                f"and Hyperspace cannot restore {noun} sessions"
             )
         if row.action == REMOTE and self.way(row) is None:
             return (
-                f"{sid[:8]} runs on {row.holder}; agy sessions cannot move to "
+                f"{sid[:8]} runs on {row.holder}; {noun} sessions cannot move to "
                 "another host"
             )
         return None
@@ -570,10 +479,8 @@ class Actions:
         if shown is not None:
             return shown
         sid = row.session_id
-        if row.harness == AGY and row.action in (ATTACH, RESUME):
-            return self._agy_attach(row)
         if row.action == ATTACH:
-            assert row.local is not None and row.local.short is not None
+            assert row.local is not None
             if row.holder is not None:
                 self.tell(
                     f"{row.holder} holds the lease of {sid}. This host has a "
@@ -581,7 +488,7 @@ class Actions:
                 )
                 if self.query("attach to the stale copy? [y/N] ").strip() != "y":
                     return "cancelled"
-            return self._attach(row, row.local.short)
+            return self._attach(row, row.local)
         if row.action == RESUME:
             return self._resume_and_attach(row, self._lease_workspace(row))
         if row.action == RESTORE:
@@ -594,42 +501,6 @@ class Actions:
         if self.way(row) is not None:
             return self._remote_attach(row)
         return self.teleport_steps(row)
-
-    def _agy_attach(self, row: Row) -> str | None:
-        """Attach to the tmux session of an agy session, and settle it when
-        the attach ends (see the agy clear spec). Resume the session first if
-        no process has it open. The resume does not wait for agy: the user
-        sees the pane at once, and can answer a prompt of agy."""
-        agy = self.agy
-        assert agy is not None
-        sid = row.session_id
-        name = agy.tmux_name(sid)
-        if row.action == ATTACH and row.local is not None and row.local.short:
-            # The tmux session of the pane. Before a settle, its name can be
-            # that of the conversation before `/clear`.
-            name = row.local.short
-        if row.action == RESUME:
-            collect = _Collect(sid)
-            log.addHandler(collect)
-            try:
-                resumed = agy.resume(sid, None, self._lease_workspace(row), wait=False)
-            finally:
-                log.removeHandler(collect)
-            if not resumed:
-                reason = collect.messages[-1] if collect.messages else "not resumed"
-                return f"{sid[:8]}: {reason}"
-        pid = agy.tmux.sessions().get(name)
-        try:
-            code = self.run(agy.tmux.attach_argv(name), self.cwd)
-        finally:
-            settled = agy.finish(pid) if pid is not None else None
-        if code != 0:
-            return f"tmux attach to {sid[:8]} exited with status {code}"
-        if settled is not None and settled.stopped:
-            self.tell(
-                "The conversation got no message after /clear, so agy is stopped."
-            )
-        return None
 
     def way(self, row: Row) -> Way | None:
         """The way to attach to the row's session on its host. None when remote
@@ -768,18 +639,17 @@ class Actions:
                 self._new_there(host, remotes[host], workspace, harness, project),
                 None,
             )
-        if harness == AGY:
-            return self._new_agy(workspace, project)
-        return self._new_here(workspace, project)
+        return self._new_here(workspace, harness, project)
 
     def _harnesses_of(self, host: str, remotes: Mapping[str, Remote]) -> list[str]:
         """The harnesses that `host` can start, in the sequence of
-        `HARNESS_NAMES`. A host record with no value: Claude Code only."""
+        `harness_names`. A host record with no value: the default harness
+        only."""
         if host == self.ctx.host:
             names: Collection[str] = self.harnesses
         else:
-            names = remotes[host].harnesses or (CLAUDE_CODE,)
-        return [h for h in HARNESS_NAMES if h in names]
+            names = remotes[host].harnesses or (registry.DEFAULT,)
+        return [h for h in harness_names() if h in names]
 
     def _hosts(self, remotes: Mapping[str, Remote], harness: str | None) -> list[str]:
         """This host, then the other hosts in name order, that can start
@@ -798,7 +668,8 @@ class Actions:
             return can[0]
         last = self.ctx.state.get(LAST_HARNESS)
         rows = sorted(can, key=lambda h: h != last)
-        choices = [Choice(h, HARNESS_NAMES[h]) for h in rows]
+        names = harness_names()
+        choices = [Choice(h, names[h]) for h in rows]
         picked = self.choose(Question("harness of the new session", choices))
         if picked is not None:
             self.ctx.state.put(LAST_HARNESS, picked)
@@ -868,67 +739,52 @@ class Actions:
         return self.choose(Question(f"workspace on {host}", choices, typed, complete))
 
     def _new_here(
-        self, workspace: str, project: str | None
+        self, workspace: str, harness: str, project: str | None
     ) -> tuple[str | None, str | None]:
-        self.tell(f"Starting a session in {workspace} on {self.ctx.host}…")
-        result = self.launcher.start_idle(workspace)
-        if result.session is None or result.job is None:
-            job = f" (job {result.job})" if result.job else ""
-            return f"not started{job}: {result.reason}", None
+        """Start a new session with no first message, attach to it, and
+        settle it when the attach ends (see the attach new session spec and
+        the attach new harness spec)."""
+        driver = self.drivers.get(harness)
+        if driver is None:
+            return self._cannot_run(harness), None
+        words = _words(harness)
+        self.tell(f"Starting {words.a_session} in {workspace} on {self.ctx.host}…")
+        started = driver.start_new(workspace)
+        if started.live is None:
+            job = f" (job {started.handle})" if started.handle else ""
+            return f"not started{job}: {started.reason}", None
         if project is not None:
             # Save the project before the attach. The sync of the first
             # upload can run while the user is attached, and it writes the
-            # project. `drop_empty` removes the project with the job.
-            projects.save_project(
-                self.ctx.state, CLAUDE_CODE, result.session, project, "user", None
-            )
+            # project. The settle removes the project with the session. A
+            # harness that makes no session before the first message gets the
+            # project of the process: the hook of the first session, or the
+            # settle, gives it to the session.
+            if started.session is not None:
+                projects.save_project(
+                    self.ctx.state, harness, started.session, project, "user", None
+                )
+            elif started.pid is not None:
+                projects.save_process_project(
+                    self.ctx.state,
+                    harness,
+                    started.pid,
+                    process_start(started.pid),
+                    project,
+                )
+        command = driver.attach_argv(None, started.live)
         try:
-            code = self.run([self.claude, "attach", result.job], workspace)
+            code = self.run(command.argv, workspace)
         except KeyboardInterrupt:
-            self.launcher.drop_empty(result.job, result.session)
+            driver.settle(started.live, started.session, True)
             raise
-        removed = self.launcher.drop_empty(result.job, result.session)
+        settled = driver.settle(started.live, started.session, True)
         if code != 0:
-            note = "; the job is removed" if removed else ""
-            return f"claude attach {result.job} exited with status {code}{note}", None
-        if removed:
-            self.tell("The new session got no message, so its job is removed.")
-            return None, None
-        return None, result.session
-
-    def _new_agy(
-        self, workspace: str, project: str | None
-    ) -> tuple[str | None, str | None]:
-        """Start agy in the driver's tmux server, attach to it, and settle
-        its tmux session when the attach ends (see the attach new harness
-        spec)."""
-        agy = self.agy
-        if agy is None:
-            return "this host cannot run agy sessions (agy or tmux)", None
-        self.tell(f"Starting an agy session in {workspace} on {self.ctx.host}…")
-        started = agy.start_new(workspace)
-        if started.name is None or started.pid is None:
-            return f"not started: {started.reason}", None
-        if project is not None:
-            # agy has no conversation before the first message. The hook of
-            # the first conversation, or the settle, gives it the project.
-            projects.save_process_project(
-                self.ctx.state, AGY, started.pid, process_start(started.pid), project
-            )
-        try:
-            code = self.run(agy.tmux.attach_argv(started.name), workspace)
-        except KeyboardInterrupt:
-            agy.finish(started.pid)
-            raise
-        settled = agy.finish(started.pid)
-        if code != 0:
-            note = "; agy is stopped" if settled.stopped else ""
-            return (
-                f"tmux attach to {started.name} exited with status {code}{note}",
-                None,
-            )
+            note = f"; {words.ended_note}" if settled.stopped else ""
+            return f"{command.label} exited with status {code}{note}", None
         if settled.stopped:
-            self.tell("The new session got no message, so agy is stopped.")
+            self.tell(f"The new session got no message, so {words.ended}.")
+            return None, None
         return None, settled.session
 
     def _new_there(
@@ -945,7 +801,7 @@ class Actions:
         command = new_argv(
             way, remote.client, workspace, self.kube_context, remote.ssh, given, project
         )
-        kind = "an agy session" if harness == AGY else "a session"
+        kind = _words(harness).a_session
         intro = [f"To start {kind} in {workspace} on {host}, run:"]
         if not self._confirmed(host, remote, way, command, intro):
             return "cancelled"
@@ -958,12 +814,24 @@ class Actions:
             "too old for `attach --new`"
         )
 
-    def _attach(self, row: Row, short: str) -> str | None:
+    def _attach(self, row: Row, live: Live) -> str | None:
+        """Connect this terminal to the process `live` of the row's session,
+        and settle the process when the attach ends."""
+        driver = self.drivers[row.harness]
+        command = driver.attach_argv(row.session_id, live)
         workspace = row.summary["metadata"].get("workspace")
-        cwd = workspace if workspace and os.path.isdir(workspace) else self.cwd
-        code = self.run([self.claude, "attach", short], cwd)
+        cwd = self.cwd
+        if command.in_workspace and workspace and os.path.isdir(workspace):
+            cwd = workspace
+        try:
+            code = self.run(command.argv, cwd)
+        finally:
+            settled = driver.settle(live, row.session_id)
         if code != 0:
-            return f"claude attach {short} exited with status {code}"
+            return f"{command.label} exited with status {code}"
+        if settled.stopped:
+            ended = _words(row.harness).ended
+            self.tell(f"The conversation got no message after /clear, so {ended}.")
         return None
 
     def _lease_workspace(self, row: Row) -> str | None:
@@ -977,29 +845,15 @@ class Actions:
         collect = _Collect(sid)
         log.addHandler(collect)
         try:
-            resumed = self.launcher.resume(sid, None, home)
+            resumed = self.drivers[row.harness].resume_attach(sid, home)
         finally:
             log.removeHandler(collect)
-        if not resumed:
+        if resumed is None:
             reason = collect.messages[-1] if collect.messages else "not resumed"
             return f"{sid[:8]}: {reason}"
-        run = self._wait_for_job(sid)
-        if run is None or run.short is None:
-            return f"{sid[:8]}: resumed, but its job is not in the job list"
-        return self._attach(row, run.short)
-
-    def _wait_for_job(self, sid: str) -> LocalRun | None:
-        """The local run of a session that a resume started: a running job,
-        or after `JOB_WAIT`, any job."""
-        deadline = self.clock() + JOB_WAIT
-        while True:
-            continued = self.ctx.state.continued_from(self.adapter.harness)
-            run = self.adapter.local_runs(continued).get(sid)
-            if run is not None and run.kind == "running":
-                return run
-            if self.clock() >= deadline:
-                return run if run is not None and run.kind == "stopped" else None
-            self.sleep(0.5)
+        if isinstance(resumed, str):
+            return f"{sid[:8]}: {resumed}"
+        return self._attach(row, resumed)
 
     def _workspace(self, row: Row) -> str | None:
         """Ask for the workspace of a restore. None if the user goes back."""
@@ -1026,7 +880,14 @@ class Actions:
         workspace = self._workspace(row)
         if workspace is None:
             return "cancelled"
-        result = restore(self.ctx, self.adapter, row.session_id, workspace, steal=steal)
+        driver = self.drivers[row.harness]
+        restorer = driver.restorer
+        if restorer is None:
+            noun = _noun(row.harness)
+            return f"{row.session_id[:8]}: Hyperspace cannot restore {noun} sessions"
+        result = restore(
+            driver.context(), restorer, row.session_id, workspace, steal=steal
+        )
         self.tell(f"restored {result.files} files into {result.transcript.parent}")
         return self._resume_and_attach(row, workspace)
 
@@ -1035,8 +896,9 @@ class Actions:
         if row.action != REMOTE:
             return "the session is not on a different host"
         sid = row.session_id
-        if row.harness == AGY:
-            return f"{sid[:8]}: agy sessions cannot move to another host"
+        if not _words(row.harness).moves:
+            noun = _noun(row.harness)
+            return f"{sid[:8]}: {noun} sessions cannot move to another host"
         state = row.summary["state"]
         lease = state["lease"]
         holder = row.holder or lease.get("host") or "?"
@@ -1702,7 +1564,7 @@ class Picker:
             and not recently_done(r.summary)
         ):
             tags.append((f"via {projects.ref_label(via)[:24]}", "grey"))
-        if r.harness != CLAUDE_CODE:
+        if r.harness != registry.DEFAULT:
             tags.append((r.harness, None))
         if r.action == CONFLICTED:
             tags.append(("conflicted", "red"))
@@ -1772,30 +1634,15 @@ def _put(scr: Any, y: int, x: int, text: str, attr: int, width: int) -> None:
 
 def load_rows(
     state: State,
-    adapter: JobFiles,
+    drivers: Mapping[str, Driver],
     host: str,
     sessions: Callable[[], list[SessionSummary]],
     remotes: Callable[[], Mapping[str, Remote]] | None = None,
-    agy: TmuxDriver | None = None,
 ) -> list[Row]:
-    continued = state.continued_from(adapter.harness)
-    others: dict[str, Local] = {}
-    if agy is not None:
-        runs = {
-            sid: LocalRun("running", run.tmux_session, run.pid)
-            if run.managed
-            else LocalRun("terminal", None, run.pid)
-            for sid, run in agy.live().items()
-        }
-        others[AGY] = (runs, agy.adapter.conversation_ids())
-    return rows(
-        sessions(),
-        adapter.local_runs(continued),
-        adapter.transcript_index(),
-        host,
-        remotes() if remotes is not None else None,
-        others,
-    )
+    """The rows of `sessions`, with the local state of each driver. `state`
+    is the state of this thread."""
+    local = {h: (d.local(state), d.local_copies()) for h, d in drivers.items()}
+    return rows(sessions(), local, host, remotes() if remotes is not None else None)
 
 
 @dataclass
@@ -1805,7 +1652,7 @@ class Source:
 
     # The state of the main thread, for `saved`.
     state: State
-    adapter: JobFiles
+    drivers: Mapping[str, Driver]
     host: str
     # The state key of the saved list (`SAVED_LIST`).
     key: str
@@ -1813,7 +1660,6 @@ class Source:
     # `GET /hosts`.
     hosts: Callable[[], list[dict[str, Any]]]
     remotes: Callable[[Sequence[Mapping[str, Any]]], Mapping[str, Remote]]
-    agy: TmuxDriver | None = None
 
     def load(self) -> list[Row]:
         """Read the server first, then this host, so that the local state is
@@ -1844,10 +1690,5 @@ class Source:
         records: Sequence[Mapping[str, Any]],
     ) -> list[Row]:
         return load_rows(
-            state,
-            self.adapter,
-            self.host,
-            lambda: found,
-            lambda: self.remotes(records),
-            self.agy,
+            state, self.drivers, self.host, lambda: found, lambda: self.remotes(records)
         )

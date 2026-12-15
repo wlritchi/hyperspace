@@ -15,6 +15,7 @@ from hyperspace_client.harness_api import (
     API_VERSION,
     SOCKET,
     SOCKET_ENV,
+    AttachWords,
     Current,
     DriverOptions,
     Harness,
@@ -66,6 +67,17 @@ VOCABULARY = Vocabulary(
 )
 
 
+# The words of `hyperspace attach` for the sessions of agy.
+WORDS = AttachWords(
+    running="in tmux",
+    ended_note="agy is stopped",
+    ended="agy is stopped",
+    a_session="an agy session",
+    needs="agy or tmux",
+    moves=False,
+)
+
+
 class Driver:
     """The driver part: agy TUIs in the driver's tmux server."""
 
@@ -76,7 +88,6 @@ class Driver:
         self.idle_stop: float = hctx.settings["idle_stop_minutes"] * 60.0
         self.plugin: bool = hctx.settings["plugin"]
         self.config_dir = Agy(agy=self.agy).config_dir
-        self.run_alone: Callable[[Context, DriverOptions], int] | None = None
         self.close_job: Callable[[Context, str], None] | None = None
 
     def unavailable(self) -> str | None:
@@ -99,7 +110,6 @@ class Driver:
             extra["launches"] = options.launches
         if options.launcher:
             extra["idle_stop"] = self.idle_stop
-            extra["plugin_dir"] = cfg.state_dir if self.plugin else None
         return driver.AgyDriver(
             ctx,
             cast(Agy, ctx.adapter),
@@ -122,9 +132,13 @@ class Integration:
     def __init__(self, hctx: HarnessContext) -> None:
         self.agy: str = hctx.settings["bin"]
         self.state_dir = hctx.state_dir
+        self.plugin: bool = hctx.settings["plugin"]
 
     def install(self, client: str, force: bool) -> str:
         return install.ensure(self.agy, self.state_dir, client, force=force)
+
+    def check(self, client: str | None) -> bool:
+        return install.check(self.agy, self.state_dir if self.plugin else None, client)
 
 
 class Tail:
@@ -154,6 +168,7 @@ HARNESS = Harness(
     session_vars=(SESSION_ENV,),
     current_session=current_session,
     vocabulary=VOCABULARY,
+    attach_words=WORDS,
     restorer=_adapter,
     hooks=hooks.Hooks,
     driver=Driver,
