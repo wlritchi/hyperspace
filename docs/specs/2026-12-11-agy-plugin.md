@@ -174,9 +174,12 @@ about 2 ms.
    hook). This is the usual case, and it starts no other process except the
    read of stdin.
 3. Else it finds the CLI as the Claude Code hooks do: `$HYPERSPACE_CLI`, else
-   `hyperspace` on the `PATH`, else the path that the install wrote into the
-   plugin (see "Install and update"). With no CLI, it exits with `{}` (or no
-   output for `PreToolUse`).
+   `hyperspace` on the `PATH`, else the absolute path that the install wrote
+   to `cli-path` next to the script (see "Install and update"). It finds that
+   file from its own path, not from the working directory or `PLUGIN_ROOT`,
+   and it ignores a relative path in the file. A file in the working directory
+   could name a program that is not trusted. With no CLI, it exits with `{}`
+   (or no output for `PreToolUse`).
 4. It runs `hyperspace hook --harness agy` with the input on stdin, and prints
    the CLI's output. For `PreToolUse` it never prints, also when the CLI
    fails, because `{}` denies the tool call (P-7). For the other events, a CLI

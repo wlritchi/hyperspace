@@ -5,6 +5,7 @@ the agy driver. See the agy plugin spec."""
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -67,16 +68,20 @@ def env(tmp_path: Path) -> dict[str, str]:
 
 
 def hook(
-    event: str, payload: dict[str, Any] | str, env: dict[str, str]
+    event: str,
+    payload: dict[str, Any] | str,
+    env: dict[str, str],
+    script: Path = SCRIPT,
+    cwd: Path = PLUGIN,
 ) -> subprocess.CompletedProcess[str]:
     text = payload if isinstance(payload, str) else json.dumps(payload)
     return subprocess.run(
-        ["sh", str(SCRIPT), event],
+        ["sh", str(script), event],
         input=text,
         capture_output=True,
         text=True,
         env=env,
-        cwd=PLUGIN,
+        cwd=cwd,
         check=False,
         timeout=30,
     )
@@ -139,12 +144,40 @@ def test_script_uses_the_installed_cli_path(
 ) -> None:
     root = tmp_path / "plugin"
     (root / "hooks").mkdir(parents=True)
+    script = root / "hooks" / "agy-hook.sh"
+    shutil.copy(SCRIPT, script)
     (root / "hooks" / "cli-path").write_text(
         str(tmp_path / "bin" / "hyperspace") + "\n"
     )
-    done = hook("Stop", {}, env | {"PATH": "/usr/bin:/bin", "PLUGIN_ROOT": str(root)})
+    env = env | {"PATH": "/usr/bin:/bin"}
+    # agy runs `sh ./hooks/agy-hook.sh` in the plugin root.
+    done = hook("Stop", {}, env, script=Path("hooks/agy-hook.sh"), cwd=root)
     assert done.stdout == '{"injectSteps": []}\n'
-    assert len(calls(env)) == 1
+    done = hook("Stop", {}, env, script=script, cwd=tmp_path)
+    assert done.stdout == '{"injectSteps": []}\n'
+    assert len(calls(env)) == 2
+    # Only an absolute path.
+    (root / "hooks" / "cli-path").write_text("bin/hyperspace\n")
+    done = hook("Stop", {}, env, script=script, cwd=tmp_path)
+    assert (done.returncode, done.stdout, done.stderr) == (0, "{}\n", "")
+    assert len(calls(env)) == 2
+
+
+def test_script_does_not_read_the_working_directory(
+    env: dict[str, str], tmp_path: Path
+) -> None:
+    """A file in the working directory could name a program that is not
+    trusted."""
+    work = tmp_path / "work"
+    (work / "hooks").mkdir(parents=True)
+    (work / "hooks" / "cli-path").write_text(
+        str(tmp_path / "bin" / "hyperspace") + "\n"
+    )
+    env = env | {"PATH": "/usr/bin:/bin"}
+    for extra in ({}, {"PLUGIN_ROOT": "."}, {"PLUGIN_ROOT": str(work)}):
+        done = hook("Stop", {}, env | extra, cwd=work)
+        assert (done.returncode, done.stdout, done.stderr) == (0, "{}\n", "")
+    assert calls(env) == []
 
 
 def test_script_takes_a_cli_with_arguments(env: dict[str, str], tmp_path: Path) -> None:

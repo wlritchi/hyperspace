@@ -35,15 +35,22 @@ if [ "$event" = PreInvocation ]; then
 fi
 
 # The CLI: $HYPERSPACE_CLI (a command line), else `hyperspace` on the PATH,
-# else the path that the install wrote next to this script.
+# else the absolute path that the install wrote next to this script. The
+# script finds that file from its own path, not from the working directory:
+# a file in the working directory could name a program that is not trusted.
+here="$(dirname "$0")"
 if [ -n "${HYPERSPACE_CLI:-}" ]; then
     # Word splitting is intended: HYPERSPACE_CLI can hold arguments.
     # shellcheck disable=SC2086
     set -- $HYPERSPACE_CLI
 elif cli="$(command -v hyperspace 2>/dev/null)"; then
     set -- "$cli"
-elif [ -r "${PLUGIN_ROOT:-.}/hooks/cli-path" ]; then
-    IFS= read -r cli <"${PLUGIN_ROOT:-.}/hooks/cli-path" || true
+elif [ -r "$here/cli-path" ]; then
+    IFS= read -r cli <"$here/cli-path" || true
+    case "$cli" in
+        /*) ;;
+        *) finish ;;
+    esac
     [ -x "$cli" ] || finish
     set -- "$cli"
 else

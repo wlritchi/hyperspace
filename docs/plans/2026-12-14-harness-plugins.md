@@ -244,10 +244,9 @@ What phase 4 did, in addition to the steps above:
   manual checks below check them.
 - A test checks that the plugin imports only `hyperspace_client.harness_api`
   from the client.
-- `agy-hook.sh` reads `hooks/cli-path` in the working directory when
-  `PLUGIN_ROOT` is not set. `codex-hook.sh` reads `cli-path` next to itself.
-  The fix of `agy-hook.sh` is a change to a built-in harness, so it is a
-  follow-up.
+- `codex-hook.sh` reads `cli-path` next to itself, and takes only an absolute
+  path. A follow-up gave `agy-hook.sh` the same rule: before, it read
+  `hooks/cli-path` in the working directory when `PLUGIN_ROOT` was not set.
 
 Manual checks with the real Codex CLI, in a `CODEX_HOME` for tests (see the
 memory note on Codex probes), after `uv tool install` of the client with
