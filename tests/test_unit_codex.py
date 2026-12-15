@@ -11,6 +11,7 @@ import os
 import sqlite3
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -54,6 +55,27 @@ def test_the_entry_point_names_the_harness() -> None:
     points = body["project"]["entry-points"]["hyperspace.harnesses"]
     assert points == {"codex": "hyperspace_harness_codex:HARNESS"}
     assert (HARNESS.name, HARNESS.api_version) == ("codex", API_VERSION)
+
+
+def test_the_client_extra_installs_the_plugin_of_the_same_commit() -> None:
+    client = tomllib.loads((REPO / "client/pyproject.toml").read_text())
+    plugin = tomllib.loads((REPO / "harnesses/codex/pyproject.toml").read_text())
+    name = plugin["project"]["name"]
+    assert client["project"]["optional-dependencies"]["codex"] == [name]
+    source = client["tool"]["uv"]["sources"][name]
+    assert (REPO / "client" / source["path"]).resolve() == REPO / "harnesses/codex"
+    # The plugin has the version of the client release that contains it.
+    options = "tool", "hatch", "version", "raw-options"
+    assert _get(plugin, options)["tag_regex"] == _get(client, options)["tag_regex"]
+    workflow = (REPO / ".forgejo/workflows/packages.yaml").read_text()
+    assert "- 'harnesses/codex/**'" in workflow
+    assert 'PATHS="client/ plugin/hyperspace/skills/ harnesses/codex/"' in workflow
+
+
+def _get(body: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    for key in keys:
+        body = body[key]
+    return body
 
 
 # --- Names -------------------------------------------------------------------------

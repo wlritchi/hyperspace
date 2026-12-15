@@ -16,6 +16,12 @@ dependencies = [
 license = "CC0-1.0"
 dynamic = ["version"]
 
+# The Codex plugin is a distribution of its own, released with the client
+# tags. Install it with `hyperspace-client[codex]` (see "Release of the Codex
+# plugin" in the harness plugins spec).
+[project.optional-dependencies]
+codex = ["hyperspace-harness-codex"]
+
 [project.scripts]
 hyperspace = "hyperspace_client.cli:main"
 
@@ -27,6 +33,7 @@ agy = "hyperspace_client.builtin.agy:HARNESS"
 
 [tool.uv.sources]
 hyperspace-protocol = { path = "../protocol", editable = true }
+hyperspace-harness-codex = { path = "../harnesses/codex", editable = true }
 
 # The version comes from the latest client-v<version> tag.
 [tool.hatch.version]
