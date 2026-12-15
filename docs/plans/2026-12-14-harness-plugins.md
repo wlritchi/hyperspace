@@ -154,7 +154,7 @@ What phase 2 did, in addition to the steps above:
 
 What phase 3 did, in addition to the steps above:
 
-- The interface is version 3 (see "Interface version 4" in the spec, which
+- The interface is version 3 (see "Interface version 5" in the spec, which
   also says what version 3 has). `harness_api.API_VERSION` is 3.
 - The user selected one shared form of the core tick on 2026-12-14 (see
   "Drivers" in the spec). It changes these details: the agy settle runs after
@@ -213,7 +213,7 @@ What phase 3 did, in addition to the steps above:
 What phase 4 did, in addition to the steps above:
 
 - Two `refactor` commits and one `fix` commit come before the `feat` commit.
-  The interface is version 4 (see "Interface version 4" in the spec):
+  The interface is version 4 (see "Interface version 5" in the spec):
   `Adapter.read` (the sync reads through a `Source`, which gives the bytes of
   `read` or of the file on disk), `Tail.log(paths)`, the kits `plugin_version`
   and `cli_path` (moved from the agy install to `kits/plugin_dir.py`), and
@@ -282,6 +282,60 @@ memory note on Codex probes), after `uv tool install` of the client with
 3. Answer the open questions about `attach --new`, the session picker and the
    unload RPC with a probe (see the memory note on Codex probes), and update
    the spec.
+
+What phase 5 did, in addition to the steps above:
+
+- One `refactor`, two `feat` and one `fix` commit. The interface is version 5
+  (see "Interface version 5" in the spec): the kits `start_refusal` and
+  `session_vars`, and the project of `attach --new` after the settle for a
+  `NewStart` with no session and no pid. Claude Code gives the session and agy
+  the pid, so they do not take that path.
+- The probes of 2026-12-15 gave the facts X-23 to X-27, and they answered
+  three open questions. The settle of `attach --new` finds the thread that the
+  TUI made (X-23). The session picker shows launched threads (X-25). No RPC
+  unloads a thread (X-26), so `stop` does nothing.
+- The user selected four rules on 2026-12-15: the client name
+  `codex_app_server_daemon` on the daemon socket, so that Hyperspace does not
+  set the originator of the user's threads (X-25); RPC `thread/resume` and
+  `turn/start` for a resume, not `codex queue` (X-27); the project of
+  `attach --new` from the core after the settle; and a cap that counts the
+  loaded threads.
+- The fix: the control socket is a symlink (X-24), and the ownership check of
+  phase 4 refused it. The check now follows the symlink.
+- `tests/fake_codex_daemon.py` is the daemon of the tests: `fake_codex.py`
+  starts it with the Python of the tests (`FAKE_CODEX_PYTHON`), because it
+  needs `websockets`. It serves the RPC of the driver on a symlinked socket,
+  and holds the writer locks of its loaded threads. The tests are in
+  `tests/test_e2e_codex_driver.py`.
+- The attach command starts with `env CODEX_HOME=<home>` if the setting `home`
+  is not the home of the environment, because attach runs the TUI with the
+  environment of the user.
+
+Manual checks of the driver with the real Codex CLI, in a `CODEX_HOME` for
+tests (see the memory note on Codex probes). A probe on 2026-12-15 did checks
+1 to 5 with the driver's code (no launcher, no server), and check 7 with a
+stand-in for the CLI in the hooks:
+
+1. The driver starts the daemon. Its environment has no session variables, and
+   the driver logs one warning for a daemon that a shell with session
+   variables started.
+2. A launch with a name: the thread runs its first turn, the index has the
+   name, and the rollout has the originator `codex_cli_rs`, not Hyperspace's
+   name.
+3. After the daemon unloads the thread, a wake (`resume` with a prompt) loads
+   it and runs the turn. A resume of a loaded thread does nothing.
+4. `attach --new`: the TUI of `attach_argv` with a message gives a thread that
+   the settle finds. With no message, the settle finds none.
+5. The attach command `codex resume -C <workspace> <sid>` shows the thread,
+   also while it is loaded.
+6. With a launcher and a server: `hyperspace launch --harness codex` starts a
+   thread that syncs with its launch links, `hyperspace attach` lists it as
+   `loaded`, a wake of an unloaded thread resumes it, and `attach --new` with
+   a project gives the new session that project.
+7. The `SessionStart` hook runs at the first turn of a launch and of the TUI,
+   with `startup`, and at the first turn after a resume, with `resume`.
+8. Ctrl+Z in an attach goes back to the list, and the turn continues in the
+   daemon.
 
 ## Phase 6: Codex restore, teleport and fork
 

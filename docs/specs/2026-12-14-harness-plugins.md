@@ -60,9 +60,10 @@ opaque string that `validate_harness` checks for its form only.
 
 ## Facts about Codex
 
-The facts are for `codex-cli` 0.177.4. A probe on 2026-12-14 checked each fact
-that has "(probe)". A fact with "(source)" comes from the source code of that
-version; the manual checks of phase 4 (see the plan) check them.
+The facts are for `codex-cli` 0.177.4. Probes on 2026-12-14 and 2026-12-15
+checked each fact that has "(probe)". A fact with "(source)" comes from the
+source code of that version; the manual checks of phase 4 (see the plan) check
+them.
 
 - **X-1.** Each thread has one rollout file,
   `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<local time>-<thread id>.jsonl`.
@@ -92,7 +93,9 @@ version; the manual checks of phase 4 (see the plan) check them.
   is JSON-RPC over a WebSocket on that socket. `codex app-server daemon start`
   and `stop` control it. The daemon stays when no client is connected. The TUI
   does not use the daemon if it gets `--profile`, `-c` (other than feature
-  flags), `--strict-config` or `--dangerously-bypass-hook-trust` (probe).
+  flags), `--strict-config` or `--dangerously-bypass-hook-trust` (probe), or
+  `--no-daemon`, `--remote`, `--cloud`, or `--oss` with a provider that is not
+  built in (source).
 - **X-8.** The daemon keeps the environment of the process that started it,
   and gives it to the agent's commands (probe).
 - **X-9.** RPC `thread/start {cwd, ...}` gives a new thread id, and
@@ -164,6 +167,33 @@ version; the manual checks of phase 4 (see the plan) check them.
   stdin and stdout, one JSON object on each line. Each connection must send
   `initialize` and then the notification `initialized` before other requests
   (source).
+- **X-23.** RPC `thread/start` loads the new thread, but Codex writes its
+  rollout only at the first turn. The TUI `codex -C <dir>` also makes its
+  thread at its start, and writes no rollout if it gets no message. Thread ids
+  are UUIDs of version 7, which hold the time of the start.
+  `codex resume <id>` fails for a thread with no rollout ("no rollout found").
+  The `SessionStart` hook runs at the first turn: with `startup` for a new
+  thread, and with `resume` after RPC `thread/resume` (probe).
+- **X-24.** The control socket is a symlink to a socket in
+  `/tmp/codex-daemon-<uid>/`. `codex app-server daemon start` prints a JSON
+  line whose `status` is `started` (with the `pid`) or `alreadyRunning`, and
+  exits 0. The daemon writes its pid to
+  `$CODEX_HOME/app-server-daemon/daemon.pid` (JSON, key `pid`). The daemon
+  process holds the writer locks of its threads (probe).
+- **X-25.** The daemon takes the originator of all its threads (a header to
+  the model provider, and a field of `session_meta`) from the first client
+  whose `clientInfo.name` is not `codex_app_server_daemon` or `codex-backend`,
+  for its whole life (probe, source). All threads of the daemon have
+  `source: "vscode"`, also the threads of the TUI (probe). The session picker
+  of `codex resume` shows the sources `cli` and `vscode` of the working
+  directory, so it shows the threads of a launch (source).
+- **X-26.** No RPC unloads a thread at once. `thread/unsubscribe` removes only
+  the caller, and the delay of X-12 starts when the last client leaves and no
+  turn runs. The `config` of `thread/start` can set `thread_unload_delay_secs`
+  for one thread (source).
+- **X-27.** `codex queue --thread <id> --message <text> --resume` returns at
+  once and exits 0, also when the resume fails (it prints a warning). With no
+  daemon it uses a server in its own process (probe, source).
 
 ## Terms
 
@@ -217,16 +247,17 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 4
+### Interface version 5
 
-Version 4 is the interface of phase 4 (see "Phases"). In version 2, the
+Version 5 is the interface of phase 5 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
 events of "Hook events", and the core does the work of each event. In version
 3, the interface of phase 3, the core also does the tick of the launcher, and
 a driver gives the primitives of "Drivers". Version 4 adds `read` to the
-adapter, for the compressed rollouts of Codex. The other parts wrap the code
-of the built-in harnesses, so that the phases change no behavior. Version 4 is
-different from the sections below in these points:
+adapter, for the compressed rollouts of Codex. Version 5 adds two kits for the
+Codex driver, and a rule for the project of `attach --new`. The other parts
+wrap the code of the built-in harnesses, so that the phases change no
+behavior. Version 5 is different from the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -269,6 +300,16 @@ different from the sections below in these points:
   installs a plugin directory", and `render_skills()`, the skills with the
   words of each registered harness, for a plugin that installs the skills into
   its harness.
+- The harness API has the kit `start_refusal(driver, workspace, prompt)`: the
+  refusal of the core tick for a start (launches on, the workspace, the
+  process cap), for `start_new` of a driver. A plugin cannot import the core
+  tick. It also has `session_vars()`: the variables that a harness process
+  must not get (the session variables of all plugins, and the launch marker).
+- `start_new` can give a `NewStart` with a `live` that has no pid and no
+  session, if the attach command itself starts the process (Codex). Then
+  `attach` gives the project that the user selected to the session of
+  `settle`, and sends it at once, because the sync of the first message can be
+  done already.
 - `sync` has `before_sweep(ctx)`, which links the child sessions of Claude
   Code (see "Changes to the adapter"), and `after_sync(ctx, session)`, which
   ends a session that continued in a background job of Claude Code.
@@ -666,31 +707,61 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
 - `unavailable`: `codex` is not on the `PATH`, or `/proc/locks` does not
   exist.
 - `config_dir` is `$CODEX_HOME`.
-- **The daemon.** Before an RPC or a `codex queue`, the driver runs
+- **The daemon.** Before an RPC, and before an attach, the driver runs
   `codex app-server daemon start` with the child environment of the launcher,
   so that the daemon does not get the variables of a session (X-8). If a
-  daemon already runs, the driver reads `/proc/<pid>/environ` of the daemon.
-  If it has session variables of any plugin, the driver logs a warning once:
-  the agent's commands in that daemon get them. `current_session` still
-  selects Codex (its result is direct).
-- `live`: the threads whose lock file a process holds in `/proc/locks` (X-11),
-  with the kit of agy. The label for attach is `loaded`.
-- `resume(sid, prompt, workspace)`: with a prompt,
-  `codex queue --thread <sid> --message <prompt> --resume` (X-10). With no
-  prompt, nothing: the attach command loads the thread. The driver then waits
-  for the lock, as the agy driver does, with the same 120-second limit.
-- `launch`: RPC `thread/start {cwd}`, then `turn/start` with the prompt (X-9).
-  The model and the effort of the launch go to `thread/start`.
-- `start_new`: `attach` runs `codex -C <workspace>` with `run_attach`. The
-  driver finds the new thread from the `SessionStart` hook, as the agy driver
-  does after `/clear`.
-- `attach_argv`: `codex resume -C <workspace> <sid>`, plus the setting `args`.
-  Ctrl+Z goes back to the list, and the turn continues (X-14).
-- `stop(sid)`: an RPC that unloads the thread (see "Open questions").
-  `idle_stop` is None: the daemon unloads idle threads itself (X-12).
+  daemon already runs (X-24), the driver reads `/proc/<pid>/environ` of the
+  daemon. If it has the variables of `session_vars()`, the driver logs a
+  warning once: the agent's commands in that daemon get them.
+  `current_session` still selects Codex (its result is direct).
+- **The RPC client.** On the daemon socket, the client name is
+  `codex_app_server_daemon`, so that Hyperspace does not set the originator of
+  the user's threads (X-25). The user selected this on 2026-12-15.
+- `live`: the threads whose writer lock a process holds in `/proc/locks`
+  (X-11), with the kit of agy. A thread of the daemon is managed, and the
+  label for attach is `loaded`. A thread of a different process, for example a
+  TUI with `--no-daemon`, runs in a terminal of the user, and attach does not
+  connect to it.
+- `processes`: the number of loaded threads, because one daemon runs all of
+  them. The user selected this on 2026-12-15.
+- `resume(sid, prompt, workspace)`: RPC
+  `thread/resume {threadId, cwd, excludeTurns}` in the lease workspace if it
+  is here, else in the recorded workspace or the directory of the rollout,
+  then `turn/start` with the prompt (X-13, X-9). The driver then waits for the
+  writer lock, with a 120-second limit. The rate limit of resumes is as for
+  the built-in drivers. The user selected RPC in place of `codex queue` on
+  2026-12-15: `codex queue` reports no failure of the resume, and it does not
+  set the directory (X-27).
+- `launch`: RPC `thread/start {cwd}`, then `thread/name/set` with the name of
+  the launch, then `turn/start` with the prompt (X-9). The model goes to
+  `thread/start`, and the effort to its `config` as `model_reasoning_effort`.
+  The daemon runs the hooks of the first turn at once (X-23), and the core
+  saves the launch links after `launch` returns. Thus the first sync can have
+  no links. The next sync sends them, because each metadata upload has them.
+- `start_new`: `start_refusal`, then the daemon start. `attach` runs
+  `codex -C <workspace>`: the TUI makes the thread (X-23). The driver cannot
+  make the thread first, because `codex resume` fails for a thread with no
+  rollout.
+- `settle` after `attach --new`: the new thread is the first thread with a
+  rollout that did not exist at the start, with a thread id from after the
+  start (X-23), the workspace as its `cwd`, no parent, and no launch link. If
+  there is none, the TUI got no message: Codex wrote no rollout, and the
+  daemon unloads the thread (X-12). `attach` gives the project to the new
+  thread (see "Interface version 5"). The user selected this on 2026-12-15.
+- `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
+  `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the
+  settings is not the home of the environment, the command starts with
+  `env CODEX_HOME=<home>`. Ctrl+Z goes back to the list, and the turn
+  continues (X-14).
+- `stop` does nothing and `idle_since` gives None: no RPC unloads a thread
+  (X-26), and the daemon unloads idle threads itself (X-12).
+- `heartbeat` does nothing: the launcher sends the heartbeat of the daemon's
+  threads at each tick.
 - Settings: `bin` (default `codex`), `args` (options of the TUI). The check
-  refuses the options that make the TUI not use the daemon (X-7), and
-  `resume`, `-C` and their aliases.
+  refuses the options that make the TUI not use the daemon (X-7), `-C`,
+  `--cd`, the options that select a session (`--last`, `--all`,
+  `--include-non-interactive`), the subcommands `resume`, `fork` and `exec`,
+  and `--`.
 
 ### Integration and current session
 
@@ -729,8 +800,10 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
 - The Codex install trusts only the hooks of the Hyperspace plugin, by their
   current hash. It does not trust other hooks.
 - The Codex driver starts the daemon with no session variables. Before it
-  connects, it checks that the user owns the socket and its directory, and
-  that other users cannot write to them (X-7).
+  connects, it checks that the user owns the socket, the symlink to it and
+  their directories, and that other users cannot write to the socket and the
+  directories (X-24). It connects to the socket that it checked, not through
+  the symlink.
 - The server does not change, and it does not parse the files of any harness.
 
 ## Compatibility
@@ -761,15 +834,11 @@ until phase 4.
 - Subagents: does a Codex subagent run in the daemon as a thread with its own
   lock? Its hooks have the root thread in `session_id` and the subagent in
   `agent_id` (X-20), but no probe started a subagent.
-- Does the session picker of Codex show threads that RPC `thread/start`
-  started (`source: "vscode"`)? If not, `codex resume` with no id does not
-  show launched sessions. Attach gives the id, so attach works.
 - Does a thread of a different ChatGPT account resume (`account_scoped`)?
 - Do messages of other programs (for example a subspace plugin for Codex) come
   as `UserPromptSubmit`, and how does the plugin tell them from the user?
-- Does `codex -C <dir>` with no prompt make a rollout before the first
-  message? This decides the settle of `attach --new`.
-- Which RPC unloads a thread for `stop`? The probe did not check it. A `done`
-  session does not need it, because the daemon unloads it after 60 seconds.
+- Does a launch in a directory that Codex does not trust run its turn, or does
+  it wait for an approval that no client sees? The probes used a trusted
+  directory.
 - A release workflow and a tag stream for `hyperspace-harness-codex`, until it
   ships in the client.
