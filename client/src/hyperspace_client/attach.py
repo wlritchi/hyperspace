@@ -761,7 +761,8 @@ class Actions:
             # project. The settle removes the project with the session. A
             # harness that makes no session before the first message gets the
             # project of the process: the hook of the first session, or the
-            # settle, gives it to the session.
+            # settle, gives it to the session. With no process either, the
+            # project goes to the session of the settle (`_give_project`).
             if started.session is not None:
                 projects.save_project(
                     self.ctx.state, harness, started.session, project, "user", None
@@ -781,6 +782,13 @@ class Actions:
             driver.settle(started.live, started.session, True)
             raise
         settled = driver.settle(started.live, started.session, True)
+        if (
+            project is not None
+            and started.session is None
+            and started.pid is None
+            and settled.session is not None
+        ):
+            self._give_project(harness, settled.session, project)
         if code != 0:
             note = f"; {words.ended_note}" if settled.stopped else ""
             return f"{command.label} exited with status {code}{note}", None
@@ -788,6 +796,17 @@ class Actions:
             self.tell(f"The new session got no message, so {words.ended}.")
             return None, None
         return None, settled.session
+
+    def _give_project(self, harness: str, sid: str, project: str) -> None:
+        """Give the new session `sid` the project that the user selected.
+        The sync of its first message can be done already, so send the
+        project now."""
+        state = self.ctx.state
+        projects.save_project(state, harness, sid, project, "user", None)
+        try:
+            projects.send_project(self.ctx.api, state, harness, sid)
+        except (ApiError, httpx.HTTPError) as exc:
+            log.warning("%s: project: %s", sid, exc)
 
     def _new_there(
         self,
