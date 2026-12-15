@@ -53,6 +53,10 @@ RECHECK = 900.0
 # The process of a `done` session stops when its turn ended this long ago.
 IDLE_STOP = 120.0
 
+# The start of each message that the client gives a session as a prompt. A
+# prompt with this start is not from the user (see "Hook events" in the
+# harness plugins spec).
+WAKE_PREFIX = "[hyperspace] "
 # The first message of a session that a runner resumes, by its status.
 RESUME_WORKING = (
     "[hyperspace] The runner restarted while you worked. Check the state of "

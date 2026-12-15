@@ -6,10 +6,11 @@ from pathlib import Path
 
 import pytest
 
+from hyperspace_client import launch_common
 from hyperspace_client.builtin.agy.plugin import VOCABULARY as AGY
 from hyperspace_client.builtin.claude_code.plugin import VOCABULARY as CLAUDE_CODE
 from hyperspace_client.harness_api import HookEvent, HookKind, LocalSession, Vocabulary
-from hyperspace_client.hook_core import session_brief
+from hyperspace_client.hook_core import _wake_rule, session_brief
 from hyperspace_client.status import Known, transition
 
 SID = "11111111-1111-1111-1111-111111111111"
@@ -123,3 +124,21 @@ def test_the_one_machine(
     want = transition(event, Known(*current))
     got = None if want is None else (want["status"], want["explicit"])
     assert got == expected
+
+
+def test_a_prompt_with_the_wake_prefix_is_not_by_the_user() -> None:
+    wake = _event("TurnStart", prompt=launch_common.RESUME_WAKE)
+    assert not _wake_rule(wake).by_user
+    assert transition(_wake_rule(wake), Known("done", None)) is None
+    user = _event("TurnStart", prompt="continue [hyperspace] work")
+    assert _wake_rule(user).by_user
+    assert _wake_rule(_event("Activity", prompt=launch_common.RESUME_WAKE)).by_user
+
+
+def test_each_resume_message_has_the_wake_prefix() -> None:
+    for text in (
+        launch_common.RESUME_WAKE,
+        launch_common.RESUME_WAITING,
+        launch_common.RESUME_WORKING,
+    ):
+        assert text.startswith(launch_common.WAKE_PREFIX)

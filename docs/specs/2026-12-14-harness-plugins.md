@@ -364,9 +364,10 @@ notices, and `Other` only starts a checkpoint. One state machine in
 translations of each plugin have their own tests.
 
 `by_user` is false for a prompt that is a message, a task notification or a
-wake. The plugin decides it from the payload. The core will also set it to
-false for a prompt that starts with the wake prefix of the wake spec, so that
-each plugin gets this case with no work (see "Interface version 3").
+wake. The plugin decides it from the payload. The core also sets it to false
+for a prompt that starts with the wake prefix (`[hyperspace] `, the start of
+each message that the launcher gives a session that it resumes), so that each
+plugin gets this case with no work.
 
 ## The current session
 

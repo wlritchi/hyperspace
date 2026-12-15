@@ -8,7 +8,7 @@ output that the harness reads. The core does this for each event:
 | Event        | Work                                                         |
 | ------------ | ------------------------------------------------------------ |
 | SessionStart | Save the launch links and the project of the process; start a checkpoint, a sweep at most once an hour, and the launcher if it does not run; give the brief and the notices. At a start or resume, the syncs can read the keyring |
-| TurnStart    | The status; start a checkpoint; give the notices, or a block if the session lives elsewhere. At the first turn of a resumed process (`resumed`), first the lease check and the start work of a SessionStart |
+| TurnStart    | The status (a prompt with the wake prefix is not by the user); start a checkpoint; give the notices, or a block if the session lives elsewhere. At the first turn of a resumed process (`resumed`), first the lease check and the start work of a SessionStart |
 | Activity, AskStart, AskEnd, TurnEnd | The status; start a checkpoint        |
 | SessionEnd   | Start a checkpoint with no wait                              |
 | Notices      | Give the pending notices, and nothing else                   |
@@ -28,6 +28,7 @@ import logging
 import os
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 
 import httpx
@@ -115,7 +116,7 @@ def handle(
         core = _Core(harness, hooks, cfg, state, start)
         reply = Reply()
         last = events[0]
-        for event in events:
+        for event in map(_wake_rule, events):
             last = event
             reply = reply.add(core.run(event))
             if reply.block is not None:
@@ -124,6 +125,20 @@ def handle(
     finally:
         state.close()
     return hooks.render(last, reply)
+
+
+def _wake_rule(event: HookEvent) -> HookEvent:
+    """`event`, with `by_user` False for a prompt that the client gave the
+    session, for example at a wake. Such a prompt does not reopen a `done`
+    session."""
+    prompt = event.prompt
+    if (
+        event.kind == "TurnStart"
+        and prompt
+        and prompt.startswith(launch_common.WAKE_PREFIX)
+    ):
+        return replace(event, by_user=False)
+    return event
 
 
 def start_notices(
