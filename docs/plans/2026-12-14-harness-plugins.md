@@ -75,7 +75,7 @@ What phase 1 did, in addition to the steps above:
 For later phases:
 
 - Phase 2 moves the two state machines from `builtin/*/status.py` into the one
-  machine of `status.py`, and removes `sync.after_sync`.
+  machine of `status.py`.
 - Phase 3 removes the protocols `JobFiles`, `JobDriver` and `TmuxDriver` of
   `attach.py`, the `run_alone` and `close_job` of the driver part, and
   `sync.before_sweep` (`parent` replaces it).
@@ -96,6 +96,29 @@ For later phases:
 6. The brief and the skills: one text with the fields of "Integration".
    Compare the output for Claude Code and agy with the text of today, word for
    word, in a test.
+
+What phase 2 did, in addition to the steps above:
+
+- The interface is version 2 of "Interface version 2" in the spec.
+- The vocabulary has two more kinds of event: `Notices` (the `--notices` hook
+  of Claude Code, and the later model calls of an agy turn) and `Other` (a
+  hook that only starts a checkpoint). The `hooks` part has `start_notice`,
+  `resume_event` and `sync_cwd`, so that the core gives the output of today
+  for both harnesses (see "Hook events" in the spec).
+- `vocabulary` is an attribute of the `Harness` object (see "Interface version
+  2" in the spec). The core text of the brief is `hook_core.session_brief`;
+  the adapters no longer have `session_brief`.
+- `builtin/*/status.py` keep `transition`, `on_hook` and `agy_transition` as
+  translations into the one machine, for their tests.
+  `builtin/claude_code/hooks.py` and `builtin/agy/hooks.py` keep `handle` (and
+  `notices` of Claude Code) as entry points into `hook_core`, for the tests.
+- `sync.after_sync` stays. `end_continued` runs after each sync of a session
+  with its sync lock, not at a hook, so the vocabulary cannot replace it. A
+  later phase can move it into `maintain` of the Claude Code driver, or keep
+  it as a part.
+- The wake prefix rule of "Hook events" is not in phase 2: it changes the
+  status of a wake prompt in a session that is marked `done` during the wake.
+  It comes with the Codex plugin, as a `fix` commit.
 
 ## Phase 3: the core tick and the driver primitives
 

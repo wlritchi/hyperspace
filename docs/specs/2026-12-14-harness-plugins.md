@@ -185,12 +185,14 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 1
+### Interface version 2
 
-Version 1 is the interface of phase 1 (see "Phases"). Its parts wrap the code
-of the built-in harnesses of today, so that phase 1 changes no behavior.
-Phases 2 and 3 replace some parts, and increment the version. Version 1 is
-different from the sections below in these points:
+Version 1 was the interface of phase 1 (see "Phases"). Its parts wrapped the
+code of the built-in harnesses, so that phase 1 changed no behavior. Version 2
+is the interface of phase 2: the `hooks` part translates hook payloads into
+the events of "Hook events", and the core does the work of each event. Phase 3
+replaces more parts, and increments the version. Version 2 is different from
+the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -201,6 +203,9 @@ different from the sections below in these points:
   current session" gives the result of today.
 - `noun` is the name of the harness program in messages, for example
   `agy processes`. The default is `display_name`.
+- `vocabulary`, the words of the brief (see "Integration"), is an attribute of
+  the `Harness` object, not of the `integration` part. The hooks need it, and
+  Claude Code has no `integration` part: the user installs its plugin.
 - The adapter (`files`) has two more methods.
   `sync_workspace(session_id, recorded)` gives the workspace of a session if
   the harness keeps it (agy), else None, and then the rule of the main spec
@@ -209,18 +214,22 @@ different from the sections below in these points:
 - The restorer has `stub_reason`, the text of a stub refusal, and
   `source_tool_results(config_dir, workspace, session_id)`, the directory of
   the tool results that the arrival notice names.
-- `hooks` has `handle(payload, notices) -> str | None`: the work of a hook
-  call of today. Phase 2 replaces it with `translate`, `render` and `extra`.
+- `hooks` has `translate`, `render`, `extra` and `start_notice`, and two
+  attributes, `resume_event` and `sync_cwd` (see "Hook events").
+  `hyperspace hook` has no `<event>` argument yet: the payloads of Claude Code
+  and agy name the event. The core does not yet apply the wake prefix to
+  `by_user`, because that changes the status of a wake prompt in a session
+  that someone marks `done` while the wake starts. Both come with the Codex
+  plugin.
 - `driver` makes the drivers of today: `config_dir`, `unavailable()`,
   `direct_unavailable()`, `make(ctx, options)` and
   `heartbeat(ctx, session_id, event)`, with the optional `run_alone` (the main
   loop of a launcher with only this harness) and `close_job`
   (`launcher --close-job`). `DriverOptions` holds the options of each command.
   Phase 3 replaces this part with the primitives of "Drivers".
-- `integration` has only `install(client, force)`. Phase 3 adds `check` and
-  `vocabulary`.
+- `integration` has only `install(client, force)`. Phase 3 adds `check`.
 - `tail` has `log`, `prompts(data)` and `format_tail(data, turns)`.
-- `sync` is in version 1 only. `before_sweep(ctx)` links the child sessions of
+- `sync` is in version 2 only. `before_sweep(ctx)` links the child sessions of
   Claude Code, which `parent` replaces. `after_sync(ctx, session)` ends a
   session that continued in a background job of Claude Code.
 - `backfill` gives `select` and `run` of `hyperspace backfill-status`. Only
@@ -284,48 +293,83 @@ for each command.
 All hooks of all harnesses call one command:
 `hyperspace hook --harness <name> [<event>]`, with the payload on stdin. The
 `--harness` default stays `claude-code`, for the Claude Code plugin of today.
+`--notices` (the synchronous hook of the Claude Code plugin) asks only for the
+pending notices.
 
-The `hooks` part has two functions:
+The `hooks` part has these functions:
 
-- `translate(event, payload, env) -> list[HookEvent]`. It turns one payload
-  into zero or more events of the vocabulary below. It does not write state.
-- `render(event, reply) -> bytes`. It turns the reply of the core into the
-  output that the harness reads.
+- `translate(payload, env, notices) -> list[HookEvent]`. It turns one payload
+  into zero or more events of the vocabulary below. It can read the client
+  state, but it does not write it.
+- `render(event, reply) -> str`. It turns the reply of the core (`Reply`: text
+  for the agent, or the reason to block the prompt) into the output that the
+  harness reads.
+- `extra(events, reply, payload, kit) -> Reply | None`. Work that the
+  vocabulary does not have, for example the records of the turns of agy, for
+  its idle stop, or the timer records of Claude Code. The core calls it after
+  the work of the events, also after a block. `kit` gives the open client
+  state and the start of a detached command.
+- `start_notice(event, state, host) -> str | None`. The notice at a
+  SessionStart about the place of the session, for example an arrival from a
+  teleport (Claude Code).
+
+And these attributes:
+
+- `resume_event`: `SessionStart` if the harness runs a SessionStart with
+  source `resume` at a resume. The core then checks the lease at each
+  TurnStart, and the first after a resume blocks if the session lives
+  elsewhere. `TurnStart` if the harness runs no SessionStart at a resume
+  (agy). `translate` then sets `resumed` on the first turn of each process,
+  and the core checks the lease there before other work, and does the start
+  work of a SessionStart (the sweep, the launcher and the brief).
+- `sync_cwd`: true if the sync takes the working directory of the hook for the
+  workspace. False if the adapter finds it itself (`sync_workspace`).
 
 The vocabulary:
 
 | Event          | Fields                                     | Claude Code                                     | agy                             | Codex                                                     |
 | -------------- | ------------------------------------------ | ----------------------------------------------- | ------------------------------- | --------------------------------------------------------- |
 | `SessionStart` | `source` (`startup`, `resume`, `clear`, …) | `SessionStart`                                  | `SessionStart`                  | `SessionStart`                                            |
-| `TurnStart`    | `by_user`, `prompt`                        | `UserPromptSubmit`                              | first `PreInvocation` of a turn | `UserPromptSubmit`                                        |
+| `TurnStart`    | `by_user`, `prompt`, `resumed`             | `UserPromptSubmit`                              | first `PreInvocation` of a turn | `UserPromptSubmit`                                        |
 | `Activity`     | `tool`                                     | `PreToolUse`                                    | `PreToolUse`                    | `PreToolUse`                                              |
 | `AskStart`     | `kind` (`question`, `permission`)          | `PreToolUse` of AskUserQuestion, `Notification` | `PreToolUse` of `ask_question`  | `PreToolUse` of `request_user_input`, `PermissionRequest` |
-| `AskEnd`       |                                            | `PostToolUse` after an ask                      | `PostToolUse` after an ask      | `PostToolUse` after an ask                                |
+| `AskEnd`       |                                            | `PostToolUse`, `PostToolUseFailure`             | `PostToolUse` after an ask      | `PostToolUse` after an ask                                |
 | `TurnEnd`      | `pending` (background work remains)        | `Stop`                                          | `Stop`                          | `Stop`                                                    |
 | `Compact`      | `phase` (`pre`, `post`)                    | `PreCompact`, `PostCompact`                     |                                 | `PreCompact`, `PostCompact`                               |
 | `ChildStart`   | `child_id`                                 |                                                 |                                 | `SubagentStart`                                           |
 | `ChildEnd`     | `child_id`                                 | `SubagentStop`                                  |                                 | `SubagentStop`                                            |
 | `SessionEnd`   | `reason`                                   | `SessionEnd`                                    |                                 | `SessionEnd`                                              |
+| `Notices`      |                                            | `--notices`                                     | later `PreInvocation` of a turn |                                                           |
+| `Other`        |                                            | `Notification` that is not a permission prompt  |                                 |                                                           |
 
-Each event also has the session id, the transcript path, the working directory
-and `subagent` (true for an event of a subagent in the session of its parent;
-such an event does not change the status).
+Each event also has `name` (the harness's own event, for the sync and the
+log), the session, the working directory, `subagent` (true for an event of a
+subagent in the session of its parent; such an event does not change the
+status), `known` (false if the plugin does not know which session the process
+writes: then the core writes no status and shows no status notice), and
+`process` (the pid and start time of the harness process, if the plugin knows
+it). A SessionStart can also have `launch`, the links of a launch that started
+the session.
 
-The core does the work for each event, as `hooks.py` does today: the status
-write, the sync and the checkpoint, the brief and the notices at
-`SessionStart`, the block of a prompt at `TurnStart`, the start of the
-launcher, and the heartbeat. One state machine in `status.py` replaces
-`transition` and `agy_transition`. It gives the same writes for the same
-events, and the tests of the two machines of today run against it.
+A permission prompt of Claude Code has no end event: the tool runs after the
+answer. Thus each `PostToolUse` of Claude Code is an `AskEnd`, and the state
+machine acts on it only after an ask.
+
+The core does the work for each event in `hook_core.py`, as `hooks.py` did:
+the status write, the sync and the checkpoint, the launch links, the project
+of the process, the brief and the notices at `SessionStart`, the block of a
+prompt at `TurnStart`, and the start of the sweep and of the launcher. The
+heartbeat stays in the sync of the hook (`driver.heartbeat`). `Notices` only
+gives the pending notices, and `Other` only starts a checkpoint. One state
+machine in `status.py` (`transition`) replaces `transition` and
+`agy_transition`. It gives the same writes for the same events, and the tests
+of the two machines of today run against it, through the translations of each
+plugin.
 
 `by_user` is false for a prompt that is a message, a task notification or a
-wake. The plugin decides it from the payload. The core also sets it to false
-for a prompt that starts with the wake prefix of the wake spec, so that each
-plugin gets this case with no work.
-
-A plugin can also give `extra(event, payload) -> Reply | None` for work that
-the vocabulary does not have, for example the notice flag of agy at
-`PreInvocation`. The core calls it after the events.
+wake. The plugin decides it from the payload. The core will also set it to
+false for a prompt that starts with the wake prefix of the wake spec, so that
+each plugin gets this case with no work (see "Interface version 2").
 
 ## The current session
 
@@ -416,9 +460,11 @@ The `integration` part gives:
 - `vocabulary`: the words of the brief and of the skills for this harness. The
   core has one text of the brief and of each skill, with fields: `ask_tool`
   (`AskUserQuestion`, `ask_question`, `request_user_input`), `skill_verb`
-  (`Load`, `Read`, …), `wait_hint` (how the agent waits for a local event),
-  `session_var`, and optional extra lines (for example the `BypassSandbox`
-  line of agy).
+  (`load`, `read`, …), `local_events` (where a local event comes from, for the
+  wait hint: "this process (a cron, a Monitor, a background task)"), and
+  optional extra lines (`brief_lines`, for example the `BypassSandbox` line of
+  agy). In version 2 it is an attribute of the `Harness` object (see
+  "Interface version 2").
 
 A kit installs a plugin directory: it copies the files to the state directory,
 writes `hooks/cli-path`, and gives a version from the client version and a
