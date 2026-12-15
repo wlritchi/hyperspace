@@ -18,8 +18,8 @@ from pathlib import Path
 
 from hyperspace_client.api import NotFound
 from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
-from hyperspace_client.harness_api import Candidate, LocalSession, Selection
-from hyperspace_client.launch_common import SELF_ONLY_ENV, RunResult, child_env
+from hyperspace_client.harness_api import Candidate, LocalSession, Selection, child_env
+from hyperspace_client.launch_common import SELF_ONLY_ENV, RunResult
 from hyperspace_client.sync import Context
 
 log = logging.getLogger(__name__)

@@ -35,7 +35,7 @@ from hyperspace_client import attach, projects
 from hyperspace_client.api import ApiError, NotFound
 from hyperspace_client.builtin.claude_code.adapter import ClaudeCode, Job
 from hyperspace_client.builtin.claude_code.status import end_continued
-from hyperspace_client.harness_api import LocalRun
+from hyperspace_client.harness_api import LocalRun, child_env
 from hyperspace_client.launch_common import (
     EMPTY_JOB_AGE,
     FOREIGN_LAUNCH,
@@ -49,7 +49,6 @@ from hyperspace_client.launch_common import (
     Detach,
     DirectLaunch,
     RunResult,
-    child_env,
     detach,
     installed_version,
     needs_process,

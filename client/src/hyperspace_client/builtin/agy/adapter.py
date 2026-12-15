@@ -30,6 +30,7 @@ from hyperspace_client.harness_api import (
     aside_path,
     decode_segment,
     encode_segment,
+    holders,
 )
 from hyperspace_protocol import MAX_STATUS_EXCERPT
 
@@ -92,26 +93,6 @@ _USER_SOURCE = "USER_EXPLICIT"
 ASK_TOOL = "ask_question"
 # The excerpt and the check of a turn start read only the end of the log.
 _TAIL_WINDOW = 256 * 1024
-
-# A line of /proc/locks for a held lock:
-# "34: FLOCK  ADVISORY  WRITE 280489 00:26:35226332 0 EOF". A blocked request
-# has "->" after the number, and is not a held lock.
-_LOCK_LINE = re.compile(
-    r"^\d+:\s+FLOCK\s+\S+\s+\S+\s+(\d+)\s+[0-9a-f]+:[0-9a-f]+:(\d+)\s"
-)
-
-
-def parse_locks(text: str) -> dict[int, set[int]]:
-    """The pids that hold a `flock`, by inode. A lock does not give the
-    device of the stat of its file: on btrfs, `/proc/locks` gives the device
-    of the file system and `stat` the device of the subvolume. Thus only the
-    inode identifies a file."""
-    out: dict[int, set[int]] = {}
-    for line in text.splitlines():
-        found = _LOCK_LINE.match(line)
-        if found is not None:
-            out.setdefault(int(found.group(2)), set()).add(int(found.group(1)))
-    return out
 
 
 def default_state_dir() -> Path:
@@ -269,25 +250,10 @@ class Agy:
     def holders(self) -> dict[int, set[str]]:
         """The conversations whose presence lock each pid holds."""
         try:
-            locks = parse_locks(self.locks.read_text())
+            return holders(self.presence_dir, locks=self.locks)
         except OSError as exc:
             log.warning("agy: %s: %s", self.locks, exc)
             return {}
-        held: dict[int, set[str]] = {}
-        try:
-            entries = list(os.scandir(self.presence_dir))
-        except OSError:
-            return held
-        for entry in entries:
-            if not entry.name.endswith(".lock"):
-                continue
-            try:
-                inode = entry.inode()
-            except OSError:
-                continue
-            for pid in locks.get(inode, ()):
-                held.setdefault(pid, set()).add(entry.name.removesuffix(".lock"))
-        return held
 
     def is_running(self, session_id: str) -> bool:
         """True if a process on this host has the conversation open."""

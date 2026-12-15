@@ -31,8 +31,8 @@ import httpx
 
 from hyperspace_client import projects, typeahead
 from hyperspace_client.api import ApiError
-from hyperspace_client.harness_api import LocalRun, Restorer
-from hyperspace_client.launch_common import DirectLaunch, process_start
+from hyperspace_client.harness_api import LocalRun, Restorer, process_start
+from hyperspace_client.launch_common import DirectLaunch
 from hyperspace_client.reach import Remote, Way, argv, new_argv, pin, workspace_ok
 from hyperspace_client.state import State
 from hyperspace_client.status import printable

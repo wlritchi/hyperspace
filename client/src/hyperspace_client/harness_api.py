@@ -24,12 +24,41 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import quote, unquote
 
+from hyperspace_client.kits.locks import holders, parse_locks
+from hyperspace_client.kits.process import child_env, process_start, started_at
+from hyperspace_client.kits.tmux import (
+    SOCKET,
+    SOCKET_ENV,
+    TMUX_CONF,
+    Pane,
+    Tmux,
+    TmuxError,
+    tmux_config,
+)
+
 if TYPE_CHECKING:
     from hyperspace_client.config import Config
     from hyperspace_client.launch_common import Detach, DirectLaunch
     from hyperspace_client.state import State
     from hyperspace_client.sync import Context
     from hyperspace_protocol import LaunchRequest
+
+# The kits that this module re-exports (see "Drivers" in the harness plugins
+# spec).
+__all__ = [
+    "SOCKET",
+    "SOCKET_ENV",
+    "TMUX_CONF",
+    "Pane",
+    "Tmux",
+    "TmuxError",
+    "child_env",
+    "holders",
+    "parse_locks",
+    "process_start",
+    "started_at",
+    "tmux_config",
+]
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.

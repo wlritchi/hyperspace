@@ -30,13 +30,12 @@ from hyperspace_client.builtin.agy.driver import (
     AgyDriver,
     Live,
     Settled,
-    Tmux,
     session_name,
-    tmux_config,
     trust_reason,
 )
 from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
 from hyperspace_client.drivers import Group, Slot
+from hyperspace_client.harness_api import Tmux, tmux_config
 from hyperspace_client.launch_common import EMPTY_JOB_AGE, RESUME_WAKE, host_lock
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, register_host

@@ -13,7 +13,6 @@ import logging
 import os
 import secrets
 import shutil
-import subprocess
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -28,7 +27,14 @@ from hyperspace_client.api import ApiError
 from hyperspace_client.builtin.agy import install as agy_install
 from hyperspace_client.builtin.agy import turns as agy_turns
 from hyperspace_client.builtin.agy.adapter import HARNESS, Agy
-from hyperspace_client.harness_api import LocalSession
+from hyperspace_client.harness_api import (
+    LocalSession,
+    Pane,
+    Tmux,
+    TmuxError,
+    process_start,
+    started_at,
+)
 from hyperspace_client.launch_common import (
     EMPTY_JOB_AGE,
     FOREIGN_LAUNCH,
@@ -39,10 +45,8 @@ from hyperspace_client.launch_common import (
     RESTORE_RETRY_MAX,
     RESUME_WINDOW,
     DirectLaunch,
-    child_env,
     installed_version,
     needs_process,
-    process_start,
     queued_reopen,
     save_launch_links,
     source_id,
@@ -63,13 +67,9 @@ from hyperspace_protocol import (
 
 log = logging.getLogger("hyperspace")
 
-SOCKET = "hyperspace"
-# Another socket name, for tests.
-SOCKET_ENV = "HYPERSPACE_TMUX_SOCKET"
-# The settings of the driver's tmux server when the user has no
-# `$XDG_CONFIG_HOME/hyperspace/tmux.conf`. Ctrl+Z goes back to the attach
-# list, as from `claude attach` (A-2 in the attach spec).
-TMUX_CONF = "bind -n C-z detach-client\nset -g status off\n"
+# Variables of a Claude Code session that the tmux server and agy must not
+# get, if the client runs in one.
+NOT_INHERITED = ("CLAUDE_CODE_MESSAGING_SOCKET",)
 # Read by the subspace agy plugin: with it, the plugin can use its tmux
 # fallback to deliver a message to the agy pane.
 NUDGE_ENV = "SUBSPACE_AGY_TMUX_NUDGE"
@@ -79,7 +79,6 @@ START_TIMEOUT = 120.0
 # for the trust prompt this long.
 TRUST_SETTLE = 3.0
 _POLL = 0.5
-_TMUX_TIMEOUT = 10.0
 # The text of agy 1.5.22's trust prompt (G-7).
 TRUST_PROMPT = "Do you trust the contents of this project?"
 # The prefix of the tmux session of a managed agy process, with the id of the
@@ -89,9 +88,6 @@ AGY_PREFIX = "agy-"
 # log: a new session from `attach --new`, or a process after `/clear` (see the
 # attach new harness spec and the agy clear spec).
 NEW_PREFIX = "new-"
-# Variables of the client's terminal or Claude Code session that the tmux
-# server and agy must not get, in addition to the session variables of the harnesses.
-_NOT_INHERITED = ("TMUX", "TMUX_PANE", "CLAUDE_CODE_MESSAGING_SOCKET")
 # The lines of the pane that a failure logs.
 _LOG_LINES = 5
 # The default idle time before the TUI of a `ready` session stops. The cache
@@ -114,24 +110,6 @@ def unavailable(
     return None
 
 
-def tmux_config(config_home: Path, state_dir: Path) -> Path:
-    """The configuration of the driver's tmux server: the user's file, else
-    a file with the driver's settings. Never `~/.tmux.conf`, whose plugins
-    can restore or save sessions (G-10)."""
-    own = config_home / "tmux.conf"
-    if own.is_file():
-        return own
-    path = state_dir / "tmux.conf"
-    try:
-        if path.read_text() == TMUX_CONF:
-            return path
-    except OSError:
-        pass
-    state_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(TMUX_CONF)
-    return path
-
-
 @dataclass(frozen=True)
 class Live:
     """A process that holds the presence lock of a conversation."""
@@ -144,129 +122,8 @@ class Live:
     tmux_session: str | None = None
 
 
-class TmuxError(Exception):
-    pass
-
-
-@dataclass(frozen=True)
-class Pane:
-    """The first pane of a tmux session: its pid, the creation time of the
-    session (epoch seconds), whether a client is attached to the session, and
-    the start directory of the session."""
-
-    pid: int
-    created: float
-    attached: bool
-    path: str
-
-
-@dataclass
-class Tmux:
-    """The driver's tmux server. Each command runs with the launcher's child
-    environment, so that a server that the command starts keeps no variable
-    of a session, and with no `TMUX`, so that it works in the user's tmux."""
-
-    config: Path
-    socket: str = SOCKET
-    binary: str = "tmux"
-
-    def _base(self) -> list[str]:
-        return [self.binary, "-L", self.socket, "-f", str(self.config)]
-
-    @staticmethod
-    def _env() -> dict[str, str]:
-        env = child_env()
-        for name in _NOT_INHERITED:
-            env.pop(name, None)
-        return env
-
-    def _run(self, args: list[str]) -> subprocess.CompletedProcess[str]:
-        try:
-            return subprocess.run(
-                [*self._base(), *args],
-                check=False,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=_TMUX_TIMEOUT,
-                env=self._env(),
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise TmuxError(f"tmux {args[0]}: {exc}") from None
-
-    def sessions(self) -> dict[str, int]:
-        """The pane pid of each session. A server that does not run has no
-        sessions."""
-        return {name: pane.pid for name, pane in self.panes().items()}
-
-    def panes(self) -> dict[str, Pane]:
-        """The pane of each session."""
-        fields = ("session_name", "pane_pid", "session_created", "session_attached")
-        form = "\t".join(f"#{{{f}}}" for f in (*fields, "session_path"))
-        done = self._run(["list-panes", "-a", "-F", form])
-        out: dict[str, Pane] = {}
-        if done.returncode != 0:
-            return out
-        for line in done.stdout.splitlines():
-            name, pid, created, attached, path = (line.split("\t", 4) + [""] * 5)[:5]
-            if name and pid.isdigit() and created.isdigit():
-                pane = Pane(int(pid), float(created), attached not in ("", "0"), path)
-                out.setdefault(name, pane)
-        return out
-
-    def new(self, name: str, cwd: str, env: Mapping[str, str], argv: list[str]) -> None:
-        """Start a session whose pane runs `argv` with no shell, so that the
-        pane pid is the pid of the command (G-5). The server keeps the
-        environment of the client that started it, so the variables of this
-        command go with `-e`."""
-        args = ["new-session", "-d", "-s", name, "-c", cwd]
-        for key, value in env.items():
-            args += ["-e", f"{key}={value}"]
-        done = self._run([*args, "--", *argv])
-        if done.returncode != 0:
-            raise TmuxError(
-                f"tmux new-session: {done.stderr.strip() or done.returncode}"
-            )
-
-    def rename(self, old: str, new: str) -> bool:
-        return self._run(["rename-session", "-t", f"={old}", new]).returncode == 0
-
-    def kill(self, name: str) -> None:
-        self._run(["kill-session", "-t", f"={name}"])
-
-    def clients(self) -> set[str]:
-        """The sessions that a tmux client is attached to."""
-        done = self._run(["list-clients", "-F", "#{session_name}"])
-        if done.returncode != 0:
-            # A server that does not run has no clients.
-            return set()
-        return {line for line in done.stdout.splitlines() if line}
-
-    def capture(self, name: str) -> str:
-        done = self._run(["capture-pane", "-p", "-t", f"={name}:"])
-        return done.stdout if done.returncode == 0 else ""
-
-    def attach_argv(self, name: str) -> list[str]:
-        """The command that attaches this terminal to a session. `env -u`
-        removes `TMUX`, so that tmux attaches also inside the user's tmux."""
-        return ["env", "-u", "TMUX", *self._base(), "attach-session", "-t", f"={name}"]
-
-
 def session_name(sid: str) -> str:
     return AGY_PREFIX + sid
-
-
-def started_at(pid: int) -> float | None:
-    """The start time of a process, in seconds since the epoch: field 22 of
-    /proc/<pid>/stat is in clock ticks after the boot time of /proc/stat."""
-    ticks = process_start(pid)
-    try:
-        for line in Path("/proc/stat").read_text().splitlines():
-            if line.startswith("btime "):
-                return int(line.split()[1]) + int(ticks) / os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
 
 
 def _last_lines(text: str) -> str:

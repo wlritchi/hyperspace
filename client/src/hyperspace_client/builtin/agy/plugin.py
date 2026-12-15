@@ -12,11 +12,15 @@ from hyperspace_client.builtin.agy.adapter import HARNESS as NAME
 from hyperspace_client.builtin.agy.adapter import LOG, SESSION_ENV, Agy
 from hyperspace_client.harness_api import (
     API_VERSION,
+    SOCKET,
+    SOCKET_ENV,
     Current,
     DriverOptions,
     Harness,
     HarnessContext,
+    Tmux,
     Vocabulary,
+    tmux_config,
 )
 from hyperspace_client.sync import Context
 
@@ -78,9 +82,10 @@ class Driver:
 
     def make(self, ctx: Context, options: DriverOptions) -> driver.AgyDriver:
         cfg = self.cfg
-        tmux = driver.Tmux(
-            driver.tmux_config(config_mod.config_dir(), cfg.state_dir),
-            os.environ.get(driver.SOCKET_ENV) or driver.SOCKET,
+        tmux = Tmux(
+            tmux_config(config_mod.config_dir(), cfg.state_dir),
+            os.environ.get(SOCKET_ENV) or SOCKET,
+            drop=driver.NOT_INHERITED,
         )
         extra: dict[str, Any] = {}
         if options.max_sessions is not None:

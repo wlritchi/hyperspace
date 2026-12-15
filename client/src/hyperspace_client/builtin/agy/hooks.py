@@ -44,8 +44,8 @@ from hyperspace_client.harness_api import (
     HookKit,
     LocalSession,
     Reply,
+    process_start,
 )
-from hyperspace_client.launch_common import process_start
 from hyperspace_client.state import State
 
 if TYPE_CHECKING:

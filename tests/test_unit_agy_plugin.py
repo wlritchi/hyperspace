@@ -18,12 +18,12 @@ from hyperspace_client.builtin.agy import hooks as agy_hooks
 from hyperspace_client.builtin.agy import install as agy_install
 from hyperspace_client.builtin.agy import turns as agy_turns
 from hyperspace_client.builtin.agy.adapter import LOG, Agy
-from hyperspace_client.builtin.agy.driver import AgyDriver, Live, Tmux, TmuxError
+from hyperspace_client.builtin.agy.driver import AgyDriver, Live
 from hyperspace_client.builtin.agy.plugin import VOCABULARY as AGY_VOCABULARY
 from hyperspace_client.builtin.agy.status import agy_transition
 from hyperspace_client.config import Config, load
+from hyperspace_client.harness_api import Tmux, TmuxError, process_start
 from hyperspace_client.hook_core import session_brief
-from hyperspace_client.launch_common import process_start
 from hyperspace_client.state import State
 from hyperspace_client.status import Known
 from hyperspace_client.sync import Context

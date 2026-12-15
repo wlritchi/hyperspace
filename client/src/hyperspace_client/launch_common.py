@@ -19,14 +19,13 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
 
-from hyperspace_client import registry
 from hyperspace_client.api import ApiError
 from hyperspace_client.reach import Way
 from hyperspace_client.state import State
@@ -494,23 +493,6 @@ class RunResult:
     output: str
 
 
-def child_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    """The environment for a harness process that this client starts."""
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k
-        not in (
-            *registry.session_vars(),
-            "HYPERSPACE_LAUNCH",
-            "HYPERSPACE_LAUNCH_PARENT",
-            "HYPERSPACE_LAUNCH_ORIGIN",
-        )
-    }
-    env.update(extra or {})
-    return env
-
-
 def without_option(args: list[str], option: str) -> list[str]:
     """`args` without `<option> <value>` and `<option>=<value>`."""
     out: list[str] = []
@@ -523,14 +505,3 @@ def without_option(args: list[str], option: str) -> list[str]:
         elif not arg.startswith(f"{option}="):
             out.append(arg)
     return out
-
-
-def process_start(pid: int) -> str:
-    """The start time of a process (field 22 of /proc/<pid>/stat), so that
-    a reused pid is not the same process. "" if it cannot be read, for
-    example off Linux."""
-    try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
-        return stat[stat.rfind(")") + 2 :].split()[19]
-    except (OSError, IndexError):
-        return ""

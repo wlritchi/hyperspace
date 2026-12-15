@@ -27,7 +27,7 @@ import httpx
 import pytest
 
 from _hs import FakeClaude, Server, make_server, prompt, text_reply
-from hyperspace_client import launch_common
+from hyperspace_client import harness_api, launch_common
 from hyperspace_client.api import Api, ApiError
 from hyperspace_client.builtin.claude_code import adapter as claude_code_mod
 from hyperspace_client.builtin.claude_code import launcher as launcher_mod
@@ -4036,9 +4036,9 @@ def test_launch_marker_child_environment(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("HYPERSPACE_LAUNCH", "l_one")
     monkeypatch.setenv("HYPERSPACE_LAUNCH_PARENT", "parent")
     monkeypatch.setenv("HYPERSPACE_LAUNCH_ORIGIN", "origin")
-    assert "HYPERSPACE_LAUNCH" not in launch_common.child_env()
-    assert "HYPERSPACE_LAUNCH_PARENT" not in launch_common.child_env()
-    assert "HYPERSPACE_LAUNCH_ORIGIN" not in launch_common.child_env()
+    assert "HYPERSPACE_LAUNCH" not in harness_api.child_env()
+    assert "HYPERSPACE_LAUNCH_PARENT" not in harness_api.child_env()
+    assert "HYPERSPACE_LAUNCH_ORIGIN" not in harness_api.child_env()
     assert (
         ClaudeCode.launch_marker(
             "startup",
