@@ -375,13 +375,13 @@ class Ticker:
                 api.fail_launch(d.harness, lid, "launch prompt is empty")
                 continue
             started = d.launch(item, workspace, lid)
-            if started.session is not None:
+            if started.ran:
                 running += 1
+            if started.session is not None:
                 self.link(started.session, lid, item)
             elif started.reason is not None:
                 api.fail_launch(d.harness, lid, started.reason)
             else:
-                running += 1
                 log.error("launch %s: no session reported; do not retry", lid)
         return self._launch_capped
 

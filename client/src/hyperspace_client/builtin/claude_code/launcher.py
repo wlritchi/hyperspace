@@ -724,7 +724,7 @@ class Launcher:
                 {},
             )
         except OSError as exc:
-            return Started(reason=str(exc).splitlines()[0])
+            return Started(reason=str(exc).splitlines()[0], ran=False)
         job = launch_job_id(result.output)
         sid = launch_session(self.adapter.config_dir, job, workspace) if job else None
         if sid:

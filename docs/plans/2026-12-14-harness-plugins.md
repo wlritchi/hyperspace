@@ -169,6 +169,12 @@ What phase 3 did, in addition to the steps above:
   check, and every other launcher checks each driver with `unavailable()`.
   This is the behavior of phase 2 as one rule. `attach` uses the same rule.
   All launchers take their host locks before they connect to the server.
+- The user selected two more rules on 2026-12-14. `attach` makes the driver of
+  each harness with the same options, so `attach --new` for agy now respects
+  `launches = false` and the process cap of the host, as for Claude Code. A
+  failed start counts toward the process cap for the rest of the tick if the
+  program of the harness ran (`Started.ran`), as for Claude Code before; a
+  failed agy start now counts too.
 - `drivers.py` has `Ticker` (the core tick of one driver) and `Group` (the
   loop of a launcher with its locks, availability checks, takeover, idle exit
   and upgrade restart). `Launcher` and `AgyDriver` keep their earlier entry

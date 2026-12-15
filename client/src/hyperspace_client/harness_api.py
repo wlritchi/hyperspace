@@ -642,6 +642,10 @@ class Started:
     reason: str | None = None
     # The driver's name of the new process.
     handle: str | None = None
+    # False if the program of the harness did not run, for example because
+    # it is not on the PATH. A failed start that ran counts toward the
+    # process cap for the rest of the tick.
+    ran: bool = True
 
 
 @dataclass(frozen=True)

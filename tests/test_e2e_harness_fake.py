@@ -25,7 +25,7 @@ from harness_fake import HARNESS, NAME, PROGRAM, FakeDriver, FakeFiles
 from hyperspace_client import attach, cli, hook_core, registry
 from hyperspace_client.config import Config, harness_context
 from hyperspace_client.drivers import Ticker
-from hyperspace_client.harness_api import DriverOptions, require
+from hyperspace_client.harness_api import DriverOptions, Started, require
 from hyperspace_client.launch_common import RESUME_WAKE
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
@@ -356,3 +356,27 @@ def test_the_current_session(laptop: Host) -> None:
     harness, current = found
     assert (harness.name, current.session_id) == (NAME, sid)
     assert cli.harness_of(laptop.ctx.api, sid) == NAME
+
+
+@pytest.mark.parametrize("ran", [True, False])
+def test_a_failed_start_counts_toward_the_cap_if_it_ran(
+    laptop: Host, monkeypatch: pytest.MonkeyPatch, ran: bool
+) -> None:
+    tried: list[str] = []
+
+    def fail(item: Any, workspace: str, launch_id: str | None) -> Started:
+        tried.append(str(launch_id))
+        return Started(reason="it failed", ran=ran)
+
+    monkeypatch.setattr(laptop.driver, "launch", fail)
+    laptop.driver.max_sessions = 1
+    lids = [
+        laptop.ctx.api.launch(
+            NAME, {"host": "laptop", "prompt": "hi", "workspace": laptop.workspace}
+        )["launch"]
+        for _ in range(2)
+    ]
+    held = laptop.ticker.launch_pending()
+    assert tried == (lids[:1] if ran else lids)
+    assert held is ran
+    assert laptop.ctx.api.get_launch(NAME, lids[0])["reason"] == "it failed"
