@@ -406,6 +406,48 @@ CLI), with no Hyperspace plugin in the homes:
 8. A lost lease: `hyperspace restore <P> --steal` on the second host. The
    first host keeps its copy of P while F is there, and gives a notice.
 
+### Phase 6, edge cases of the restore
+
+Two open questions of phase 6, with the rules that the user selected on
+2026-12-15 (see "Restorer" in the spec and "Changes to the restorer"):
+
+1. The index row. After the restore, the Codex plugin makes the index row of
+   the thread name the restored main log, and marks the thread not archived
+   (X-33). A restore with `--force` moves each different local copy aside with
+   `move_aside` of the adapter, so that all rollouts of an archived copy go
+   aside (X-34).
+2. `bases` at the restore. The core merges `session_metadata` into the local
+   metadata of a restored session, as a sync does. The interface does not
+   change: it stays version 6.
+
+What the work did:
+
+- One `test` commit: the fake daemon finds a thread by its index row, else by
+  the newest rollout name, and adds the row, as Codex does (X-30, X-33).
+- Three `fix` commits: the index row (Codex plugin), the move aside of a
+  different copy (core), and the metadata at the restore (core). No expected
+  value of an existing test changed.
+- `tests/test_unit_codex_restore.py` has unit tests of the index write.
+  `tests/test_e2e_codex_driver.py` has a teleport back after a revert on the
+  other host, a forced restore of an archived copy, and a teleport of a base
+  that a restored fork reads before its first sync.
+
+Manual checks with the real Codex CLI, as for phase 6. A probe on 2026-12-15
+did checks 9 and 10:
+
+9. A thread with two turns (two words) on the first host, a teleport to the
+   second host, a revert of the second turn there, and a teleport back. Before
+   the restore, the index row of the first host names the old rollout. With
+   that row, `thread/read` gives both turns; after the restore, the row names
+   the rollout of the revert, and `thread/read` gives one turn. A wake gives
+   only the first word, and the state stays `normal`.
+10. A thread with a revert, archived with RPC `thread/archive`: its two
+    rollouts are in `archived_sessions/`, and its row has `archived = 1`. The
+    restore with no `--force` is refused. With `--force`, both archived
+    rollouts go aside, the row names the rollout of the revert in `sessions/`
+    with `archived = 0`, `thread/list` shows the thread, and a wake gives the
+    word of the first turn.
+
 ## Phase 7: the release of the Codex plugin
 
 1. The client extra `codex`, with the source `../harnesses/codex`.

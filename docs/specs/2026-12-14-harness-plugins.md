@@ -226,6 +226,18 @@ them.
   version 4 and a rollout id of UUID version 5. A rollout copied to a
   different Codex home with its base resumes with the history of the base
   (probe).
+- **X-33.** For a paginated thread, the index row is authoritative: Codex
+  loads the rollout that the row names (`rollout_path`), also if a newer
+  rollout of the thread is next to it, and it does not load the thread if that
+  file is missing. It uses the file names (X-30) only if the thread has no
+  row. A revert and an unarchive change the row with
+  `UPDATE threads SET rollout_path = ? WHERE id = ? AND rollout_path = ?`, and
+  the unarchive also sets `archived = 0` and `archived_at = NULL` (probe,
+  source).
+- **X-34.** RPC `thread/archive {threadId}` moves each rollout of the thread
+  to `archived_sessions/<file name>`, with no directory of the date, and sets
+  `archived = 1` and `archived_at` in the index. `thread/list` with
+  `archived: false` does not show such a thread (probe).
 
 ## Terms
 
@@ -418,6 +430,15 @@ for each command.
   after the files are in place and the lease is held, for example a change of
   the directory of a Codex thread (X-13). Default: nothing. If it fails, the
   restore stays done, and the client logs a warning.
+- The local metadata of a restored session is the metadata that a sync makes:
+  `update_metadata` of the main log, and `session_metadata`. Thus `depends_on`
+  of the local copy is correct before its first sync. Claude Code gives no
+  `session_metadata`. For agy, its title, links and version are in the local
+  record at the restore, not at the first sync. The user selected this on
+  2026-12-15.
+- A restore with `--force` moves each different local copy aside with
+  `move_aside` of the adapter, not only its main log. For Claude Code this is
+  the same rename, and agy has no such copy.
 - `fork_path(rel_path, fork) -> str`. The session file path of a file in the
   fork, because the name of a Codex rollout has the thread id (X-1).
   `fork_log` gets the same `Fork`.
@@ -713,9 +734,10 @@ The plugin is released with the client. It has no tag stream of its own:
   activity count is the number of `response_item` and `event_msg` records.
 - Metadata: the working directory from `session_meta`, the Codex version, the
   model from `turn_context`, and the title from the index: `name` if it is
-  set, else `title` (X-5). The plugin reads the index read-only, and it skips
-  the title if the schema is not known. With no index row, the title is the
-  first prompt of the rollout.
+  set, else `title` (X-5). The plugin reads the index, and it skips the title
+  if the schema is not known. The plugin writes only the row of a restored
+  thread (see "Restorer"). With no index row, the title is the first prompt of
+  the rollout.
 - `links.parent` in the metadata of a subagent thread is its parent thread
   (X-1, X-21). `links.forked_from` of a fork is `forked_from_id`.
 - The metadata `bases` lists the other threads whose rollouts the rollouts of
@@ -731,16 +753,30 @@ The adapter of the plugin is also its restorer, because the sync moves a copy
 aside after a lost lease.
 
 - The restore writes each log to `$CODEX_HOME/sessions/<date>/<file name>`,
-  with the date from the file name. It does not write the index. Codex finds
-  the file by its name (X-6, X-30). If a compressed copy of a log is there and
-  the plain file is not (X-2), the restore removes the compressed copy after
-  the lease request succeeds if the backup starts with its bytes. Else it
-  refuses, and with `--force` it moves the compressed copy aside.
+  with the date from the file name. Codex finds the file by its name if the
+  thread has no index row (X-6, X-30). If a compressed copy of a log is there
+  and the plain file is not (X-2), the restore removes the compressed copy
+  after the lease request succeeds if the backup starts with its bytes. Else
+  it refuses, and with `--force` it moves the compressed copy aside.
 - `find_transcripts` gives the main log by its plain name, also if only the
   compressed copy exists, because the restore writes the plain file there.
 - `is_running`: a process holds the writer lock of the thread (X-11).
-- `after_restore`: if the workspace differs from the `cwd` of the thread in
-  its main log, the plugin starts the daemon and calls RPC
+- A local copy of the thread in a different place, for example in
+  `archived_sessions/` (X-34), makes the restore refuse, as for Claude Code.
+  With `--force`, the core moves the copy aside with `move_aside`, so that all
+  its rollouts go aside, and the restore writes the thread to `sessions/`. The
+  user selected this on 2026-12-15.
+- `after_restore` first makes the index row of the thread, if it has one, name
+  the restored main log, and marks the thread not archived, with the
+  conditional UPDATE of X-33. The restored main log is the newest local
+  rollout, because the restore moved each other local copy aside. Without
+  this, a host that had the thread before a teleport resumes the old rollout:
+  for example after a revert on the other host, Codex resumes the history
+  before the revert. The user selected this on 2026-12-15, in place of a
+  refusal or a delete of the row. If the schema of the index is not known or
+  the write fails, the restore stays done, with a warning.
+- `after_restore` then: if the workspace differs from the `cwd` of the thread
+  in its main log, the plugin starts the daemon and calls RPC
   `thread/resume {threadId, cwd}` (X-13). Codex writes the new directory at
   once (X-31), so the session picker and `codex resume <id>` in the workspace
   find the thread. The daemon then has the thread loaded until it unloads it
@@ -953,11 +989,8 @@ until phase 4.
 - Does a launch in a directory that Codex does not trust run its turn, or does
   it wait for an approval that no client sees? The probes used a trusted
   directory.
-- A restore writes to `sessions/`. If the index of the host has a row for the
-  thread whose file is somewhere else, for example in `archived_sessions/`,
-  Codex does not find the thread (X-30). The restore does not change the
-  index. A restore with `--force` moves aside only the main log of a copy in a
-  different place, not its other rollouts.
-- The metadata of a thread gets `bases` at its first sync after a restore, not
-  at the restore. Until then, a teleport of a base does not see that thread as
-  a dependent.
+- A local copy of an older main log at its own place, for example a copy that
+  a lost lease kept for a dependent (see "Changes to the adapter"), is a copy
+  in a different place for the core: the index names the older rollout, and
+  `find_transcripts` gives it. The restore then needs `--force`, and its
+  message names "another project directory".
