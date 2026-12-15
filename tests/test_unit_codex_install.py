@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -363,7 +364,33 @@ def test_socket_client(daemon: tuple[Path, list[dict[str, Any]]]) -> None:
         "threadId": "t1",
         "input": [{"type": "text", "text": "hello"}],
     }
-    assert seen[4]["params"] == {"threadId": "t1", "cwd": "/w"}
+    assert seen[4]["params"] == {"threadId": "t1", "cwd": "/w", "excludeTurns": True}
+    # A name that does not set the originator of the daemon's threads.
+    assert seen[0]["params"]["clientInfo"]["name"] == "codex_app_server_daemon"
+
+
+def test_the_control_socket_can_be_a_symlink(short_dir: Path) -> None:
+    """Codex 0.177.4 makes the control socket a symlink to a socket in
+    `/tmp/codex-daemon-<uid>/`. The check follows it, and checks the
+    directory of the target too."""
+    home = short_dir / "h"
+    link = rpc.socket_path(home)
+    link.parent.mkdir(parents=True, mode=0o700)
+    run = short_dir / "run"
+    run.mkdir(mode=0o700)
+    target = run / "s"
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(str(target))
+        link.symlink_to(target)
+        assert rpc.check_owner(link) == target
+        run.chmod(0o777)
+        with pytest.raises(rpc.RpcError, match="other users can write"):
+            rpc.check_owner(link)
+        run.chmod(0o700)
+        target.unlink()
+        target.write_text("x")
+        with pytest.raises(rpc.RpcError, match="not a socket"):
+            rpc.check_owner(link)
 
 
 def test_the_socket_must_be_the_users_own(

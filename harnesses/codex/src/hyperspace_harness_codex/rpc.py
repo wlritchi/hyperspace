@@ -8,9 +8,10 @@ Two transports carry the same messages:
   plugins that are installed now.
 - `Socket`: the control socket of the daemon,
   `$CODEX_HOME/app-server-control/app-server-control.sock`, with one JSON
-  message in each frame of a WebSocket. Before it connects, the client
-  checks that the user owns the socket and its directory, and that other
-  users cannot write to them.
+  message in each frame of a WebSocket. That path is a symlink to a socket
+  in `/tmp/codex-daemon-<uid>/`. Before it connects, the client checks that
+  the user owns the socket, the symlink's directory and the socket's
+  directory, and that other users cannot write to them.
 
 Each connection starts with `initialize`. The server sends notifications
 between the replies; the client skips them.
@@ -32,6 +33,12 @@ from websockets.exceptions import WebSocketException
 from websockets.sync.client import ClientConnection, unix_connect
 
 CLIENT_NAME = "hyperspace"
+# The client name on the daemon socket. The daemon takes the originator of
+# all its threads (a header to the model provider, and a field of each
+# rollout) from the first client that is not in its list of non-originating
+# names. With this name from that list, Hyperspace does not change the
+# originator of the user's threads.
+DAEMON_CLIENT_NAME = "codex_app_server_daemon"
 SOCKET = Path("app-server-control") / "app-server-control.sock"
 # The longest wait for one reply.
 TIMEOUT = 30.0
@@ -53,7 +60,11 @@ class Client:
     """The requests of the plugin, over a transport."""
 
     def __init__(
-        self, transport: _Transport, version: str = "0", timeout: float = TIMEOUT
+        self,
+        transport: _Transport,
+        version: str = "0",
+        timeout: float = TIMEOUT,
+        name: str = CLIENT_NAME,
     ) -> None:
         self._transport = transport
         self.timeout = timeout
@@ -63,7 +74,7 @@ class Client:
                 "initialize",
                 {
                     "clientInfo": {
-                        "name": CLIENT_NAME,
+                        "name": name,
                         "title": "Hyperspace",
                         "version": version,
                     }
@@ -125,8 +136,14 @@ class Client:
         )
 
     def thread_resume(self, thread_id: str, cwd: str) -> dict[str, Any]:
-        """Load the thread, in the working directory `cwd` (X-13)."""
-        return self.request("thread/resume", {"threadId": thread_id, "cwd": cwd})
+        """Load the thread, in the working directory `cwd` (X-13). The reply
+        has no turns, which can be large."""
+        return self.request(
+            "thread/resume", {"threadId": thread_id, "cwd": cwd, "excludeTurns": True}
+        )
+
+    def thread_name_set(self, thread_id: str, name: str) -> dict[str, Any]:
+        return self.request("thread/name/set", {"threadId": thread_id, "name": name})
 
 
 def _dicts(value: object) -> list[dict[str, Any]]:
@@ -212,28 +229,41 @@ def stdio(codex: str, env: Mapping[str, str], version: str = "0") -> Client:
 # --- Socket ------------------------------------------------------------------------
 
 
-def check_owner(path: Path) -> None:
-    """Raise RpcError unless this user owns `path` and its directory, and
-    other users cannot write to them."""
-    for item in (path.parent, path):
-        try:
-            st = os.lstat(item)
-        except OSError as exc:
-            raise RpcError(f"{item}: {exc}") from None
-        if st.st_uid != os.getuid():
-            raise RpcError(f"{item}: another user owns it")
-        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            raise RpcError(f"{item}: other users can write to it")
-        if item is path and not stat.S_ISSOCK(st.st_mode):
-            raise RpcError(f"{item}: not a socket")
+def _check_item(item: Path) -> os.stat_result:
+    try:
+        st = os.lstat(item)
+    except OSError as exc:
+        raise RpcError(f"{item}: {exc}") from None
+    if st.st_uid != os.getuid():
+        raise RpcError(f"{item}: another user owns it")
+    # The mode of a symlink has no use.
+    if not stat.S_ISLNK(st.st_mode) and st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise RpcError(f"{item}: other users can write to it")
+    return st
+
+
+def check_owner(path: Path) -> Path:
+    """Return the socket of `path`: `path`, or the target of the symlink
+    `path`. Raise RpcError unless this user owns the socket, `path` and
+    their directories, and other users cannot write to them."""
+    _check_item(path.parent)
+    if stat.S_ISLNK(_check_item(path).st_mode):
+        target = Path(os.path.realpath(path))
+        _check_item(target.parent)
+    else:
+        target = path
+    if not stat.S_ISSOCK(_check_item(target).st_mode):
+        raise RpcError(f"{path}: not a socket")
+    return target
 
 
 class _Socket:
     def __init__(self, path: Path) -> None:
-        check_owner(path)
+        # Connect to the checked socket, not through the symlink again.
+        target = check_owner(path)
         try:
             self.ws: ClientConnection = unix_connect(
-                str(path), "ws://localhost/rpc", open_timeout=TIMEOUT, legacy=True
+                str(target), "ws://localhost/rpc", open_timeout=TIMEOUT, legacy=True
             )
         except (OSError, WebSocketException) as exc:
             raise RpcError(f"{path}: {exc}") from None
@@ -263,4 +293,4 @@ def socket_path(home: Path) -> Path:
 
 def connect(home: Path, version: str = "0") -> Client:
     """A client of the daemon of the Codex home `home`."""
-    return Client(_Socket(socket_path(home)), version)
+    return Client(_Socket(socket_path(home)), version, name=DAEMON_CLIENT_NAME)
