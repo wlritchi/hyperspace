@@ -194,6 +194,38 @@ them.
 - **X-27.** `codex queue --thread <id> --message <text> --resume` returns at
   once and exits 0, also when the resume fails (it prints a warning). With no
   daemon it uses a server in its own process (probe, source).
+- **X-28.** The `thread_id` of a `history_base` is a rollout id, not always a
+  thread id. The rollout id of a rollout is the id after the `_` in its file
+  name, else its thread id. Codex finds the base by that id in the file names
+  in `sessions/` and `archived_sessions/` (the first match), or by the index.
+  If the base is missing, the thread does not load ("missing source rollout").
+  Codex reads the base only up to `end_byte_offset`, also a compressed one,
+  and follows a chain of bases. Only `thread/fork` and `thread/revert` write a
+  `history_base`: a subagent and a compaction do not (probe, source).
+- **X-29.** A revert writes a new rollout with the same thread id, a new
+  rollout id, and only a `session_meta` whose `history_base` points into the
+  rollouts of the thread (or of its parent). The index then names the new
+  rollout. RPC `thread/revert {threadId, beforeTurnId}` needs a loaded thread.
+  A fork of a reverted thread points into the rollout of the revert. A file
+  name that does not end with `.jsonl` or `.jsonl.zst` is not a rollout for
+  Codex: Codex ignores it in each scan (probe, source).
+- **X-30.** With no index row, Codex finds a thread by the thread id in the
+  file names, and takes the newest: the latest time in the name, then the
+  larger rollout id. It adds the index row from the file when it finds it. An
+  index row whose file is missing makes the lookup fail for a paginated thread
+  (source).
+- **X-31.** RPC `thread/resume` with a different `cwd` writes the new settings
+  to the rollout and to the index at once, also with no turn: an `event_msg`
+  of the type `thread_settings_applied` with `thread_id` and
+  `thread_settings.cwd`. Codex ignores such an event of a different thread.
+  The TUI `codex resume <id>` takes the directory of the thread from the
+  index, else from the `session_meta`, and asks no question if it is the
+  current directory (probe, source).
+- **X-32.** A rollout copied with a new thread id in its file name and its
+  `session_meta` resumes as a thread of its own, also with a thread id of UUID
+  version 4 and a rollout id of UUID version 5. A rollout copied to a
+  different Codex home with its base resumes with the history of the base
+  (probe).
 
 ## Terms
 
@@ -646,8 +678,11 @@ tests do not install it: they put its `src/` on the path and register it with
   `rollouts/<file name without .zst>`. `read` decompresses a `.jsonl.zst`
   file. The bytes are equal to the plain file, so the log stays append-only
   (X-2).
-- After a revert the thread has two logs (X-3). `main_log` is the log that the
-  index gives in `rollout_path`, else the newest log.
+- After a revert the thread has two logs (X-3). The main log on this host is
+  the log that the index gives in `rollout_path`, else the newest log in the
+  order of Codex (X-30). `main_log(paths)` of the restorer gives the newest
+  path from the server, because Codex resumes that one on a host with no index
+  row.
 - The commit boundary is the end of the last line that ends with `\n`. The
   activity count is the number of `response_item` and `event_msg` records.
 - Metadata: the working directory from `session_meta`, the Codex version, the
@@ -657,24 +692,49 @@ tests do not install it: they put its `src/` on the path and register it with
   first prompt of the rollout.
 - `links.parent` in the metadata of a subagent thread is its parent thread
   (X-1, X-21). `links.forked_from` of a fork is `forked_from_id`.
-- The metadata of a fork gets `history_base: {thread_id}` (X-4), so that a
-  host with no copy knows the dependency before it downloads the files.
-  `depends_on` gives that thread (phase 6).
+- The metadata `bases` lists the other threads whose rollouts the rollouts of
+  the thread point into (X-4, X-28), so that a host with no copy knows the
+  dependencies before it downloads the files. The plugin finds the thread of
+  each base from the file names on this host, because a base can be a rollout
+  of a revert (X-29). `depends_on` gives `bases`.
 - `is_stub`: a log with only `session_meta` and no `response_item`.
 
 ### Restorer
 
+The adapter of the plugin is also its restorer, because the sync moves a copy
+aside after a lost lease.
+
 - The restore writes each log to `$CODEX_HOME/sessions/<date>/<file name>`,
   with the date from the file name. It does not write the index. Codex finds
-  the file by its name (X-6).
-- `after_restore`: if the workspace differs from the `cwd` of the thread, the
-  plugin calls RPC `thread/resume {threadId, cwd}` (X-13).
-- `fork_log`: a Hyperspace fork writes a new `session_meta` with the new id
-  and `forked_from_id`, and keeps the other records. If the source has
-  `history_base`, the fork keeps it, and `depends_on` brings the parent.
-- `move_aside` renames the logs of the thread with the surrendered suffix, so
-  that Codex does not find them. A thread that the daemon has loaded is
-  running: the plugin refuses the move until the thread unloads.
+  the file by its name (X-6, X-30). If a compressed copy of a log is there and
+  the plain file is not (X-2), the restore removes the compressed copy after
+  the lease request succeeds if the backup starts with its bytes. Else it
+  refuses, and with `--force` it moves the compressed copy aside.
+- `find_transcripts` gives the main log by its plain name, also if only the
+  compressed copy exists, because the restore writes the plain file there.
+- `is_running`: a process holds the writer lock of the thread (X-11).
+- `after_restore`: if the workspace differs from the `cwd` of the thread in
+  its main log, the plugin starts the daemon and calls RPC
+  `thread/resume {threadId, cwd}` (X-13). Codex writes the new directory at
+  once (X-31), so the session picker and `codex resume <id>` in the workspace
+  find the thread. The daemon then has the thread loaded until it unloads it
+  (X-12). If the RPC fails, the restore stays done.
+- `resume_argv`: `codex resume <args> <id>`, with `env CODEX_HOME=<home>` as
+  for attach. The client runs it in the workspace.
+- A Hyperspace fork renames each log with the new thread id (`fork_path`). A
+  log of a revert also gets a new rollout id, made from the new thread id and
+  the old rollout id, because Codex finds a base by its rollout id (X-28).
+  `fork_log` changes the same ids in the `session_meta` of each log, the
+  `history_base` included, and keeps all other bytes: the ids have the same
+  length, so each `end_byte_offset` stays correct. Only the main log gets
+  `forked_from_id`, because no other log points into it. The user selected
+  this on 2026-12-15. A `history_base` into a different thread stays, and
+  `fork_metadata` keeps `bases`, so that the restore of the fork brings that
+  thread.
+- `move_aside` renames each log of the thread and its compressed copy with the
+  surrendered suffix, so that Codex does not find them (X-29). A thread that a
+  process has loaded is running: the plugin refuses the move until the thread
+  unloads.
 - `restores_children` is false. A subagent thread is a session of its own.
 
 ### Hooks
@@ -868,3 +928,11 @@ until phase 4.
   directory.
 - A release workflow and a tag stream for `hyperspace-harness-codex`, until it
   ships in the client.
+- A restore writes to `sessions/`. If the index of the host has a row for the
+  thread whose file is somewhere else, for example in `archived_sessions/`,
+  Codex does not find the thread (X-30). The restore does not change the
+  index. A restore with `--force` moves aside only the main log of a copy in a
+  different place, not its other rollouts.
+- The metadata of a thread gets `bases` at its first sync after a restore, not
+  at the restore. Until then, a teleport of a base does not see that thread as
+  a dependent.

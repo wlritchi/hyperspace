@@ -340,8 +340,71 @@ stand-in for the CLI in the hooks:
 ## Phase 6: Codex restore, teleport and fork
 
 1. The restorer of the spec, with `after_restore` and `depends_on`.
-2. A probe: restore on a second `CODEX_HOME`, resume with `codex queue` and
-   with attach, fork, teleport back.
+2. A probe: restore on a second `CODEX_HOME`, resume with the driver and with
+   attach, fork, teleport back.
+
+What phase 6 did, in addition to the steps above:
+
+- One `refactor`, two `feat` and one `fix` commit. The interface is version 6
+  (see "Interface version 6" in the spec): `main_log(paths)`, `restore_target`
+  with the main log, `after_restore`, `fork_path`, the `Fork` of `fork_log`,
+  and `depends_on`.
+- The source of Codex gave the facts X-28 to X-31, and the probe of 2026-12-15
+  checked them and gave X-32. The spec was wrong in three points. The
+  `thread_id` of a `history_base` is a rollout id, which after a revert is not
+  a thread id (X-28), so the metadata has `bases`, the threads of the bases,
+  not `history_base`. A revert also writes a `history_base`, into the thread
+  itself (X-29), so a fork must give the rollouts of a revert new rollout ids.
+  And a fork cannot add `forked_from_id` to a rollout that a different rollout
+  points into, because the byte offsets then change.
+- The user selected three rules on 2026-12-15 (see "Changes to the adapter"
+  and "Restorer" in the spec): a restore restores the dependencies with their
+  own leases; a teleport refuses a session that a local session depends on,
+  and a lost lease keeps its copy; only the main log of a fork gets
+  `forked_from_id`.
+- The main log on a host with no index row is the newest rollout name, as in
+  Codex (X-30), not the newest file time. A test of phase 4 changed its
+  expected value for this.
+- The fix: a rollout with a `history_base` is not a stub. The sync skipped the
+  main log of a reverted thread, and a restore refused it.
+- `driver.start_daemon` and `driver.program` are functions, so that the
+  restorer starts the daemon for `after_restore` and gives the command of
+  `restore --resume`.
+- `tests/test_unit_codex_restore.py` has the unit tests of the restorer.
+  `tests/test_e2e_codex_driver.py` has a teleport to a different workspace and
+  back, a fork, and a Codex fork whose base the restore brings, with the fake
+  daemon. `tests/test_e2e_harness_fake.py` has the core rules of `depends_on`
+  with the fake harness.
+
+Manual checks with the real Codex CLI, in two `CODEX_HOME`s for tests (see the
+memory note on Codex probes), with an in-process test server. A probe on
+2026-12-15 did checks 1 to 6 with the code of the plugin (no launcher, no
+CLI), with no Hyperspace plugin in the homes:
+
+1. A thread P with two turns, a revert of the second turn, and a Codex fork F
+   of P (RPC `thread/fork`) with one turn. After a sync, the metadata of F has
+   `bases: [P]`, and the main log of P on the server is the rollout of the
+   revert.
+2. `teleport` of P is refused while F is on the host. `teleport` of F, then of
+   P, moves all their rollouts aside, and Codex finds none of them.
+3. `restore` of F on the second host, in a different workspace, restores P
+   first. Both threads get the new directory (`thread/read` gives it), and
+   their rollouts have a `thread_settings_applied` event.
+4. A wake of F with the driver: the reply has the words of P before the revert
+   and of F, not the word of the reverted turn.
+5. `fork` of P (a thread with a revert) and of F (a Codex fork): each fork
+   resumes with the driver as a thread of its own, with the history of its
+   source. The fork of F has `bases: [P]`.
+6. A teleport of all four threads back to the first host, a restore of F
+   (which restores P), and a wake: the state stays `normal`. The TUI
+   `codex resume <F>` in the workspace, with no `-C`, shows the history with
+   no question about the directory.
+7. With a launcher and a server: `hyperspace attach` on the second host lists
+   a Codex thread of the first host, and its restore and attach work.
+   `hyperspace restore <id> --resume` runs `codex resume <id>` in the
+   workspace.
+8. A lost lease: `hyperspace restore <P> --steal` on the second host. The
+   first host keeps its copy of P while F is there, and gives a notice.
 
 ## Checks before each merge
 
