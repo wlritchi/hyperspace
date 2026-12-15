@@ -41,6 +41,23 @@ VOCABULARY = Vocabulary(
             "access, which agy's terminal sandbox blocks."
         ),
     ),
+    skill_notes={
+        "sandbox": (
+            "In agy, run `hyperspace` commands with `BypassSandbox: true`: the "
+            "CLI needs the Hyperspace configuration, local state, and network "
+            "access, which agy's terminal sandbox blocks."
+        ),
+        "launch_sandbox": (
+            "In agy, run `hyperspace` commands (`hyperspace ls`, `hyperspace "
+            "launch`) with `BypassSandbox: true`: the CLI needs the Hyperspace "
+            "configuration, local state, and network access, which agy's "
+            "terminal sandbox blocks."
+        ),
+        "substitution": (
+            " (in agy, `$(...)` disables prefix matching for "
+            "`command(hyperspace ...)` allow rules)"
+        ),
+    },
 )
 
 

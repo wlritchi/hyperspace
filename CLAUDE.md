@@ -29,6 +29,9 @@ source of truth for the model, the protocol, and the security rules.
   `uvx --with-editable ./protocol --with-editable ./client pyright@1.1.408 protocol/src client/src`.
 - Markdown: `bunx prettier@3.9.10 --write '**/*.md'` (prose wraps at 78
   columns).
+- Skills: edit the templates in `client/src/hyperspace_client/skills/`, not
+  `plugin/hyperspace/skills/`. Then run
+  `uv run --with-editable ./protocol --with-editable ./client python -m hyperspace_client.guidance plugin/hyperspace/skills`.
 - After you change a PEP 723 script's dependencies, run
   `uv lock --script <script>` and commit the `.lock` file.
 

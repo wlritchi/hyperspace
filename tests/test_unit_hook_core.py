@@ -15,7 +15,8 @@ from hyperspace_client.status import Known, transition
 SID = "11111111-1111-1111-1111-111111111111"
 SESSION = LocalSession("h", SID, Path("/t"))
 
-# The briefs before the core had one text of the brief, word for word.
+# The expected text of each brief, written out in full, so that a change of
+# the core text of the brief fails these tests.
 CLAUDE_CODE_BRIEF = (
     f"[hyperspace] Hyperspace tracks this session ({SID}). The "
     "user reads the list of open sessions as a backlog of tasks:\n"

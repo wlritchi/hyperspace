@@ -115,6 +115,22 @@ def test_a_core_module_names_no_harness(path: Path) -> None:
     assert not bad, "\n".join(bad)
 
 
+@pytest.mark.parametrize(
+    "path",
+    sorted(PACKAGE.glob("skills/*/SKILL.md.in")),
+    ids=lambda p: str(p.relative_to(PACKAGE)),
+)
+def test_a_skill_template_names_no_harness(path: Path) -> None:
+    """The words of each harness come from its vocabulary (see
+    `guidance`)."""
+    bad = [
+        f"{number}: {line.strip()}"
+        for number, line in enumerate(path.read_text().splitlines(), start=1)
+        if WORD.search(line)
+    ]
+    assert not bad, "\n".join(bad)
+
+
 def test_each_allowed_entry_is_used() -> None:
     """An entry of `ALLOWED` that no line needs must go."""
     used: set[tuple[str, str]] = set()

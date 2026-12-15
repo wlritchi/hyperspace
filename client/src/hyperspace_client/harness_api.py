@@ -623,8 +623,8 @@ class DriverPart(Protocol):
 
 @dataclass(frozen=True)
 class Vocabulary:
-    """The words of the session brief for a harness. See "Integration" in
-    the harness plugins spec."""
+    """The words of the session brief and of the skills for a harness. See
+    "Integration" in the harness plugins spec."""
 
     # The question tool of the agent.
     ask_tool: str
@@ -634,6 +634,10 @@ class Vocabulary:
     local_events: str
     # More items of the brief's list, if any.
     brief_lines: tuple[str, ...] = ()
+    # The notes of the harness in the skills, by the key of their field
+    # (see `guidance`). Each note names the harness, because the skills
+    # serve all harnesses.
+    skill_notes: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 @dataclass(frozen=True)
