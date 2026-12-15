@@ -154,7 +154,7 @@ What phase 2 did, in addition to the steps above:
 
 What phase 3 did, in addition to the steps above:
 
-- The interface is version 3 (see "Interface version 6" in the spec, which
+- The interface is version 3 (see "Interface version 7" in the spec, which
   also says what version 3 has). `harness_api.API_VERSION` is 3.
 - The user selected one shared form of the core tick on 2026-12-14 (see
   "Drivers" in the spec). It changes these details: the agy settle runs after
@@ -213,7 +213,7 @@ What phase 3 did, in addition to the steps above:
 What phase 4 did, in addition to the steps above:
 
 - Two `refactor` commits and one `fix` commit come before the `feat` commit.
-  The interface is version 4 (see "Interface version 6" in the spec):
+  The interface is version 4 (see "Interface version 7" in the spec):
   `Adapter.read` (the sync reads through a `Source`, which gives the bytes of
   `read` or of the file on disk), `Tail.log(paths)`, the kits `plugin_version`
   and `cli_path` (moved from the agy install to `kits/plugin_dir.py`), and
@@ -286,7 +286,7 @@ memory note on Codex probes), after `uv tool install` of the client with
 What phase 5 did, in addition to the steps above:
 
 - One `refactor`, two `feat` and one `fix` commit. The interface is version 5
-  (see "Interface version 6" in the spec): the kits `start_refusal` and
+  (see "Interface version 7" in the spec): the kits `start_refusal` and
   `session_vars`, and the project of `attach --new` after the settle for a
   `NewStart` with no session and no pid. Claude Code gives the session and agy
   the pid, so they do not take that path.
@@ -346,7 +346,7 @@ stand-in for the CLI in the hooks:
 What phase 6 did, in addition to the steps above:
 
 - One `refactor`, two `feat` and one `fix` commit. The interface is version 6
-  (see "Interface version 6" in the spec): `main_log(paths)`, `restore_target`
+  (see "Interface version 7" in the spec): `main_log(paths)`, `restore_target`
   with the main log, `after_restore`, `fork_path`, the `Fork` of `fork_log`,
   and `depends_on`.
 - The source of Codex gave the facts X-28 to X-31, and the probe of 2026-12-15
@@ -447,6 +447,41 @@ did checks 9 and 10:
     rollouts go aside, the row names the rollout of the revert in `sessions/`
     with `archived = 0`, `thread/list` shows the thread, and a wake gives the
     word of the first turn.
+
+### Phase 6, an older copy at its own place
+
+The last open question of phase 6. A host keeps its copy of a thread after a
+lost lease, because a local fork reads it. The other host reverts the thread
+and teleports it back. The index row of the first host names the older
+rollout, so `find_transcripts` gave it, and the core refused it as "a copy of
+this session is in another project directory". The user selected on 2026-12-15
+to accept such a copy with no `--force`, with a method of the interface (see
+"Changes to the restorer" and "Restorer" in the spec).
+
+What the work did:
+
+- One `refactor` commit: the interface is version 7, with
+  `Restorer.other_copies(session_id, target, paths)`. Claude Code, agy and the
+  fake harness give each local copy at a different place than `target`. No
+  expected value of an existing test changed.
+- One `fix` commit: the Codex plugin gives no copy if each local rollout is at
+  the restore path of a rollout on the server. The core then compares each
+  local rollout with the backup.
+- `tests/test_unit_codex_restore.py` has unit tests of `other_copies`.
+  `tests/test_e2e_codex_driver.py` has the restore of the kept copy, a kept
+  rollout that differs from the backup, and a local rollout that the server
+  does not have.
+
+Manual check with the real Codex CLI. A probe on 2026-12-15 did check 11:
+
+11. A thread P with two turns (two words) and a Codex fork F of P with one
+    turn, on the first host. `restore --steal` of P on the second host; the
+    first host keeps P, with a notice that names F. A revert of the second
+    turn of P on the second host, and a teleport back. The restore with no
+    `--force` succeeds: the old rollout gets the bytes of the second host (a
+    `thread_settings_applied` event), nothing goes aside, and the row names
+    the rollout of the revert. `thread/read` gives one turn for P and three
+    for F, and a turn on each gives the words of its history.
 
 ## Phase 7: the release of the Codex plugin
 

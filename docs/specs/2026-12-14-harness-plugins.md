@@ -200,8 +200,10 @@ them.
   in `sessions/` and `archived_sessions/` (the first match), or by the index.
   If the base is missing, the thread does not load ("missing source rollout").
   Codex reads the base only up to `end_byte_offset`, also a compressed one,
-  and follows a chain of bases. Only `thread/fork` and `thread/revert` write a
-  `history_base`: a subagent and a compaction do not (probe, source).
+  and follows a chain of bases. A fork loads also after more bytes come after
+  its base offset, for example a `thread_settings_applied` event (X-31) that a
+  restore appends to the base (probe). Only `thread/fork` and `thread/revert`
+  write a `history_base`: a subagent and a compaction do not (probe, source).
 - **X-29.** A revert writes a new rollout with the same thread id, a new
   rollout id, and only a `session_meta` whose `history_base` points into the
   rollouts of the thread (or of its parent). The index then names the new
@@ -291,7 +293,7 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 6
+### Interface version 7
 
 Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
@@ -301,9 +303,10 @@ a driver gives the primitives of "Drivers". Version 4 adds `read` to the
 adapter, for the compressed rollouts of Codex. Version 5 adds two kits for the
 Codex driver, and a rule for the project of `attach --new`. Version 6 changes
 the restorer and the adapter for the Codex restore and fork (see "Changes to
-the adapter" and "Changes to the restorer"). The other parts wrap the code of
-the built-in harnesses, so that the phases change no behavior. Version 6 is
-different from the sections below in these points:
+the adapter" and "Changes to the restorer"). Version 7 adds `other_copies` to
+the restorer, for an older copy of a Codex thread at its own place. The other
+parts wrap the code of the built-in harnesses, so that the phases change no
+behavior. Version 7 is different from the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -439,6 +442,14 @@ for each command.
 - A restore with `--force` moves each different local copy aside with
   `move_aside` of the adapter, not only its main log. For Claude Code this is
   the same rename, and agy has no such copy.
+- `other_copies(session_id, target, paths) -> list[Path]`. The main logs of
+  the local copies that a restore to `target` refuses with no `--force`, and
+  moves aside with it. `paths` are the session file paths on the server. A
+  local file at its restore path is not such a copy, because the restore
+  compares it with the backup. It appends the missing bytes if the file is a
+  prefix of the backup. It refuses a different file ("differs from the
+  backup"). Claude Code, agy and the fake harness give each local copy at a
+  different place than `target`. The user selected this on 2026-12-15.
 - `fork_path(rel_path, fork) -> str`. The session file path of a file in the
   fork, because the name of a Codex rollout has the thread id (X-1).
   `fork_log` gets the same `Fork`.
@@ -766,6 +777,15 @@ aside after a lost lease.
   With `--force`, the core moves the copy aside with `move_aside`, so that all
   its rollouts go aside, and the restore writes the thread to `sessions/`. The
   user selected this on 2026-12-15.
+- `other_copies` gives no copy if each local rollout of the thread is at the
+  restore path of a rollout on the server. Such a copy can be older than the
+  server: for example a copy that a lost lease kept for a dependent, after a
+  revert on the other host. Its index row names the older rollout, not the
+  restore target. The restore then needs no `--force`. It appends to each
+  local rollout that is a prefix of the backup, and refuses a different one;
+  with `--force` it moves only that rollout aside. A local rollout that the
+  server does not have, or a rollout in a different place, makes the whole
+  copy different. The user selected this on 2026-12-15.
 - `after_restore` first makes the index row of the thread, if it has one, name
   the restored main log, and marks the thread not archived, with the
   conditional UPDATE of X-33. The restored main log is the newest local
@@ -895,7 +915,7 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   start (X-23), the workspace as its `cwd`, no parent, and no launch link. If
   there is none, the TUI got no message: Codex wrote no rollout, and the
   daemon unloads the thread (X-12). `attach` gives the project to the new
-  thread (see "Interface version 6"). The user selected this on 2026-12-15.
+  thread (see "Interface version 7"). The user selected this on 2026-12-15.
 - `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
   `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the
   settings is not the home of the environment, the command starts with
@@ -989,8 +1009,3 @@ until phase 4.
 - Does a launch in a directory that Codex does not trust run its turn, or does
   it wait for an approval that no client sees? The probes used a trusted
   directory.
-- A local copy of an older main log at its own place, for example a copy that
-  a lost lease kept for a dependent (see "Changes to the adapter"), is a copy
-  in a different place for the core: the index names the older rollout, and
-  `find_transcripts` gives it. The restore then needs `--force`, and its
-  message names "another project directory".
