@@ -187,12 +187,12 @@ compatible increments it.
 
 ### Interface version 2
 
-Version 1 was the interface of phase 1 (see "Phases"). Its parts wrapped the
-code of the built-in harnesses, so that phase 1 changed no behavior. Version 2
-is the interface of phase 2: the `hooks` part translates hook payloads into
-the events of "Hook events", and the core does the work of each event. Phase 3
-replaces more parts, and increments the version. Version 2 is different from
-the sections below in these points:
+Version 2 is the interface of phase 2 (see "Phases"): the `hooks` part
+translates hook payloads into the events of "Hook events", and the core does
+the work of each event. The other parts wrap the code of the built-in
+harnesses, so that the phases change no behavior. Phase 3 replaces more parts,
+and increments the version. Version 2 is different from the sections below in
+these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -215,12 +215,10 @@ the sections below in these points:
   `source_tool_results(config_dir, workspace, session_id)`, the directory of
   the tool results that the arrival notice names.
 - `hooks` has `translate`, `render`, `extra` and `start_notice`, and two
-  attributes, `resume_event` and `sync_cwd` (see "Hook events").
-  `hyperspace hook` has no `<event>` argument yet: the payloads of Claude Code
-  and agy name the event. The core does not yet apply the wake prefix to
-  `by_user`, because that changes the status of a wake prompt in a session
-  that someone marks `done` while the wake starts. Both come with the Codex
-  plugin.
+  attributes, `resume_event` and `sync_cwd` (see "Hook events"). Two points
+  wait for the Codex plugin: `hyperspace hook` has no `<event>` argument (the
+  payloads of Claude Code and agy name the event), and the core does not apply
+  the wake prefix to `by_user` (see the plan).
 - `driver` makes the drivers of today: `config_dir`, `unavailable()`,
   `direct_unavailable()`, `make(ctx, options)` and
   `heartbeat(ctx, session_id, event)`, with the optional `run_alone` (the main
@@ -355,16 +353,14 @@ A permission prompt of Claude Code has no end event: the tool runs after the
 answer. Thus each `PostToolUse` of Claude Code is an `AskEnd`, and the state
 machine acts on it only after an ask.
 
-The core does the work for each event in `hook_core.py`, as `hooks.py` did:
-the status write, the sync and the checkpoint, the launch links, the project
-of the process, the brief and the notices at `SessionStart`, the block of a
-prompt at `TurnStart`, and the start of the sweep and of the launcher. The
-heartbeat stays in the sync of the hook (`driver.heartbeat`). `Notices` only
-gives the pending notices, and `Other` only starts a checkpoint. One state
-machine in `status.py` (`transition`) replaces `transition` and
-`agy_transition`. It gives the same writes for the same events, and the tests
-of the two machines of today run against it, through the translations of each
-plugin.
+The core does the work for each event in `hook_core.py`: the status write, the
+sync and the checkpoint, the launch links, the project of the process, the
+brief and the notices at `SessionStart`, the block of a prompt at `TurnStart`,
+and the start of the sweep and of the launcher. The heartbeat stays in the
+sync of the hook (`driver.heartbeat`). `Notices` only gives the pending
+notices, and `Other` only starts a checkpoint. One state machine in
+`status.py` (`transition`) does the status writes for all harnesses. The
+translations of each plugin have their own tests.
 
 `by_user` is false for a prompt that is a message, a task notification or a
 wake. The plugin decides it from the payload. The core will also set it to
@@ -463,8 +459,28 @@ The `integration` part gives:
   (`load`, `read`, …), `local_events` (where a local event comes from, for the
   wait hint: "this process (a cron, a Monitor, a background task)"), and
   optional extra lines (`brief_lines`, for example the `BypassSandbox` line of
-  agy). In version 2 it is an attribute of the `Harness` object (see
-  "Interface version 2").
+  agy), and `skill_notes`, the notes of the harness in the skills, by key. In
+  version 2 it is an attribute of the `Harness` object (see "Interface version
+  2").
+
+The core text of the brief is `hook_core.session_brief`. The skills of
+Hyperspace (`followups`, `projects`, `session-overview`, `session-status`) are
+templates in the core, `skills/<name>/SKILL.md.in`, and
+`hyperspace_client.guidance` renders them. One copy of a skill serves all
+harnesses of a host, so a skill names the words of all harnesses: its fields
+are `ask_tools` ("AskUserQuestion in Claude Code, ask_question in agy"),
+`harness_names`, `harness_choices` (the values of `--harness`), and
+`note:<key>`, the note `<key>` of each harness (for example "In agy, run
+`hyperspace` commands with `BypassSandbox: true` …"). The renderer wraps each
+paragraph with a field at 78 columns, as prettier does.
+
+The Claude Code plugin is files in this repository, so
+`plugin/hyperspace/skills/` holds the skills rendered with the vocabulary of
+the built-in plugins, and a test checks that the files are up to date. The agy
+plugin links to them. The plugin of a different harness renders the skills at
+its install, with the vocabulary of all registered plugins. The `done` command
+of Claude Code and the `done` skill of agy are not templates: their forms are
+different in the two harnesses.
 
 A kit installs a plugin directory: it copies the files to the state directory,
 writes `hooks/cli-path`, and gives a version from the client version and a

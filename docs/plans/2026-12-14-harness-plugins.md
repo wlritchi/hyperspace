@@ -103,22 +103,33 @@ What phase 2 did, in addition to the steps above:
 - The vocabulary has two more kinds of event: `Notices` (the `--notices` hook
   of Claude Code, and the later model calls of an agy turn) and `Other` (a
   hook that only starts a checkpoint). The `hooks` part has `start_notice`,
-  `resume_event` and `sync_cwd`, so that the core gives the output of today
-  for both harnesses (see "Hook events" in the spec).
+  `resume_event` and `sync_cwd`, so that the output for both harnesses stays
+  the same as in phase 1 (see "Hook events" in the spec).
 - `vocabulary` is an attribute of the `Harness` object (see "Interface version
-  2" in the spec). The core text of the brief is `hook_core.session_brief`;
-  the adapters no longer have `session_brief`.
+  2" in the spec). Only the core has a session brief
+  (`hook_core.session_brief`).
+- The skills are templates in `client/src/hyperspace_client/skills/`, which
+  `guidance.py` renders (see "Integration" in the spec). The user selected
+  this on 2026-12-14: the skills keep one text that names all harnesses.
+  `plugin/hyperspace/skills/` is the output for the built-in plugins, byte for
+  byte, and a test checks it. A second test checks that the templates name no
+  harness.
 - `builtin/*/status.py` keep `transition`, `on_hook` and `agy_transition` as
   translations into the one machine, for their tests.
   `builtin/claude_code/hooks.py` and `builtin/agy/hooks.py` keep `handle` (and
   `notices` of Claude Code) as entry points into `hook_core`, for the tests.
+- At a SessionStart, agy now keeps the status notices pending, as Claude Code
+  does. A new agy conversation has no status notice, so the output does not
+  change.
 - `sync.after_sync` stays. `end_continued` runs after each sync of a session
   with its sync lock, not at a hook, so the vocabulary cannot replace it. A
   later phase can move it into `maintain` of the Claude Code driver, or keep
   it as a part.
-- The wake prefix rule of "Hook events" is not in phase 2: it changes the
-  status of a wake prompt in a session that is marked `done` during the wake.
-  It comes with the Codex plugin, as a `fix` commit.
+- The wake prefix rule of "Hook events" is not in phase 2. It changes the
+  status in one case: a wake prompt that arrives after someone marked the
+  session `done` reopens the session today, and would not with the rule. It
+  comes with the Codex plugin, as a `fix` commit. The `<event>` argument of
+  `hyperspace hook` also comes with the Codex plugin.
 
 ## Phase 3: the core tick and the driver primitives
 
