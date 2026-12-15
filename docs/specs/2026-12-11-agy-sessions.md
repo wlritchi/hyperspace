@@ -366,11 +366,10 @@ file that it was asked about is not open.
 only when a lock file has a lock, once for each `holders` call. A hook gives
 the pids of its ancestors, and `lsof -p` then reads only their files.
 
-**Not tested on a Mac.** The code was written and unit-tested on Linux, with a
-fake `ps`, a fake `lsof` and a fake lock probe. The `lsof` parsing was also
-checked against a real `lsof` on Linux, and the Linux `F_GETLK` with a real
-POSIX lock. Not verified: the `F_GETLK` result for an `flock` on macOS, the
-`ps` output on macOS, and the locks of agy and Codex on macOS.
+**Not verified on a Mac.** The tests run on Linux with a fake `ps`, a fake
+`lsof` and a fake lock probe. Not verified: the `F_GETLK` result for an
+`flock` on macOS, the `ps` output on macOS, and the locks of agy and Codex on
+macOS.
 
 ### Resume for a wake
 
