@@ -17,7 +17,8 @@ source of truth for the model, the protocol, and the security rules.
   loads them.
 - `harnesses/codex/`: `hyperspace-harness-codex`, the harness plugin for the
   Codex CLI. It is a distribution of its own, so the tests do not install it:
-  they put its `src/` on the path and register it with `registry.use`.
+  they put its `src/` on the path and register it with `registry.use`. The
+  client extra `codex` installs it, and the `client-v` tags release it.
 - `scripts/`: admin scripts. They run inside the server container, on the data
   directory.
 - `tests/`: `test_unit_*` and `test_e2e_*`. `tests/conftest.py` puts `lib/` on

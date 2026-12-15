@@ -406,6 +406,38 @@ CLI), with no Hyperspace plugin in the homes:
 8. A lost lease: `hyperspace restore <P> --steal` on the second host. The
    first host keeps its copy of P while F is there, and gives a notice.
 
+## Phase 7: the release of the Codex plugin
+
+1. The client extra `codex`, with the source `../harnesses/codex`.
+2. `harnesses/codex/` in the paths of the `client-v` tag stream
+   (`packages.yaml`).
+3. A unit test that the extra, its source path, the tag pattern of the plugin
+   version and the workflow paths agree.
+4. Docs: the spec ("Release" in "The Codex plugin"), the READMEs and
+   `docs/deploy.md`.
+
+Notes:
+
+- The user selected the client extra on 2026-12-15, from four ways: the extra,
+  a built-in plugin in the client, a tag stream of its own, and `--with` a
+  second URL at the same client tag. The extra keeps the plugin a distribution
+  of its own, so the boundary rules and their test do not change, and a client
+  with no Codex does not get `websockets` or `tomlkit`.
+- A test install with `uv tool install` from a git URL: a plugin of a
+  different commit than the client fails ("conflicting URLs for package
+  hyperspace-client"), because the plugin's source for the client is a path.
+  So a tag stream of its own would need the client from the plugin tag too.
+- uv resolves the dependency cycle of the extra (the client depends on the
+  plugin, the plugin on the client) with no problem, from a git URL and from a
+  local path.
+- From this phase, the manual checks install with
+  `uv tool install './client[codex]'`, in place of `--with ./harnesses/codex`.
+
+Manual check: `uv tool install` into a scratch `UV_TOOL_DIR`, from a
+`git+file://` URL of the branch commit, with and without the extra.
+`hyperspace harness install --help` lists `codex` only with the extra, and
+only the extra installs `websockets` and `tomlkit`.
+
 ## Checks before each merge
 
 - `uv run -qs tests/run.py` with `UV_PYTHON=3.12`.

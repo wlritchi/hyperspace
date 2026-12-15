@@ -664,10 +664,36 @@ repository, with its own `pyproject.toml`. It depends on `hyperspace-client`,
 `codex` is the harness name and the flavor name. It imports only
 `hyperspace_client.harness_api` from the client, and a test checks this.
 
-Install for the manual checks:
-`uv tool install hyperspace-client --with ./harnesses/codex`. The automatic
-tests do not install it: they put its `src/` on the path and register it with
-`registry.use`. They run a fake `codex` program, never the real one.
+The automatic tests do not install it: they put its `src/` on the path and
+register it with `registry.use`. They run a fake `codex` program, never the
+real one.
+
+### Release
+
+The plugin is released with the client. It has no tag stream of its own:
+
+- The client has the extra `codex`. Its source is the path
+  `../harnesses/codex`, and the plugin's source for `hyperspace-client` is the
+  path `../../client`. uv resolves the two from the same checkout:
+
+  ```sh
+  uv tool install 'hyperspace-client[codex] @ git+https://github.com/wlritchi/hyperspace@client-vX.Y.Z#subdirectory=client'
+  ```
+
+- A change in `harnesses/codex/` gives the next `client-v` tag, as a change in
+  `client/` does. The plugin takes its version from the `client-v` tags, so
+  the client and the plugin of one install have the same version.
+- A client and a plugin of different commits do not install together. uv
+  refuses the two URLs of `hyperspace-client` (measured with uv 0.13.10 on
+  2026-12-15). So the interface versions of the two are always equal.
+- A client with no extra does not install the plugin, `websockets` or
+  `tomlkit`.
+- Install with uv. Other installers, for example pip, ignore
+  `[tool.uv.sources]`. They look for `hyperspace-harness-codex` and
+  `hyperspace-protocol` on the package index, and this project did not
+  register these names there.
+- For the manual checks, install from the working tree:
+  `uv tool install './client[codex]'`.
 
 ### Files
 
@@ -914,6 +940,7 @@ until phase 4.
 4. The Codex plugin: files, hooks, install and trust, current session.
 5. The Codex driver: launch, wake, attach, `attach --new`.
 6. Codex restore, teleport and fork.
+7. The release of the Codex plugin with the client (see "Release").
 
 ## Open questions
 
@@ -926,8 +953,6 @@ until phase 4.
 - Does a launch in a directory that Codex does not trust run its turn, or does
   it wait for an approval that no client sees? The probes used a trusted
   directory.
-- A release workflow and a tag stream for `hyperspace-harness-codex`, until it
-  ships in the client.
 - A restore writes to `sessions/`. If the index of the host has a row for the
   thread whose file is somewhere else, for example in `archived_sessions/`,
   Codex does not find the thread (X-30). The restore does not change the

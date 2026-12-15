@@ -266,6 +266,15 @@ Install the client:
 uv tool install 'hyperspace-client @ git+https://github.com/wlritchi/hyperspace@client-vX.Y.Z#subdirectory=client'
 ```
 
+For the OpenAI Codex CLI, install the client with the extra `codex`. It
+installs the Codex harness plugin of the same release. Then install the
+Hyperspace plugin into Codex:
+
+```sh
+uv tool install 'hyperspace-client[codex] @ git+https://github.com/wlritchi/hyperspace@client-vX.Y.Z#subdirectory=client'
+hyperspace harness install codex
+```
+
 Write the client configuration, then store the token in the system keyring.
 `hyperspace login` checks the token with the server first.
 
