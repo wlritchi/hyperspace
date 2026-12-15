@@ -597,6 +597,12 @@ def test_a_codex_fork_brings_its_base(laptop: Host, agent: Host) -> None:
     for sid in (ROOT, FORK):
         lease = agent.ctx.api.state("codex", sid)["lease"]
         assert (lease["state"], lease.get("host")) == ("held", "agent-1")
+    # The restore records the bases at once: before its first sync, the
+    # fork on this host keeps its base here.
+    assert agent.ctx.state.session("codex", FORK).metadata["bases"] == [ROOT]
+    agent.unload(ROOT)
+    with pytest.raises(TeleportError, match=f"{FORK} on this host read"):
+        send(agent.ctx, agent.restorer, ROOT, "laptop")
 
 
 REVERT = "019b2a10-0000-7000-8000-0000000000a1"

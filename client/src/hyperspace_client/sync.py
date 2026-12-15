@@ -642,11 +642,7 @@ class Syncer:
                 continue
             if self._as_log(f) or not self.sync_blob(f):
                 metadata = self.sync_log(LocalFile(f.rel_path, "log", f.path), metadata)
-        extra = self.ctx.adapter.session_metadata(self.session)
-        links = extra.pop("links", None)
-        metadata.update(extra)
-        if links:
-            metadata["links"] = {**metadata.get("links", {}), **links}
+        metadata = with_session_metadata(self.ctx.adapter, self.session, metadata)
         saved_links = state.get(f"launch_links:{self._h}:{self._sid}")
         if saved_links:
             metadata["links"] = {**metadata.get("links", {}), **json.loads(saved_links)}
@@ -686,6 +682,20 @@ class Syncer:
         if self.result.files:
             projects.send_project(self.ctx.api, state, self._h, self._sid)
         return self.result
+
+
+def with_session_metadata(
+    adapter: Adapter, session: LocalSession, metadata: dict[str, Any]
+) -> dict[str, Any]:
+    """`metadata` with the metadata from the files that are not logs
+    (`Adapter.session_metadata`). Its links go into the links of
+    `metadata`."""
+    extra = adapter.session_metadata(session)
+    links = extra.pop("links", None)
+    out = {**metadata, **extra}
+    if links:
+        out["links"] = {**metadata.get("links", {}), **links}
+    return out
 
 
 def server_metadata(workspace: str, metadata: dict[str, Any]) -> dict[str, Any]:

@@ -41,7 +41,13 @@ from hyperspace_client.harness_api import (
 )
 from hyperspace_client.notices import local_dependents
 from hyperspace_client.state import Cursor, Segment, SessionRecord, State
-from hyperspace_client.sync import CHUNK, Context, Source, Syncer
+from hyperspace_client.sync import (
+    CHUNK,
+    Context,
+    Source,
+    Syncer,
+    with_session_metadata,
+)
 from hyperspace_protocol import (
     CAP_RESTORE_PRECONDITION,
     BlobManifest,
@@ -777,8 +783,13 @@ def _restore(
     record.workspace = workspace
     record.transcript = str(target)
     _note_lease(record, response["session"], ctx.host)
-    # Metadata for later syncs comes from the restored transcript.
-    record.metadata = adapter.update_metadata({}, main, target.read_bytes())
+    # Metadata for later syncs comes from the restored files, as in a sync.
+    # It must be complete now: for example, `local_dependents` reads it.
+    record.metadata = with_session_metadata(
+        adapter,
+        LocalSession(harness, session_id, target),
+        adapter.update_metadata({}, main, target.read_bytes()),
+    )
     server_links = manifest.get("metadata", {}).get("links", {})
     for key in ("parent", "origin", "launch"):
         if key in server_links:
