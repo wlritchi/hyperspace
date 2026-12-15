@@ -589,7 +589,9 @@ list, and the session continues in the background.
 `hyperspace attach <session id>` does the same for one session with no list.
 Below the open sessions, the list shows the 10 most recent `done` sessions,
 for example to read a last message again. Set `recent_done` in `[attach]` to
-change this number, or to 0 to show none.
+change this number, or to 0 to show none. `hyperspace attach <session id>`
+with the full id also attaches to an older `done` session. An attach does not
+reopen a `done` session: only a new prompt in it does.
 
 For a session of another host, the command connects to that host with `ssh` or
 `kubectl exec` and runs `hyperspace attach` there. Each host tells the server

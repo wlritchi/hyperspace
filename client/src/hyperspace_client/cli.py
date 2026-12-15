@@ -1509,9 +1509,10 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             filters["top_level"] = "1"
 
         tree_mode = ctx.api.has_capability(CAP_PROJECTS)
-        # Only the list shows the recently done sessions. A session argument
-        # names an open session.
-        recent_done = 0 if args.new or args.session else cfg.attach_recent_done
+        recent_done = 0 if args.new else cfg.attach_recent_done
+        # The full id of a session that is not in the lists, for example an
+        # older `done` session. Remote attach gives the full id.
+        named = args.session if args.session and _UUID.fullmatch(args.session) else None
 
         def open_sessions() -> list[SessionSummary]:
             if not tree_mode:
@@ -1526,16 +1527,20 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
 
         def sessions() -> list[SessionSummary]:
             found = open_sessions()
-            if not recent_done:
-                return found
-            done_filters = {k: v for k, v in filters.items() if k != "open"}
-            done = ctx.api.sessions(
-                **done_filters, status="done", limit=str(recent_done)
-            )
-            # A session that became `done` between the two reads, or the
-            # root row, shows once.
-            seen = {s["session_id"] for s in found}
-            return found + [s for s in done if s["session_id"] not in seen]
+            if recent_done:
+                done_filters = {k: v for k, v in filters.items() if k != "open"}
+                done = ctx.api.sessions(
+                    **done_filters, status="done", limit=str(recent_done)
+                )
+                # A session that became `done` between the two reads, or the
+                # root row, shows once.
+                seen = {s["session_id"] for s in found}
+                found += [s for s in done if s["session_id"] not in seen]
+            if named is not None and not any(s["session_id"] == named for s in found):
+                summary = _session_summary(ctx.api, named)
+                if summary is not None:
+                    found.append(summary)
+            return found
 
         def hosts() -> list[dict[str, Any]]:
             return [] if args.no_remote else ctx.api.hosts()
@@ -1605,9 +1610,11 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
         if args.session:
             found = [r for r in load() if r.session_id.startswith(args.session)]
             if not found:
-                raise Exit(1, f"no open session matches {args.session}")
+                raise Exit(
+                    1, f"no open or recently done session matches {args.session}"
+                )
             if len(found) > 1:
-                raise Exit(2, f"more than one open session matches {args.session}")
+                raise Exit(2, f"more than one session matches {args.session}")
             message = actions.message(found[0]) or actions.do(found[0])
             if message:
                 raise Exit(1, message)
@@ -1628,6 +1635,26 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     finally:
         ctx.api.close()
         state.close()
+
+
+def _session_summary(api: Api, sid: str) -> SessionSummary | None:
+    """The summary of the session `sid` in the form of the session list, or
+    None if the server does not have it."""
+    for harness in registry.names():
+        try:
+            manifest = api.manifest(harness, sid)
+        except NotFound:
+            continue
+        summary: SessionSummary = {
+            "harness": manifest["harness"],
+            "session_id": manifest["session_id"],
+            "metadata": manifest["metadata"],
+            "state": manifest["state"],
+        }
+        if manifest["placements"]:
+            summary["last_placement"] = manifest["placements"][-1]
+        return summary
+    return None
 
 
 def _attach_drivers(cfg: Config, ctx: Context, cwd: str) -> dict[str, Driver]:
@@ -2445,7 +2472,12 @@ def build_parser() -> argparse.ArgumentParser:
         "attach",
         help="list the open sessions, and connect the terminal to one",
     )
-    p.add_argument("session", nargs="?", help="an open session, or a prefix of its id")
+    p.add_argument(
+        "session",
+        nargs="?",
+        help="a prefix of the id of an open or recently done session, or the "
+        "full id of any session",
+    )
     p.add_argument("--all", action="store_true", help="also show child sessions")
     p.add_argument(
         "--no-remote",

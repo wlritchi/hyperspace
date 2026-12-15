@@ -156,15 +156,55 @@ def test_the_attach_list_has_the_recently_done_sessions(
     config.write_text("[attach]\nrecent_done = 0\n")
     assert cli_mod.main(["attach"]) == 0
     assert loaded[-1] == [origin]
-    # A session argument names an open session.
-    config.write_text("")
-    assert cli_mod.main(["attach", done[0]]) == 1
-    assert "no open session matches" in capsys.readouterr().err
     # With no terminal, `attach` prints only the open sessions.
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
     assert cli_mod.main(["attach"]) == 2
     out = capsys.readouterr().out
     assert origin in out and not any(sid in out for sid in done)
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_attach_takes_a_done_session(
+    server: Server,
+    ctx: Context,
+    fake: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    """A prefix names an open or a recently done session. A full id names
+    any session, because remote attach gives the full id of a done
+    session."""
+    done = [session(ctx, fake, f"done {i}") for i in range(3)]
+    for sid in done:
+        ctx.api.add_status(
+            HARNESS,
+            sid,
+            {"status": "done", "source_kind": "user", "explicit": True, "base_seq": 0},
+        )
+    newest = ctx.api.sessions(status="done", limit="1")[0]["session_id"]
+    older = next(sid for sid in done if sid != newest)
+    # With recent_done = 1, only the newest done session is in the list.
+    (tmp_path / "none.toml").write_text("[attach]\nrecent_done = 1\n")
+    use_server(monkeypatch, server)
+    attached: list[Row] = []
+
+    def do(self: object, row: Row, action: object = None) -> None:
+        attached.append(row)
+
+    monkeypatch.setattr(cli_mod.attach.Actions, "message", lambda self, row: None)
+    monkeypatch.setattr(cli_mod.attach.Actions, "do", do)
+    assert cli_mod.main(["attach", older]) == 0
+    assert attached[-1].session_id == older
+    status = attached[-1].summary["state"].get("status")
+    assert status is not None and status["status"] == "done"
+    assert cli_mod.main(["attach", newest[:8]]) == 0
+    assert attached[-1].session_id == newest
+    # A prefix matches only the open and the recently done sessions.
+    assert cli_mod.main(["attach", older[:8]]) == 1
+    assert "no open or recently done session matches" in capsys.readouterr().err
+    assert cli_mod.main(["attach", str(uuid.uuid4())]) == 1
+    assert len(attached) == 2
 
 
 @pytest.mark.usefixtures("cli_env")
