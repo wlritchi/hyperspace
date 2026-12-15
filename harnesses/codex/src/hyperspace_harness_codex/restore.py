@@ -154,7 +154,19 @@ class CodexRestorer(codex_files.CodexFiles):
     def other_copies(
         self, session_id: str, target: Path, paths: Sequence[str]
     ) -> list[Path]:
-        return [t for t in self.find_transcripts(session_id) if t != target]
+        """The local copy of the thread, unless each of its rollouts is at
+        the restore path of a rollout on the server. Such a copy can be older
+        than the server, for example a copy that a lost lease kept for a
+        dependent: its index row names an older rollout than the restored
+        main log. The restore compares each of its rollouts with the backup,
+        and `after_restore` changes the row."""
+        logs = self.logs(session_id)
+        if not logs:
+            return []
+        restored = {self.restore_path(target, rel) for rel in paths}
+        if all(_plain(path) in restored for path in logs):
+            return []
+        return [_plain(self.local_main(session_id, logs))]
 
     def restore_target(self, session_id: str, workspace: str, main: str) -> Path:
         path = self._local(session_id, main)

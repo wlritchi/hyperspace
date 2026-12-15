@@ -673,3 +673,91 @@ def test_a_forced_restore_moves_an_archived_copy_aside(laptop: Host) -> None:
     laptop.unload(ROOT)
     assert laptop.driver.resume(ROOT, "unarchived")
     assert b"unarchived" in second.read_bytes()
+
+
+LOCAL_REVERT = "019b2a10-0000-7000-8000-0000000000a2"
+
+
+def kept_after_a_revert(laptop: Host, agent: Host) -> tuple[Path, Path]:
+    """The laptop keeps its copy of ROOT after a lost lease, because the
+    fork FORK on the laptop reads it. The agent then reverts ROOT and
+    teleports it back. Return the laptop's rollout of ROOT, and the path on
+    the laptop of the rollout of the revert."""
+    first = write(laptop.home, name(ROOT), meta(ROOT) + turn("a", "b"))
+    write(
+        laptop.home,
+        name(FORK, "2026-12-14T11-00-00"),
+        fork_meta(FORK, ROOT) + turn("c", "d"),
+    )
+    index(laptop.home, [(ROOT, str(first), None, None)])
+    laptop.sync(ROOT)
+    laptop.sync(FORK)
+    restore(agent.ctx, agent.restorer, ROOT, agent.workspace, steal=True)
+    laptop.sync(ROOT)
+    assert rollouts(laptop, ROOT) == [first]
+    assert index_rows(laptop.home)[ROOT] == (str(first), 0)
+    agent.unload(ROOT)
+    newest = revert(agent, ROOT)
+    agent.sync(ROOT)
+    send(agent.ctx, agent.restorer, ROOT, "laptop")
+    return first, laptop.home / newest.relative_to(agent.home)
+
+
+def test_a_restore_keeps_an_older_copy_at_its_own_place(
+    laptop: Host, agent: Host
+) -> None:
+    """Each local rollout is at its restore path, and the server has it. The
+    restore needs no --force, and the fork keeps its base."""
+    first, back = kept_after_a_revert(laptop, agent)
+    data = first.read_bytes()
+
+    restore(laptop.ctx, laptop.restorer, ROOT, laptop.workspace)
+    assert rollouts(laptop, ROOT) == [first, back]
+    # The restore on the agent changed the directory in the old rollout
+    # (X-31), so the laptop's copy gets the rest of it.
+    assert first.read_bytes().startswith(data) and first.read_bytes() != data
+    assert not [p for p in first.parent.iterdir() if SURRENDERED in p.name]
+    assert index_rows(laptop.home)[ROOT] == (str(back), 0)
+    laptop.unload(ROOT)
+    assert laptop.driver.resume(ROOT, "after the revert")
+    assert b"after the revert" in back.read_bytes()
+
+
+def test_a_restore_refuses_an_older_copy_that_differs(
+    laptop: Host, agent: Host
+) -> None:
+    """The local rollout at its restore path is not a prefix of the
+    backup: the restore names it, and --force moves it aside."""
+    first, back = kept_after_a_revert(laptop, agent)
+    with first.open("ab") as f:
+        f.write(turn("not", "on the server"))
+
+    with pytest.raises(TeleportError, match="differs from the backup"):
+        restore(laptop.ctx, laptop.restorer, ROOT, laptop.workspace)
+    restore(laptop.ctx, laptop.restorer, ROOT, laptop.workspace, force=True)
+    assert rollouts(laptop, ROOT) == [first, back]
+    assert b"on the server" not in first.read_bytes()
+    [aside] = [p for p in first.parent.iterdir() if SURRENDERED in p.name]
+    assert b"on the server" in aside.read_bytes()
+    assert index_rows(laptop.home)[ROOT] == (str(back), 0)
+
+
+def test_a_restore_refuses_a_local_rollout_that_the_server_does_not_have(
+    laptop: Host, agent: Host
+) -> None:
+    """A local rollout that is not in the backup is a different copy, as
+    before: the restore refuses, and --force moves the whole copy aside."""
+    first, back = kept_after_a_revert(laptop, agent)
+    later = datetime.now(UTC) + timedelta(hours=2)
+    local = write(
+        laptop.home,
+        name(ROOT, later.strftime("%Y-%m-%dT%H-%M-%S"), LOCAL_REVERT),
+        meta(ROOT),
+    )
+
+    with pytest.raises(TeleportError, match="--force"):
+        restore(laptop.ctx, laptop.restorer, ROOT, laptop.workspace)
+    restore(laptop.ctx, laptop.restorer, ROOT, laptop.workspace, force=True)
+    assert not local.exists()
+    assert rollouts(laptop, ROOT) == [first, back]
+    assert index_rows(laptop.home)[ROOT] == (str(back), 0)

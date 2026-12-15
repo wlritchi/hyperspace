@@ -105,6 +105,41 @@ def test_the_local_copies_have_their_plain_names(tmp_path: Path) -> None:
     assert restorer.find_transcripts(FORK) == []
 
 
+def test_a_copy_at_the_restore_paths_is_not_a_different_copy(tmp_path: Path) -> None:
+    """The index names an older rollout than the main log of the server,
+    but each local rollout, also a compressed one, is at its restore
+    path."""
+    first = write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"), compressed=True)
+    index(tmp_path, [(ROOT, str(first), None, None)])
+    restorer = CodexRestorer(tmp_path)
+    paths = [rel(name(ROOT)), rel(name(ROOT, LATER, REVERT))]
+    target = restorer.restore_target(ROOT, "/ws", paths[1])
+    assert restorer.find_transcripts(ROOT) != [target]
+    assert restorer.other_copies(ROOT, target, paths) == []
+    assert restorer.other_copies(FORK, target, paths) == []
+
+
+def test_a_copy_with_a_rollout_that_is_not_restored_is_different(
+    tmp_path: Path,
+) -> None:
+    """A local rollout that the server does not have, or a rollout at a
+    different place, makes the copy different."""
+    first = write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))
+    local = write(tmp_path, name(ROOT, LATEST, REVERT2), meta(ROOT))
+    index(tmp_path, [(ROOT, str(first), None, None)])
+    restorer = CodexRestorer(tmp_path)
+    paths = [rel(name(ROOT)), rel(name(ROOT, LATER, REVERT))]
+    target = restorer.restore_target(ROOT, "/ws", paths[1])
+    assert restorer.other_copies(ROOT, target, paths) == [first]
+
+    local.unlink()
+    archived = tmp_path / "archived_sessions" / first.name
+    archived.parent.mkdir()
+    first.rename(archived)
+    index(tmp_path, [(ROOT, str(archived), None, None)])
+    assert restorer.other_copies(ROOT, target, paths) == [archived]
+
+
 def test_a_compressed_copy_with_the_same_bytes_goes_after_the_restore(
     tmp_path: Path,
 ) -> None:
