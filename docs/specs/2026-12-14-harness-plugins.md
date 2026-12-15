@@ -240,6 +240,16 @@ them.
   to `archived_sessions/<file name>`, with no directory of the date, and sets
   `archived = 1` and `archived_at` in the index. `thread/list` with
   `archived: false` does not show such a thread (probe).
+- **X-35.** The subspace plugin for Codex gives each delivery (agent messages,
+  PR events and callbacks) to a thread as a `turn/start` or a steer through
+  the daemon. Codex runs `UserPromptSubmit` for it, with the delivery text in
+  `prompt`, as for a prompt of the user. The first line of each such text
+  starts with `subspace delivery: `, for example
+  `subspace delivery: 1 item from the subspace server (agent messages, PR events, callbacks), not from the user.`
+  When the plugin cannot give a turn (no daemon, or a failed send), the same
+  text comes as `additionalContext` of the subspace plugin's own hooks, which
+  is not a prompt (Codex 0.177.4, from the manual tests of the subspace
+  plugin).
 
 ## Terms
 
@@ -840,8 +850,11 @@ the pending notices at its next tool call. `Interrupt` gives `TurnEnd`, as
 `Stop` does.
 
 `by_user` of a `TurnStart` is true, except for the prompts of a wake (the wake
-prefix, which the core handles) and of a message that a plugin of a different
-program delivered (see "Open questions"). `render` gives
+prefix, which the core handles) and of a delivery of the subspace plugin: a
+prompt that starts with `subspace delivery: ` (X-35). Thus a delivery does not
+reopen a `done` session, and it is not a prompt of the user in the status. The
+check uses the full marker, not only `subspace `, which a person can type.
+`render` gives
 `{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}` for
 context, only for the events that take it (X-20), and
 `{"decision": "block", "reason": ...}` to block a prompt. For other events it
@@ -1004,8 +1017,6 @@ until phase 4.
   lock? Its hooks have the root thread in `session_id` and the subagent in
   `agent_id` (X-20), but no probe started a subagent.
 - Does a thread of a different ChatGPT account resume (`account_scoped`)?
-- Do messages of other programs (for example a subspace plugin for Codex) come
-  as `UserPromptSubmit`, and how does the plugin tell them from the user?
 - Does a launch in a directory that Codex does not trust run its turn, or does
   it wait for an approval that no client sees? The probes used a trusted
   directory.

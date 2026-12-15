@@ -33,10 +33,21 @@ if TYPE_CHECKING:
 ASK_TOOL = "request_user_input"
 # The events whose output can give the agent context. The others ignore it.
 _CONTEXT = frozenset({"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"})
+# The start of each prompt that the subspace plugin for Codex gives a thread
+# through the daemon: agent messages, PR events and callbacks. Such a prompt
+# runs UserPromptSubmit as a prompt of the user does. A person seldom types
+# "subspace " but can, so the check uses the full marker.
+SUBSPACE_PREFIX = "subspace delivery: "
 
 
 def _text(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _delivery(prompt: str | None) -> bool:
+    """True if `prompt` is a delivery of the subspace plugin and not a
+    prompt of the user."""
+    return prompt is not None and prompt.startswith(SUBSPACE_PREFIX)
 
 
 def _session(path: str | None) -> LocalSession | None:
@@ -79,7 +90,8 @@ class Hooks:
         if name == "SessionStart":
             return [event("SessionStart", source=_text(payload.get("source")))]
         if name == "UserPromptSubmit":
-            return [event("TurnStart", prompt=_text(payload.get("prompt")))]
+            prompt = _text(payload.get("prompt"))
+            return [event("TurnStart", prompt=prompt, by_user=not _delivery(prompt))]
         if name == "PreToolUse":
             tool = _text(payload.get("tool_name"))
             first = (

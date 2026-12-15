@@ -38,6 +38,7 @@ from hyperspace_client.harness_api import (
     LocalSession,
     Reply,
 )
+from hyperspace_client.status import Known, transition
 from hyperspace_harness_codex import HARNESS, rollout
 from hyperspace_harness_codex.files import CodexFiles
 from hyperspace_harness_codex.hooks import Hooks
@@ -302,6 +303,34 @@ def test_translate(
     for e in events:
         assert e.session == LocalSession("codex", ROOT, TRANSCRIPT)
         assert (e.name, e.cwd, e.subagent, e.by_user) == (event, WS, False, True)
+
+
+DELIVERY = (
+    "subspace delivery: 1 item from the subspace server (agent messages, PR"
+    ' events, callbacks), not from the user.\n<subspace kind="dm">hi</subspace>'
+)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "by_user"),
+    [
+        (DELIVERY, False),
+        (DELIVERY.replace("1 item", "3 items"), False),
+        ("subspace: why did the delivery fail?", True),
+        ("fix this\nsubspace delivery: 1 item", True),
+        ("hi", True),
+    ],
+)
+def test_a_subspace_delivery_is_not_a_prompt_of_the_user(
+    prompt: str, by_user: bool
+) -> None:
+    (start,) = hooks().translate(
+        payload("UserPromptSubmit", TRANSCRIPT, prompt=prompt), {}, False
+    )
+    assert (start.kind, start.prompt, start.by_user) == ("TurnStart", prompt, by_user)
+    # A delivery does not reopen a `done` session; a prompt of the user does.
+    want = transition(start, Known("done", None))
+    assert (want is not None) == by_user
 
 
 def test_the_events_of_a_subagent_are_in_its_own_thread() -> None:
