@@ -73,6 +73,9 @@ class CodexRestore:
     def commit(self) -> None:
         stamp = time.time_ns()
         for path in self.aside:
+            # The move of a different local copy can move it first.
+            if not path.exists():
+                continue
             target = aside_path(path, stamp)
             os.rename(path, target)
             self._moved.append((path, target))

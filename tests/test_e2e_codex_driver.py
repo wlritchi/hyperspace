@@ -639,3 +639,31 @@ def test_a_teleport_back_after_a_revert_resumes_the_revert(
     assert laptop.driver.resume(sid, "after the revert")
     assert b"after the revert" in back.read_bytes()
     assert b"after the revert" not in first.read_bytes()
+
+
+def test_a_forced_restore_moves_an_archived_copy_aside(laptop: Host) -> None:
+    first = write(laptop.home, name(ROOT), meta(ROOT) + turn("a", "b"))
+    second = revert(laptop, ROOT)
+    laptop.sync(ROOT)
+    # An archive of Codex moves each rollout to `archived_sessions/`, with
+    # no directory of the date, and archives the row (X-34).
+    archived = laptop.home / "archived_sessions"
+    archived.mkdir()
+    moved: list[Path] = []
+    for path in (first, second):
+        target = archived / path.name
+        path.rename(target)
+        moved.append(target)
+    index(laptop.home, [(ROOT, str(moved[1]), None, None)], archived=True)
+
+    with pytest.raises(TeleportError, match="--force"):
+        restore(laptop.ctx, laptop.restorer, ROOT, laptop.workspace)
+    restore(laptop.ctx, laptop.restorer, ROOT, laptop.workspace, force=True)
+    # Each rollout of the archived copy went aside, not only its main log.
+    assert not any(p.exists() for p in moved)
+    assert len([p for p in archived.rglob("*") if SURRENDERED in p.name]) == 2
+    assert rollouts(laptop, ROOT) == [first, second]
+    assert index_rows(laptop.home)[ROOT] == (str(second), 0)
+    laptop.unload(ROOT)
+    assert laptop.driver.resume(ROOT, "unarchived")
+    assert b"unarchived" in second.read_bytes()

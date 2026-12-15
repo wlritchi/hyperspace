@@ -705,9 +705,12 @@ def _restore(
             if (path.read_bytes() if path.exists() else None) != local:
                 raise TeleportError(f"{path} changed during restore")
         for other in others:
-            moved.append((other, move_aside(other, ctx.state)))
+            moved += adapter.move_aside(other, ctx.state)
         for entry, path, data in prepared:
             local = originals[path]
+            # The move of a different copy can also move this file.
+            if not path.exists():
+                local = None
             if local is not None and data != local and not data.startswith(local):
                 moved.append((path, move_aside(path, ctx.state)))
             changed.append(path)
