@@ -16,9 +16,9 @@ dependencies = [
 license = "CC0-1.0"
 dynamic = ["version"]
 
-# The Codex plugin is a distribution of its own, released with the client
-# tags. Install it with `hyperspace-client[codex]` (see "Release of the Codex
-# plugin" in the harness plugins spec).
+# The Codex plugin is a distribution of its own. It is released with the
+# client tags (see "Release" in "The Codex plugin" of the harness plugins
+# spec).
 [project.optional-dependencies]
 codex = ["hyperspace-harness-codex"]
 
