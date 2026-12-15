@@ -185,14 +185,15 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 2
+### Interface version 3
 
-Version 2 is the interface of phase 2 (see "Phases"): the `hooks` part
-translates hook payloads into the events of "Hook events", and the core does
-the work of each event. The other parts wrap the code of the built-in
-harnesses, so that the phases change no behavior. Phase 3 replaces more parts,
-and increments the version. Version 2 is different from the sections below in
-these points:
+Version 3 is the interface of phase 3 (see "Phases"). In version 2, the
+interface of phase 2, the `hooks` part translates hook payloads into the
+events of "Hook events", and the core does the work of each event. In version
+3 the core also does the tick of the launcher, and a driver gives the
+primitives of "Drivers". The other parts wrap the code of the built-in
+harnesses, so that the phases change no behavior. Version 3 is different from
+the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -206,6 +207,8 @@ these points:
 - `vocabulary`, the words of the brief (see "Integration"), is an attribute of
   the `Harness` object, not of the `integration` part. The hooks need it, and
   Claude Code has no `integration` part: the user installs its plugin.
+- `attach_words`, an attribute of the `Harness` object, gives the words of
+  `attach` for the harness (see "Drivers").
 - The adapter (`files`) has two more methods.
   `sync_workspace(session_id, recorded)` gives the workspace of a session if
   the harness keeps it (agy), else None, and then the rule of the main spec
@@ -219,23 +222,21 @@ these points:
   wait for the Codex plugin: `hyperspace hook` has no `<event>` argument (the
   payloads of Claude Code and agy name the event), and the core does not apply
   the wake prefix to `by_user` (see the plan).
-- `driver` makes the drivers of today: `config_dir`, `unavailable()`,
-  `direct_unavailable()`, `make(ctx, options)` and
-  `heartbeat(ctx, session_id, event)`, with the optional `run_alone` (the main
-  loop of a launcher with only this harness) and `close_job`
-  (`launcher --close-job`). `DriverOptions` holds the options of each command.
-  Phase 3 replaces this part with the primitives of "Drivers".
-- `integration` has only `install(client, force)`. Phase 3 adds `check`.
+- `driver` gives `config_dir`, `unavailable()`, `direct_unavailable()` (why a
+  direct launch cannot start on this host), `make(ctx, options)`, which makes
+  a driver with the primitives of "Drivers", and
+  `heartbeat(ctx, session_id, event)`, the heartbeat after the sync of a
+  SessionStart or SessionEnd hook. The optional `close_job` is
+  `launcher --close-job` of Claude Code. `DriverOptions` holds the options of
+  each command.
+- `integration` has `install(client, force)`, which gives a message for the
+  user, and `check(client)` (see "Integration").
 - `tail` has `log`, `prompts(data)` and `format_tail(data, turns)`.
-- `sync` is in version 2 only. `before_sweep(ctx)` links the child sessions of
+- `sync` is in version 3 only. `before_sweep(ctx)` links the child sessions of
   Claude Code, which `parent` replaces. `after_sync(ctx, session)` ends a
   session that continued in a background job of Claude Code.
 - `backfill` gives `select` and `run` of `hyperspace backfill-status`. Only
   Claude Code has it.
-
-In phase 1, `attach.py` keeps its branches for each built-in harness. It types
-the drivers that it uses with its own protocols (`JobFiles`, `JobDriver`,
-`TmuxDriver`), so that it imports no plugin. Phase 3 removes them.
 
 ## Parts
 
@@ -365,7 +366,7 @@ translations of each plugin have their own tests.
 `by_user` is false for a prompt that is a message, a task notification or a
 wake. The plugin decides it from the payload. The core will also set it to
 false for a prompt that starts with the wake prefix of the wake spec, so that
-each plugin gets this case with no work (see "Interface version 2").
+each plugin gets this case with no work (see "Interface version 3").
 
 ## The current session
 
@@ -394,43 +395,72 @@ plugins. Each plugin gives them in `session_vars`. This replaces
 
 ## Drivers
 
-The `Driver` protocol of `drivers.py` has only `tick` today, and each driver
-has its own tick. In this spec the core owns the tick, and a driver gives
-primitives.
+In phase 2 each driver had its own tick. Since phase 3 the core owns the tick,
+and a driver gives primitives.
 
-The core tick does, for each driver: the heartbeat (one builder, from
-`launcher.py`), the restore of held sessions, the resume of sessions that need
-a process (wake spec), the pending launches and the refusal of launches for a
-different host, the close of `done` sessions, the process cap and the rate
-limits of resumes. These stay as they are for Claude Code and agy.
+The core tick (`drivers.Ticker`) does, for each driver, in this sequence:
 
-The primitives:
+1. the heartbeat (one builder, `launch_common.send_heartbeat`), with the live
+   sessions and the sessions that the driver did not close;
+2. `maintain`, the work of the driver;
+3. every 600 seconds, `check` of the `integration` part, if the plugin has
+   one;
+4. the idle stop: for each live session that is idle (`idle_since`), the stop
+   time from its status on the server, as before phase 3, then `stop`;
+5. with `--resume-held`, the restore of held sessions, with a doubling wait
+   after a failure;
+6. the resume of sessions that need a process (wake spec), with the process
+   cap and the rate limits of resumes;
+7. with `--stay`, the pending launches, or the refusal of launches for a
+   different host.
 
-| Primitive                          | What it does                                                                                   |
-| ---------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `unavailable() -> str \| None`     | Why the host cannot run the harness now                                                        |
-| `config_dir`                       | The directory of the host lock and of the heartbeat source                                     |
-| `live() -> dict[str, Live]`        | The live sessions: the pid, `managed` (the driver started it), and a label for attach          |
-| `resume(sid, prompt, workspace)`   | Give the session a process, with an optional first prompt. Return when the session is live     |
-| `launch(item, env) -> Started`     | Start a new session with the launch's prompt. Return the new session id                        |
-| `start_new(workspace) -> NewStart` | Start a new session with no prompt, for `attach --new`                                         |
-| `attach_argv(sid, live) -> argv`   | The command that connects this terminal to a live session. The core runs it with `run_attach`  |
-| `settle(started)`                  | The cleanup after an attach of a new session, for example of a session that got no message     |
-| `stop(sid)`                        | Stop the process of a session and keep the session                                             |
-| `idle_stop`                        | The idle-stop rule of the driver, or None if the harness stops idle sessions itself            |
-| `maintain(live)`                   | Other work of each tick that only this harness has, for example the job records of Claude Code |
+An API or OS error stops the tick of that driver, and the next tick tries
+again. The log lines of the core tick start with `launcher: <harness>:`.
+
+A launcher runs the tickers of its drivers in one loop (`drivers.Group`). It
+holds the host lock of the `config_dir` of each driver. A launcher whose only
+harness is the default harness takes its lock with no check, as before
+phase 3. Other launchers check each driver with `unavailable()` at the start
+and every 600 seconds, and start a driver when it becomes available.
+
+The primitives of a driver:
+
+| Primitive                                         | What it does                                                                                          |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `live() -> dict[str, Live]`                       | The live sessions: the pid, `managed` (the driver started it), the `handle` (a job or a tmux session) |
+| `processes() -> int`                              | The number of processes of the harness on this host, for the cap                                      |
+| `unclosed()`                                      | The sessions that the driver did not close, with the reason, for the heartbeat                        |
+| `maintain(live)`                                  | Other work of each tick that only this harness has, for example the job records of Claude Code        |
+| `idle_since(sid, live) -> float \| None`          | The time at which the process became idle, or None. The core applies the stop rule                    |
+| `stop(sid, live)`                                 | Stop the process of a session and keep the session                                                    |
+| `resume(sid, prompt, home) -> bool`               | Give the session a process, with an optional first prompt                                             |
+| `launch(item, workspace, launch_id) -> Started`   | Start a new session with the launch's prompt. Return the new session id                               |
+| `started(sid)`                                    | The work after the core saved the links of a new session                                              |
+| `local(state)`, `local_copies()`                  | For attach: the local processes, with stopped jobs, and the sessions with a local copy                |
+| `resume_attach(sid, home) -> Live \| str \| None` | For attach: resume with no prompt, and give the process or the reason                                 |
+| `attach_argv(sid, live) -> AttachCommand`         | The command that connects this terminal to a live session, its label, and its directory               |
+| `start_new(workspace) -> NewStart`                | Start a new session with no prompt, for `attach --new`                                                |
+| `settle(live, sid, new) -> Settled`               | The cleanup after an attach, for example of a new session that got no message                         |
+
+A driver also has the options of the command as attributes: `idle_stop` (0: no
+idle stop), `stay`, `resume_held`, `launches`, `max_sessions`, `workspace`,
+and the clocks. The core sets `plugin_active` from `check`.
 
 Two kinds of driver use these primitives:
 
 - **The harness keeps the sessions in the background.** Claude Code
   (`claude --bg` jobs) and Codex (the daemon, X-7). `attach_argv` is the
   harness's command (`claude attach <short>`, `codex resume -C <dir> <id>`).
-- **Hyperspace keeps the sessions in tmux.** agy. The tmux code of
-  `agy_driver.py` becomes a kit.
+- **Hyperspace keeps the sessions in tmux.** agy. The tmux code is a kit.
 
-`attach.py` uses only the primitives, the `display_name` and the label of
-`Live`. The agy refusals of today ("cannot restore agy sessions") become the
-general refusal for a missing `restorer` part.
+`attach.py` uses only the primitives, `display_name`, `noun` and
+`attach_words`. `attach_words` gives the local state of a session in the list
+(`running`, `stopped`, `no_process`), the message for a process in a terminal
+outside Hyperspace, the text for a new session that got no message,
+`a_session`, `needs` (what this host needs to run the harness), and `moves`:
+false if attach does not restore or move the sessions of the harness, as for
+agy today. A harness with no `restorer` part gets the general refusal. The
+messages of `attach` for Claude Code and agy are the messages of phase 2.
 
 ## Settings
 
@@ -449,9 +479,11 @@ conflict.
 
 The `integration` part gives:
 
-- `install() -> None` and `check() -> None`.
-  `hyperspace harness install <name>` runs `install`, and the launcher runs
-  `check` every 600 seconds, as it does for agy today.
+- `install(client, force) -> str` and `check(client) -> bool`.
+  `hyperspace harness install <name>` runs `install`, and the core tick runs
+  `check` every 600 seconds, as it did for agy before phase 3. `check`
+  installs or updates the plugin for the client version `client`, if it is not
+  None and the settings permit it, and tells if the plugin is active.
   `hyperspace agy-plugin install` stays as an alias.
 - `vocabulary`: the words of the brief and of the skills for this harness. The
   core has one text of the brief and of each skill, with fields: `ask_tool`
@@ -460,8 +492,8 @@ The `integration` part gives:
   wait hint: "this process (a cron, a Monitor, a background task)"), and
   optional extra lines (`brief_lines`, for example the `BypassSandbox` line of
   agy), and `skill_notes`, the notes of the harness in the skills, by key. In
-  version 2 it is an attribute of the `Harness` object (see "Interface version
-  2").
+  version 3 it is an attribute of the `Harness` object (see "Interface version
+  3").
 
 The core text of the brief is `hook_core.session_brief`. The skills of
 Hyperspace (`followups`, `projects`, `session-overview`, `session-status`) are
@@ -604,9 +636,9 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   `hyperspace_client.builtin` or a plugin. Only the registry loads them.
 - A test fails if a core module has the words `claude`, `agy`, `codex` or
   `antigravity` outside a list of allowed top-level definitions, each with its
-  reason (the default harness, the order of "The current session", and the
-  code that phase 3 removes). The name of a document is permitted: a word with
-  `spec` after it on the same line.
+  reason (the default harness and the order of "The current session"). The
+  name of a document is permitted: a word with `spec` after it on the same
+  line.
 - A test harness plugin in `tests/` registers a fake harness with each part.
   The end-to-end tests run sync, status, launch, wake, attach and restore for
   it, with a fake program.

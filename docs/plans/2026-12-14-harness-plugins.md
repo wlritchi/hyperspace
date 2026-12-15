@@ -152,6 +152,41 @@ What phase 2 did, in addition to the steps above:
    end-to-end tests of sync, status, launch, wake, attach and restore run for
    it.
 
+What phase 3 did, in addition to the steps above:
+
+- The interface is version 3 of "Interface version 3" in the spec.
+  `harness_api.API_VERSION` is 3.
+- The user selected one shared form of the core tick on 2026-12-14 (see
+  "Drivers" in the spec). It changes these details: the agy settle runs after
+  the heartbeat; the idle stop and the plugin check of agy run before the
+  resumes and the launches; the resume cap of agy also counts the new TUIs
+  that have no conversation yet; the idle stop of agy asks the server once,
+  and a `NotFound` no longer ends the tick; the idle stop of Claude Code
+  checks the attached clients and the timers again under the session lock; the
+  log lines of the core tick start with `launcher: <harness>:`.
+- The user selected the availability rule of the launcher on 2026-12-14: a
+  launcher whose only harness is the default harness takes its lock with no
+  check, and every other launcher checks each driver with `unavailable()`.
+  This is the behavior of phase 2 as one rule. `attach` uses the same rule.
+  All launchers take their host locks before they connect to the server.
+- `drivers.py` has `Ticker` (the core tick of one driver) and `Group` (the
+  loop of a launcher with its locks, availability checks, takeover, idle exit
+  and upgrade restart). `Launcher` and `AgyDriver` keep their earlier entry
+  points (`tick`, `launch_pending`, `resume_needed`, `restore` and others) as
+  thin wrappers into their `Ticker`, for the tests.
+- `Live`, `Started`, `NewStart`, `Settled`, `AttachCommand` and `AttachWords`
+  are in `harness_api`. `LocalRun` is now in the Claude Code adapter only.
+- `attach_words` is an attribute of the `Harness` object, so that `attach` can
+  show the rows of a harness that this host cannot run. It keeps the messages
+  of phase 2 word for word.
+- `adapters/__init__.py` is removed.
+- `close_job` of the driver part stays: `launcher --close-job` is a command of
+  Claude Code jobs. `sync.before_sweep` stays until the adapter has `parent`
+  (see "Changes to the adapter" in the spec), with the Codex plugin.
+- The fake harness is `tests/harness_fake/`, and its tests are
+  `tests/test_e2e_harness_fake.py`. It registers through `registry.use`, not
+  through an entry point.
+
 ## Phase 4: the Codex plugin, without the driver
 
 1. `harnesses/codex/pyproject.toml` (`hyperspace-harness-codex`, entry point
