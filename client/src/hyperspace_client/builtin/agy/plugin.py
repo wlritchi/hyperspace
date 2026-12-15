@@ -16,6 +16,7 @@ from hyperspace_client.harness_api import (
     DriverOptions,
     Harness,
     HarnessContext,
+    Vocabulary,
 )
 from hyperspace_client.sync import Context
 
@@ -27,12 +28,20 @@ def current_session(env: Mapping[str, str]) -> Current | None:
     return Current(sid, SESSION_ENV) if sid else None
 
 
-class Hooks:
-    def __init__(self, hctx: HarnessContext) -> None:
-        self.cfg = hctx.config
-
-    def handle(self, payload: dict[str, Any], notices: bool) -> str | None:
-        return hooks.handle(payload, self.cfg)
+# The words of the session brief. See "The session brief" in the follow-ups
+# spec; the tools are agy's.
+VOCABULARY = Vocabulary(
+    ask_tool="ask_question",
+    skill_verb="read",
+    local_events="this agy process (a background task or a subagent)",
+    brief_lines=(
+        (
+            "Run `hyperspace` commands with `BypassSandbox: true`: the CLI "
+            "needs the Hyperspace configuration, local state, and network "
+            "access, which agy's terminal sandbox blocks."
+        ),
+    ),
+)
 
 
 class Driver:
@@ -115,8 +124,9 @@ HARNESS = Harness(
     files=_adapter,
     session_vars=(SESSION_ENV,),
     current_session=current_session,
+    vocabulary=VOCABULARY,
     restorer=_adapter,
-    hooks=Hooks,
+    hooks=hooks.Hooks,
     driver=Driver,
     integration=Integration,
     tail=Tail,

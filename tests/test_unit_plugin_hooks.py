@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 from hyperspace_client import projects
-from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
+from hyperspace_client.builtin.claude_code.plugin import VOCABULARY
+from hyperspace_client.hook_core import session_brief
 
 ROOT = Path(__file__).resolve().parent.parent
 PLUGIN = ROOT / "plugin" / "hyperspace"
@@ -248,7 +249,7 @@ def _skill(name: str) -> tuple[str, str]:
 
 
 def test_the_brief_names_skills_that_exist() -> None:
-    brief = ClaudeCode.session_brief("s1")
+    brief = session_brief(VOCABULARY, "s1")
     for name in ("followups", "session-status"):
         assert f"hyperspace:{name}" in brief
         assert (PLUGIN / "skills" / name / "SKILL.md").is_file()

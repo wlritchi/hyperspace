@@ -861,35 +861,6 @@ class Agy:
         return False
 
     @staticmethod
-    def session_brief(session_id: str) -> str:
-        """The brief at the start of a conversation and at the first turn
-        of each agy process. See "The session brief" in the follow-ups spec;
-        the tools are agy's."""
-        return (
-            f"[hyperspace] Hyperspace tracks this session ({session_id}). The "
-            "user reads the list of open sessions as a backlog of tasks:\n"
-            "\n"
-            "- One session is one unit of work. Start follow-up work as a new "
-            "session. Before you start one, or when you find work that is not "
-            "the task of this session, read the skill hyperspace:followups.\n"
-            "- When the work of this session is complete (pushed, merged, or "
-            "in a PR that does not need this session), and each follow-up has "
-            "started, run `hyperspace done --note '<one-line outcome>'`. If a "
-            "follow-up failed to start, do not mark the session done.\n"
-            "- Before you end a turn to wait for an event, run "
-            "`hyperspace status waiting --wake <kind> --note '<what you wait "
-            "for>'`. The kind is `local` if the event comes from inside this "
-            "agy process (a background task or a subagent), else `message` "
-            "(a message, a PR notification). While you wait, do not use "
-            "ask_question: it holds the turn open, so wakes and messages "
-            "cannot arrive. The skill hyperspace:session-status has the "
-            "details.\n"
-            "- Run `hyperspace` commands with `BypassSandbox: true`: the CLI "
-            "needs the Hyperspace configuration, local state, and network "
-            "access, which agy's terminal sandbox blocks."
-        )
-
-    @staticmethod
     def prompts(data: bytes) -> int:
         return sum(1 for s in _steps(data) if s.get("type") == _PROMPT)
 

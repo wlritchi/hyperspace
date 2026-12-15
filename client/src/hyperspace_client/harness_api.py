@@ -7,9 +7,11 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-Version 1 of the interface is that of phase 1 of the harness plugins plan.
-Its `hooks`, `driver`, `sync` and `backfill` parts wrap the code of the
-built-in harnesses. Later phases change them and increment `API_VERSION`.
+Version 2 of the interface is that of phase 2 of the harness plugins plan.
+Its `hooks` part translates the hook payloads of the harness into the events
+of `HookEvent`, and `hook_core` does the work of each event. Its `driver`,
+`sync` and `backfill` parts wrap the code of the built-in harnesses. Later
+phases change them and increment `API_VERSION`.
 """
 
 from __future__ import annotations
@@ -24,14 +26,14 @@ from urllib.parse import quote, unquote
 
 if TYPE_CHECKING:
     from hyperspace_client.config import Config
-    from hyperspace_client.launch_common import DirectLaunch
+    from hyperspace_client.launch_common import Detach, DirectLaunch
     from hyperspace_client.state import State
     from hyperspace_client.sync import Context
     from hyperspace_protocol import LaunchRequest
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 1
+API_VERSION = 2
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -290,14 +292,159 @@ class Current:
     direct: bool = False
 
 
-class Hooks(Protocol):
-    """The `hooks` part of interface version 1: the work of one hook call."""
+# The kinds of `HookEvent`. See "Hook events" in the harness plugins spec.
+HookKind = Literal[
+    "SessionStart",
+    "TurnStart",
+    "Activity",
+    "AskStart",
+    "AskEnd",
+    "TurnEnd",
+    "Compact",
+    "ChildStart",
+    "ChildEnd",
+    "SessionEnd",
+    "Notices",
+    "Other",
+]
 
-    def handle(self, payload: dict[str, Any], notices: bool) -> str | None:
-        """Do the work of the hook with the JSON `payload`, and return the
-        text for the harness to read. `notices` is the `--notices` option of
-        `hyperspace hook`. A hook must not fail the session, so the caller
-        logs an exception and continues."""
+
+@dataclass(frozen=True)
+class LaunchLinks:
+    """The links of a session that a launch started: the launch id, the
+    parent session and the origin session. A direct launch has no launch
+    id."""
+
+    launch: str | None
+    parent: str | None = None
+    origin: str | None = None
+
+
+@dataclass(frozen=True)
+class HarnessProcess:
+    """A process of the harness: its pid and its start time
+    (`launch_common.process_start`). A different start time is a different
+    process with the same pid."""
+
+    pid: int
+    started: str
+
+
+@dataclass(frozen=True)
+class HookEvent:
+    """One event of the hook vocabulary, from `Hooks.translate`. The fields
+    after `process` apply only to the kinds that their comments name."""
+
+    kind: HookKind
+    # The name of the harness's own hook event, for the sync and the log.
+    name: str
+    # The session whose log the process of the hook writes.
+    session: LocalSession
+    # The working directory of the agent, if the payload gives it.
+    cwd: str | None = None
+    # True for an event of a subagent in the session of its parent. It does
+    # not change the status.
+    subagent: bool = False
+    # False if the plugin does not know which session the process writes.
+    # Then the core writes no status and shows no status notice. The backup
+    # and the lease checks use `session`.
+    known: bool = True
+    # The harness process that runs the session, if the plugin knows it. At
+    # a SessionStart, the session gets the project that `attach --new` saved
+    # for this process.
+    process: HarnessProcess | None = None
+    # SessionStart: "startup", "resume", "clear", "compact", ...
+    source: str | None = None
+    # SessionStart: the links of a launch, if a launch started this session.
+    launch: LaunchLinks | None = None
+    # TurnStart: False for a prompt that is not from the user, for example
+    # a message, a task notification or a wake.
+    by_user: bool = True
+    prompt: str | None = None
+    # TurnStart, for a harness whose `resume_event` is "TurnStart": True for
+    # the first turn of a process that resumed the session.
+    resumed: bool = False
+    # Activity and AskStart: the tool, if a tool call caused the event.
+    tool: str | None = None
+    # AskStart: what the agent asks for.
+    ask: Literal["question", "permission"] | None = None
+    # TurnEnd: True if background work remains that can start a turn.
+    pending: bool = False
+    # Compact.
+    phase: Literal["pre", "post"] | None = None
+    # ChildStart and ChildEnd.
+    child_id: str | None = None
+    # SessionEnd.
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Reply:
+    """What the core gives the harness for a hook call: text for the agent,
+    or the reason to block the prompt."""
+
+    context: tuple[str, ...] = ()
+    block: str | None = None
+
+    def add(self, other: Reply | None) -> Reply:
+        if other is None:
+            return self
+        return Reply((*self.context, *other.context), other.block or self.block)
+
+
+@dataclass(frozen=True)
+class HookKit:
+    """What `Hooks.extra` gets: the open client state, and the start of a
+    detached `hyperspace` command."""
+
+    state: State
+    start: Detach
+
+
+class Hooks(Protocol):
+    """The `hooks` part: the translation of the harness's hook payloads into
+    events, and of the core's reply into the output that the harness
+    reads. See "Hook events" in the harness plugins spec."""
+
+    # The event at which the harness shows a resume. "SessionStart": a
+    # SessionStart with source "resume"; the core checks the lease at each
+    # prompt. "TurnStart": the harness runs no SessionStart at a resume;
+    # `translate` sets `resumed` on the first turn of each process, and the
+    # core checks the lease there, before other work.
+    resume_event: Literal["SessionStart", "TurnStart"]
+    # True if the sync takes the working directory of the hook for the
+    # workspace of the session. False if the adapter finds the workspace
+    # itself (`Adapter.sync_workspace`).
+    sync_cwd: bool
+
+    def translate(
+        self, payload: dict[str, Any], env: Mapping[str, str], notices: bool
+    ) -> list[HookEvent]:
+        """The events of one hook call with the JSON `payload`. `notices` is
+        the `--notices` option of `hyperspace hook`. It does not write the
+        client state."""
+        ...
+
+    def render(self, event: HookEvent, reply: Reply) -> str:
+        """The output for the harness: the reply of the core to `event`, the
+        last event that the core did."""
+        ...
+
+    def extra(
+        self,
+        events: list[HookEvent],
+        reply: Reply,
+        payload: dict[str, Any],
+        kit: HookKit,
+    ) -> Reply | None:
+        """Work of the harness that the vocabulary does not have. The core
+        calls it after the work of the events, also after a block (see
+        `reply`)."""
+        ...
+
+    def start_notice(self, event: HookEvent, state: State, host: str) -> str | None:
+        """The notice at a SessionStart about the place of the session, for
+        example an arrival from a teleport, or None."""
         ...
 
 
@@ -327,7 +474,7 @@ class Integration(Protocol):
 
 
 class SyncSteps(Protocol):
-    """The `sync` part of interface version 1: the work of a harness before
+    """The `sync` part of interface version 2: the work of a harness before
     a sweep and after the sync of one session."""
 
     def before_sweep(self, ctx: Context) -> None:
@@ -414,7 +561,7 @@ class DriverOptions:
 
 
 class Driver(Protocol):
-    """A driver of interface version 1, as the core uses it."""
+    """A driver of interface version 2, as the core uses it."""
 
     max_sessions: int
 
@@ -441,7 +588,7 @@ class Driver(Protocol):
 
 
 class DriverPart(Protocol):
-    """The `driver` part of interface version 1."""
+    """The `driver` part of interface version 2."""
 
     # The harness config directory: the name of the host lock of the
     # launcher, and the source of the heartbeat.
@@ -475,6 +622,21 @@ class DriverPart(Protocol):
 
 
 @dataclass(frozen=True)
+class Vocabulary:
+    """The words of the session brief for a harness. See "Integration" in
+    the harness plugins spec."""
+
+    # The question tool of the agent.
+    ask_tool: str
+    # The verb for the use of a skill, in lowercase: "load", "read".
+    skill_verb: str
+    # Where a local event comes from, after "comes from inside".
+    local_events: str
+    # More items of the brief's list, if any.
+    brief_lines: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Harness:
     """A harness plugin. The name of its entry point is `name`."""
 
@@ -497,6 +659,8 @@ class Harness:
     # known. With no function, it is the same id. `state` is the client
     # state if the command has it open.
     resolve_current: Callable[[str, State | None], str | None] | None = None
+    # The words of the brief. None: the harness gets no brief.
+    vocabulary: Vocabulary | None = None
     restorer: Callable[[HarnessContext], Restorer] | None = None
     hooks: Callable[[HarnessContext], Hooks] | None = None
     driver: Callable[[HarnessContext], DriverPart] | None = None

@@ -11,15 +11,16 @@ from typing import Any
 
 import pytest
 
-from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
 from hyperspace_client.builtin.claude_code.hooks import handle, notices
+from hyperspace_client.builtin.claude_code.plugin import VOCABULARY
 from hyperspace_client.config import Config, ConfigError, load
+from hyperspace_client.hook_core import session_brief
 from hyperspace_client.launch_common import SELF_ONLY_ENV
 from hyperspace_client.state import State
 
 SID = "11111111-1111-1111-1111-111111111111"
 SPEC = Path(__file__).resolve().parent.parent / "docs/specs/2026-11-30-followups.md"
-BRIEF = ClaudeCode.session_brief(SID)
+BRIEF = session_brief(VOCABULARY, SID)
 TRANSCRIPT = f"/home/u/.claude/projects/-w/{SID}.jsonl"
 
 
@@ -136,7 +137,7 @@ def test_the_brief_is_the_text_of_the_spec() -> None:
                 out[-1] += " " + line.strip()
         return out
 
-    assert paragraphs(block) == ClaudeCode.session_brief("<session id>").splitlines()
+    assert paragraphs(block) == session_brief(VOCABULARY, "<session id>").splitlines()
     assert BRIEF.startswith(f"[hyperspace] Hyperspace tracks this session ({SID}).")
 
 

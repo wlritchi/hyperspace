@@ -1,19 +1,22 @@
-"""The status transitions of Claude Code hooks, and the end of a session
-that continued in a background job. See "Transitions" in the session status
-spec."""
+"""The status of Claude Code sessions: the translation of a hook into the
+event of the one state machine (`status.transition`), and the end of a
+session that continued in a background job. See "Transitions" in the
+session status spec."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
-from hyperspace_client.builtin.claude_code.adapter import ClaudeCode, Job, event_prompt
+from hyperspace_client import status
+from hyperspace_client.builtin.claude_code.adapter import ClaudeCode, Job
+from hyperspace_client.builtin.claude_code.hooks import event_of
 from hyperspace_client.harness_api import LocalSession
 from hyperspace_client.state import State
 from hyperspace_client.status import (
     Known,
-    apply_want,
     known_of,
     make_want,
     queue,
@@ -24,83 +27,16 @@ from hyperspace_client.sync import Context
 
 log = logging.getLogger("hyperspace")
 
-# The hook events that can change the status.
-STATUS_EVENTS = frozenset(
-    {
-        "UserPromptSubmit",
-        "PreToolUse",
-        "PostToolUse",
-        "PostToolUseFailure",
-        "Notification",
-        "Stop",
-    }
-)
-_ASK_TOOL = "AskUserQuestion"
-_PERMISSION_PROMPT = "permission_prompt"
-
 
 def transition(
     event: str, payload: dict[str, Any], known: Known, in_flight: int
 ) -> dict[str, Any] | None:
-    """The status write that a hook event causes, or None.
-
-    Assumptions about Claude Code that need a live check are in this
-    function only: a turn that a cron starts fires UserPromptSubmit or at
-    least PreToolUse; a permission prompt fires Notification with
-    `notification_type` "permission_prompt"; AskUserQuestion fires
-    PreToolUse, and PostToolUse after the user answers; a channel event or a
-    task notification fires UserPromptSubmit with the event as the prompt,
-    also when it is added to a turn that runs."""
-    if payload.get("agent_id"):
-        # A subagent's tool calls do not change the main agent's status.
-        return None
-    current = known.status
-    if event == "UserPromptSubmit":
-        if current == "done":
-            if event_prompt(payload.get("prompt")):
-                # A message or a task notification does not reopen a `done`
-                # session.
-                return None
-            return make_want(
-                "working",
-                note="reopened by a prompt",
-                explicit=True,
-                source_kind="user",
-            )
-        return None if current == "working" else make_want("working")
-    if current == "done":
-        return None
-    tool = payload.get("tool_name")
-    if event == "PreToolUse":
-        if tool == _ASK_TOOL:
-            return make_want("ready", reason="asked")
-        if current in (None, "ready", "waiting") and known.declared is None:
-            # A turn that started with no prompt, for example from a cron. Or
-            # the first turn of a new job: its first UserPromptSubmit comes
-            # before its transcript has a conversation, so that hook writes
-            # no status. The base of the write keeps a status from a
-            # different writer that the client did not see.
-            return make_want("working")
-        return None
-    if event in ("PostToolUse", "PostToolUseFailure"):
-        if current == "ready" and known.reason == "asked":
-            return make_want("working")
-        return None
-    if event == "Notification":
-        if payload.get("notification_type") == _PERMISSION_PROMPT:
-            return make_want("ready", reason="asked")
-        return None
-    if event == "Stop":
-        if known.declared is not None:
-            if known.explicit:
-                return None
-            # A question or a permission prompt replaced the declaration in
-            # this turn. The declaration applies again when the turn ends.
-            return {**known.declared}
-        if in_flight > 0:
-            return make_want("waiting", wake="local", excerpt=True)
-        return make_want("ready", reason="idle", excerpt=True)
-    return None
+    """The status write that the hook `event` causes, or None: the event of
+    the hook in the one state machine. `in_flight` is the number of
+    background tasks at a Stop."""
+    session = LocalSession("", "", Path())
+    hook = event_of(event, payload, session, pending=in_flight > 0)
+    return status.transition(hook, known)
 
 
 def on_hook(
@@ -112,21 +48,9 @@ def on_hook(
     payload: dict[str, Any],
 ) -> None:
     """Queue the status write that a hook event causes."""
-    # Read the queue before the record. A sync saves the event of a queued
-    # write before it removes the write from the queue, so a write that is
-    # not in the queue is in the record.
-    queued = state.wanted_status(harness, session_id)
-    record = state.session(harness, session_id)
-    in_flight = adapter.in_flight() if event == "Stop" else 0
-    want = transition(event, payload, known_of(record, queued), in_flight)
-    apply_want(
-        state,
-        record,
-        queued,
-        want,
-        turn_edge=event in ("Stop", "UserPromptSubmit"),
-        prompt=event == "UserPromptSubmit",
-    )
+    pending = event == "Stop" and adapter.in_flight() > 0
+    session = LocalSession(harness, session_id, Path())
+    status.on_event(state, event_of(event, payload, session, pending=pending))
 
 
 # --- Sessions that continued in a background job ------------------------------------

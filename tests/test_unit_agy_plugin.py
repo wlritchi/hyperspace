@@ -13,14 +13,16 @@ from typing import Any, cast
 
 import pytest
 
-from hyperspace_client import cli, projects
+from hyperspace_client import cli, hook_core, projects
 from hyperspace_client.builtin.agy import hooks as agy_hooks
 from hyperspace_client.builtin.agy import install as agy_install
 from hyperspace_client.builtin.agy import turns as agy_turns
 from hyperspace_client.builtin.agy.adapter import LOG, Agy
 from hyperspace_client.builtin.agy.driver import AgyDriver, Live, Tmux, TmuxError
+from hyperspace_client.builtin.agy.plugin import VOCABULARY as AGY_VOCABULARY
 from hyperspace_client.builtin.agy.status import agy_transition
 from hyperspace_client.config import Config, load
+from hyperspace_client.hook_core import session_brief
 from hyperspace_client.launch_common import process_start
 from hyperspace_client.state import State
 from hyperspace_client.status import Known
@@ -192,7 +194,7 @@ def test_done_skill_is_only_for_the_user() -> None:
 
 
 def test_the_agy_brief_names_skills_of_the_plugin() -> None:
-    brief = Agy.session_brief(SID)
+    brief = session_brief(AGY_VOCABULARY, SID)
     assert SID in brief
     assert "ask_question" in brief
     assert "AskUserQuestion" not in brief
@@ -440,7 +442,7 @@ def test_subagent_hooks_do_nothing(cfg: Config, tmp_path: Path) -> None:
 def test_session_start_gives_the_brief_once(cfg: Config, tmp_path: Path) -> None:
     log = write_log(tmp_path, SID, TURNS[:1])
     out, started = act(cfg, payload(tmp_path, "SessionStart"))
-    assert injected(out) == Agy.session_brief(SID)
+    assert injected(out) == session_brief(AGY_VOCABULARY, SID)
     assert [
         "--quiet",
         "sync",
@@ -511,7 +513,7 @@ def test_first_turn_of_a_process_gets_the_brief(cfg: Config, tmp_path: Path) -> 
         cfg, payload(tmp_path, "PreInvocation", invocationNum=0, initialNumSteps=4)
     )
     text = injected(out)
-    assert text.startswith(Agy.session_brief(SID))
+    assert text.startswith(session_brief(AGY_VOCABULARY, SID))
     assert text.endswith("a lease notice")
     assert [
         "--quiet",
@@ -536,7 +538,7 @@ def test_the_resume_check_blocks_the_first_turn(
     def check(ctx: Context, session: Any) -> dict[str, str]:
         return {"decision": "block", "reason": "[hyperspace] elsewhere"}
 
-    monkeypatch.setattr(agy_hooks, "check_resume", check)
+    monkeypatch.setattr(hook_core, "check_resume", check)
     out, started = act(
         cfg, payload(tmp_path, "PreInvocation", invocationNum=0, initialNumSteps=4)
     )

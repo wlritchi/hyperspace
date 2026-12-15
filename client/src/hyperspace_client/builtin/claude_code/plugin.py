@@ -29,6 +29,7 @@ from hyperspace_client.harness_api import (
     HarnessContext,
     LocalSession,
     Selection,
+    Vocabulary,
 )
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context
@@ -57,14 +58,12 @@ def resolve_current(session_id: str, state: State | None) -> str | None:
     return ClaudeCode().resolve(session_id, continued)
 
 
-class Hooks:
-    def __init__(self, hctx: HarnessContext) -> None:
-        self.cfg = hctx.config
-
-    def handle(self, payload: dict[str, Any], notices: bool) -> str | None:
-        if notices:
-            return hooks.notices(payload, self.cfg)
-        return hooks.handle(payload, self.cfg)
+# The words of the session brief.
+VOCABULARY = Vocabulary(
+    ask_tool="AskUserQuestion",
+    skill_verb="load",
+    local_events="this process (a cron, a Monitor, a background task)",
+)
 
 
 class Driver:
@@ -230,8 +229,9 @@ HARNESS = Harness(
     session_vars=SESSION_VARS,
     current_session=current_session,
     resolve_current=resolve_current,
+    vocabulary=VOCABULARY,
     restorer=_adapter,
-    hooks=Hooks,
+    hooks=hooks.Hooks,
     driver=Driver,
     tail=Tail,
     sync=Sync,

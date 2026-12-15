@@ -36,7 +36,7 @@ from hyperspace_client.builtin.claude_code.adapter import (
 )
 from hyperspace_client.builtin.claude_code.hooks import handle, notices
 from hyperspace_client.builtin.claude_code.launcher import Launcher
-from hyperspace_client.builtin.claude_code.plugin import SESSION_ENV
+from hyperspace_client.builtin.claude_code.plugin import SESSION_ENV, VOCABULARY
 from hyperspace_client.builtin.claude_code.status import end_continued
 from hyperspace_client.cli import (
     Exit,
@@ -52,6 +52,7 @@ from hyperspace_client.cli import (
 )
 from hyperspace_client.config import Config
 from hyperspace_client.harness_api import STUB_MAX
+from hyperspace_client.hook_core import session_brief
 from hyperspace_client.launch_common import RunResult
 from hyperspace_client.state import LEASE_FIELDS, SessionRecord, State
 from hyperspace_client.sync import REWRITE_SETTLE, Context, Syncer
@@ -1531,7 +1532,7 @@ def test_a_job_whose_session_is_not_known_takes_no_status_notices(
     monkeypatch.setenv("HYPERSPACE_LAUNCHER", "off")
     # No status notice at the start, but the brief and the lease notice of
     # the payload.
-    brief = ClaudeCode.session_brief(j.stem)
+    brief = session_brief(VOCABULARY, j.stem)
     assert hook("SessionStart", source="startup") == f"{brief}\n\n[hyperspace] lease 1"
     ctx.state.add_notice(H, j.stem, "lease", "[hyperspace] lease 2")
     assert hook("UserPromptSubmit") == "[hyperspace] lease 2"

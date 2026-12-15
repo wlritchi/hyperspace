@@ -1,5 +1,5 @@
-"""Session status on the client: the transitions that the hooks infer, the
-queue of status writes, and the send and retry rules. See "Status" and
+"""Session status on the client: the transitions that the hook events cause,
+the queue of status writes, and the send and retry rules. See "Status" and
 "Transitions" in the session status spec.
 
 A hook only queues a write. The checkpoint sync sends it after the appends,
@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 import httpx
 
 from hyperspace_client.api import ApiError, NotFound, StatusConflict
-from hyperspace_client.harness_api import LocalSession
+from hyperspace_client.harness_api import HookEvent, LocalSession
 from hyperspace_client.state import SessionRecord, State
 from hyperspace_protocol import (
     CAP_SESSION_STATUS,
@@ -178,6 +178,81 @@ def apply_want(
                 reopen_notice(done.get("note")),
                 key=f"reopen:{time.time_ns()}",
             )
+
+
+def transition(event: HookEvent, known: Known) -> dict[str, Any] | None:
+    """The status write that a hook event causes, or None. See "Transitions"
+    in the session status spec.
+
+    The plugin of each harness decides what its hooks mean, and keeps the
+    assumptions about the harness that need a live check. The machine
+    assumes that a turn with no prompt, for example from a cron, gives at
+    least an Activity, and that an AskEnd can come after each tool call, so
+    that it ends an ask that has no end event of its own."""
+    if event.subagent:
+        # A subagent's events do not change the main agent's status.
+        return None
+    current = known.status
+    if event.kind == "TurnStart":
+        if current == "done":
+            if not event.by_user:
+                # A message, a task or a subagent does not reopen a `done`
+                # session.
+                return None
+            return make_want(
+                "working",
+                note="reopened by a prompt",
+                explicit=True,
+                source_kind="user",
+            )
+        return None if current == "working" else make_want("working")
+    if current == "done":
+        return None
+    if event.kind == "AskStart":
+        return make_want("ready", reason="asked")
+    if event.kind == "Activity":
+        if current in (None, "ready", "waiting") and known.declared is None:
+            # A turn that started with no prompt, for example from a cron. Or
+            # the first turn of a new process whose first TurnStart came
+            # before its log had a conversation, so that it wrote no status.
+            # The base of the write keeps a status from a different writer
+            # that the client did not see.
+            return make_want("working")
+        return None
+    if event.kind == "AskEnd":
+        if current == "ready" and known.reason == "asked":
+            return make_want("working")
+        return None
+    if event.kind == "TurnEnd":
+        if known.declared is not None:
+            if known.explicit:
+                return None
+            # A question or a permission prompt replaced the declaration in
+            # this turn. The declaration applies again when the turn ends.
+            return {**known.declared}
+        if event.pending:
+            return make_want("waiting", wake="local", excerpt=True)
+        return make_want("ready", reason="idle", excerpt=True)
+    return None
+
+
+def on_event(state: State, event: HookEvent) -> None:
+    """Queue the status write that a hook event causes."""
+    harness, session_id = event.session.harness, event.session.session_id
+    # Read the queue before the record. A sync saves the event of a queued
+    # write before it removes the write from the queue, so a write that is
+    # not in the queue is in the record.
+    queued = state.wanted_status(harness, session_id)
+    record = state.session(harness, session_id)
+    want = transition(event, known_of(record, queued))
+    apply_want(
+        state,
+        record,
+        queued,
+        want,
+        turn_edge=event.kind in ("TurnStart", "TurnEnd"),
+        prompt=event.kind == "TurnStart" and event.by_user,
+    )
 
 
 def drop_queue(state: State, harness: str, session_id: str) -> None:

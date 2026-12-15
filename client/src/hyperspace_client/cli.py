@@ -26,6 +26,7 @@ from hyperspace_client import (
     attach,
     credentials,
     drivers,
+    hook_core,
     launch_common,
     projects,
     reach,
@@ -446,8 +447,7 @@ def cmd_hook(args: argparse.Namespace, cfg: Config) -> int:
         if isinstance(payload, dict):
             body = cast(dict[str, Any], payload)
             harness = registry.get(args.harness)
-            hooks = require(harness, "hooks", harness.hooks)(_hctx(cfg))
-            text = hooks.handle(body, args.notices)
+            text = hook_core.handle(harness, body, cfg, notices=args.notices)
             if text:
                 print(text)
     except Exception as exc:  # noqa: BLE001
