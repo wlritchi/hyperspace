@@ -303,6 +303,11 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
+Version 9 is planned: see the
+[observed sessions spec](2026-12-16-observed-sessions.md). It gives a driver a
+kit in `maintain` for status and sync, an optional `close` after `done`, and
+the optional `no_restore`.
+
 ### Interface version 8
 
 Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
@@ -640,6 +645,9 @@ Two kinds of driver use these primitives:
   (`claude --bg` jobs) and Codex (the daemon, X-7). `attach_argv` is the
   harness's command (`claude attach <short>`, `codex resume -C <dir> <id>`).
 - **Hyperspace keeps the sessions in tmux.** agy. The tmux code is a kit.
+
+A third kind, a driver whose sessions run elsewhere and that has no hooks, is
+in the [observed sessions spec](2026-12-16-observed-sessions.md).
 
 `attach.py` uses only the primitives, `display_name`, `noun` and
 `attach_words`. `attach_words` gives the local state of a session in the list
