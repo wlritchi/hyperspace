@@ -175,6 +175,24 @@ def test_the_filter_gives_a_flat_list_with_the_path(state: State) -> None:
 
 
 @pytest.mark.usefixtures("no_terminal")
+def test_the_filter_puts_the_host_then_the_title_then_the_note_first(
+    state: State,
+) -> None:
+    hosted = session("hosted", last=1)
+    st: Any = hosted["state"]
+    st["lease"]["host"] = st["liveness"]["host"] = "beryl"
+    noted = session("noted", last=2)
+    st = noted["state"]
+    st["status"]["note"] = "waits for beryl"
+    titled = session("deploy to beryl", last=3)
+    p, _ = picker([hosted, noted, titled], state)
+    # The tree has the newest row first.
+    assert titles(p) == ["deploy to beryl", "noted", "hosted"]
+    p.text = "beryl"
+    assert titles(p) == ["hosted", "deploy to beryl", "noted"]
+
+
+@pytest.mark.usefixtures("no_terminal")
 def test_n_offers_the_projects(state: State) -> None:
     s = tree()
     p, recorder = picker(list(s.values()), state)

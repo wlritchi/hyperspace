@@ -1052,6 +1052,34 @@ def test_the_filter_matches_the_place_the_note_and_the_id_prefix() -> None:
     assert titles(here["session_id"][9:13]) == []
 
 
+def test_the_filter_puts_the_host_then_the_title_then_the_other_fields_first() -> None:
+    """In each group, a row whose host matches comes first, then a row whose
+    title matches, then the other rows. The groups and the recently done rows
+    keep their places."""
+    noted = summary({"state": "held", "host": "agent-1"}, title="noted")
+    noted["state"]["status"] = {"status": "waiting", "note": "Waits for beryl"}  # pyright: ignore[reportGeneralTypeIssues]
+    titled = summary({"state": "held", "host": "agent-2"}, title="Deploy to beryl")
+    hosted = summary({"state": "held", "host": "beryl"}, title="hosted")
+    local = summary({"state": "held", "host": "laptop"}, title="local")
+    local["state"]["status"] = {"status": "waiting", "note": "beryl is slow"}  # pyright: ignore[reportGeneralTypeIssues]
+    done = summary({"state": "held", "host": "laptop"}, title="done on laptop")
+    done["state"]["status"] = {"status": "done", "note": "beryl works"}  # pyright: ignore[reportGeneralTypeIssues]
+    done_hosted = summary({"state": "held", "host": "beryl"}, title="done on beryl")
+    done_hosted["state"]["status"] = {"status": "done"}  # pyright: ignore[reportGeneralTypeIssues]
+    found = rows([noted, titled, hosted, local, done, done_hosted], {}, set(), "laptop")
+    p = picker(found, Recorder())
+    p.refresh()
+    p.text = "BERYL"
+    assert [r.title for r in p.visible()] == [
+        "local",
+        "hosted",
+        "Deploy to beryl",
+        "noted",
+        "done on beryl",
+        "done on laptop",
+    ]
+
+
 @pytest.mark.usefixtures("no_terminal")
 def test_escape_sequences_from_the_server_do_not_reach_the_terminal(
     ctx: Context, fake: FakeClaude, tmp_path: Path

@@ -265,6 +265,17 @@ def rows(
     return out
 
 
+def _hosts(r: Row) -> list[str]:
+    """The hosts of a row: the host where the session is live, the host
+    that holds the lease, and the holder of a stale copy."""
+    state = r.summary["state"]
+    live = state.get("liveness")
+    found = [state["lease"].get("host"), r.holder]
+    if live is not None and live["state"] == "live":
+        found.append(live["host"])
+    return [h for h in found if h]
+
+
 def recently_done(summary: SessionSummary) -> bool:
     """True for a row of the recently done sessions: a `done` session that
     is not the root row."""
@@ -1323,14 +1334,30 @@ class Picker:
     def _filtered(self) -> list[Row]:
         """The open rows, then the recently done rows, the newest first."""
         text = self.text.lower()
-        found = [r for r in self.found if not text or self._matches(r, text)]
+        # The rank of each row that matches the filter. With no filter, all
+        # rows have the same rank.
+        tiers: dict[str, int] = {}
+        for r in self.found:
+            tier = self._tier(r, text) if text else 0
+            if tier is not None:
+                tiers[r.session_id] = tier
+        found = [r for r in self.found if r.session_id in tiers]
         done = sorted(
             (r for r in found if recently_done(r.summary)),
-            key=lambda r: self.cells(r.summary)[1],
+            key=lambda r: (tiers[r.session_id], self.cells(r.summary)[1]),
         )
         found = [r for r in found if not recently_done(r.summary)]
         if not self.tree_mode:
-            return ordered(found, self.cells, self.by_time) + done
+            # The groups stay in their sequence, because each group has a
+            # heading. The sort is stable: in a rank, the rows keep the
+            # sequence of `ordered`.
+            return (
+                sorted(
+                    ordered(found, self.cells, self.by_time),
+                    key=lambda r: (GROUPS.index(r.group), tiers[r.session_id]),
+                )
+                + done
+            )
         open_rows = self._open_rows()
         by_id = {r.session_id: r for r in open_rows}
         root = next(
@@ -1351,8 +1378,11 @@ class Picker:
             self.selected, self.picked = self.picked, None
         if text:
             # A flat list of the rows that match, in the order of the tree.
-            matched = {r.session_id for r in found}
-            rows = [(0, s) for _, s in self.tree.rows() if s["session_id"] in matched]
+            # A row with a better rank comes first.
+            rows = sorted(
+                ((0, s) for _, s in self.tree.rows() if s["session_id"] in tiers),
+                key=lambda row: tiers[row[1]["session_id"]],
+            )
         else:
             expanded = self._expanded()
             rows = self.tree.rows(lambda sid: sid in expanded)
@@ -1484,16 +1514,22 @@ class Picker:
         else:
             self._set_expanded(self._expanded() | projects_)
 
-    def _matches(self, r: Row, text: str) -> bool:
-        """`text` is the start of the session id, or is in the harness, the
-        status, the host and workspace, the local state, the title or the
-        note. The age changes with time, so the filter does not use it."""
+    def _tier(self, r: Row, text: str) -> int | None:
+        """The rank of the row for the filter `text`, or None if the row
+        does not match. 0: `text` is in a host of the row. 1: `text` is in
+        the title. 2: `text` is the start of the session id, or is in the
+        harness, the status, the workspace, the local state or the note. The
+        age changes with time, so the filter does not use it."""
+        if any(text in h.lower() for h in _hosts(r)):
+            return 0
+        if text in r.title.lower():
+            return 1
         if r.session_id.startswith(text):
-            return True
+            return 2
         _, _, cells = self.cells(r.summary)
         local = r.local_label() if r.group == HERE else ""
-        fields = (r.harness, cells[1], cells[2], local, r.title, cells[5])
-        return any(text in f.lower() for f in fields)
+        fields = (r.harness, cells[1], cells[2], local, cells[5])
+        return 2 if any(text in f.lower() for f in fields) else None
 
     def refresh(self, stale: bool = False) -> None:
         """Start a read of the list. If a read runs, start one more when it
