@@ -15,7 +15,7 @@ from hyperspace_client.harness_api import (
     Setting,
     Vocabulary,
 )
-from hyperspace_harness_codex import driver, install, rollout
+from hyperspace_harness_codex import driver, install, rollout, search
 from hyperspace_harness_codex.files import LOGS, NAME, default_home
 from hyperspace_harness_codex.hooks import ASK_TOOL, Hooks
 from hyperspace_harness_codex.restore import CodexRestorer
@@ -152,4 +152,5 @@ HARNESS = Harness(
     driver=_driver,
     integration=Integration,
     tail=Tail,
+    search=search.Search,
 )

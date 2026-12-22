@@ -23,7 +23,7 @@ import time
 import tty
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +38,14 @@ from hyperspace_client.status import printable
 from hyperspace_client.sync import Context
 from hyperspace_client.teleport import TeleportError, restore
 from hyperspace_client.typeahead import Choice, Question, directories
-from hyperspace_protocol import ROOT, SessionSummary
+from hyperspace_protocol import (
+    ROOT,
+    SNIPPET_END,
+    SNIPPET_START,
+    SearchMode,
+    SearchResponse,
+    SessionSummary,
+)
 
 log = logging.getLogger("hyperspace")
 
@@ -54,6 +61,18 @@ GROUP_TITLES = {
 }
 # The heading of the recently done sessions, below the open sessions.
 RECENT_TITLE = "Recently done"
+# The heading of the results of the search of the server that the filter
+# does not show (see "The attach list" in the transcript search spec).
+SEARCH_TITLE = "Search"
+SEARCHING = "searching…"
+# The filter text that the server search needs, in characters.
+SEARCH_MIN = 3
+# The pause in the typing before each search, in seconds.
+TEXT_DELAY = 0.3
+HYBRID_DELAY = 1.5
+# The wait for a key while the filter is edited, in milliseconds: the
+# searches start after pauses in the typing.
+EDIT_TICK = 100
 
 # The action of a row (see "Actions" in the attach spec).
 ATTACH = "attach"
@@ -141,6 +160,9 @@ class Row:
     holder: str | None = None
     # The ways to attach on the holder (see the remote attach spec).
     remote: Remote | None = None
+    # A row of the search results: the first snippet of the search, with
+    # the match between `SNIPPET_START` and `SNIPPET_END`.
+    snippet: str = ""
 
     @property
     def session_id(self) -> str:
@@ -977,6 +999,7 @@ FOOTER = (
     " · / filter · s sort · r refresh · q quit"
     " · in a session, ctrl+z comes back here"
 )
+EDIT_FOOTER = "type to filter · ↑↓ move · enter done · esc clear"
 TREE_FOOTER = (
     "↑↓ move · → ← expand · e all · enter attach · n new · t tail · T teleport"
     " · v via · / filter · s sort · r refresh · q quit"
@@ -1032,6 +1055,25 @@ class Picker:
     tree: projects.Tree | None = None
     depth: dict[str, int] = field(default_factory=dict[str, int])
     expanded: set[str] | None = None
+    # The search of the server (`Api.search`). None: the server has none.
+    search: Callable[[str, SearchMode], SearchResponse] | None = None
+    # The rows of sessions that the list did not read (`Source.rows_of`).
+    rows_of: Callable[[list[SessionSummary]], list[Row]] | None = None
+    # The filter text is being edited, and the time of its last change.
+    editing: bool = False
+    typed_at: float = float("-inf")
+    # The search results for the filter text: the text, the mode, and the
+    # rows (a row has the first snippet).
+    results: tuple[str, SearchMode, list[Row]] | None = None
+    # The session ids of the rows that `visible` added from the results.
+    search_ids: set[str] = field(default_factory=set[str])
+    # The last search that started, so that a failed search does not run
+    # again for the same text.
+    _asked: tuple[str, SearchMode] | None = None
+    # The state of the search of the server, which `_lock` protects: a
+    # search runs, and the result of the last one.
+    _searching: bool = False
+    _search_result: tuple[str, SearchMode, SearchResponse | Exception] | None = None
     # The state of the read of the list, which `_lock` protects: a read
     # runs, a read was asked while one ran, and the result of the last read
     # (its rows, or its exception).
@@ -1065,6 +1107,25 @@ class Picker:
             signal.signal(signal.SIGTSTP, self.on_suspend)
 
     def visible(self) -> list[Row]:
+        """The rows that the filter shows, then the search results that are
+        not among them."""
+        shown = self._filtered()
+        self.search_ids = set()
+        text = self.text.strip()
+        if not text or self.results is None or self.results[0] != text:
+            return shown
+        ids = {r.session_id for r in shown}
+        loaded = {r.session_id: r for r in self.found}
+        for row in self.results[2]:
+            if row.session_id in ids:
+                continue
+            ids.add(row.session_id)
+            self.search_ids.add(row.session_id)
+            base = loaded.get(row.session_id, row)
+            shown.append(replace(base, snippet=row.snippet))
+        return shown
+
+    def _filtered(self) -> list[Row]:
         """The open rows, then the recently done rows, the newest first."""
         text = self.text.lower()
         found = [r for r in self.found if not text or self._matches(r, text)]
@@ -1254,10 +1315,21 @@ class Picker:
             self._take()
             if not self.loading() and self.clock() - self.loaded_at >= REFRESH:
                 self.refresh()
+            self._search_tick()
             shown = self.visible()
             current = self._current(shown)
             self._draw(scr, shown, current)
-            scr.timeout(LOADING_TICK if self.loading() else TICK)
+            if self.editing:
+                scr.timeout(EDIT_TICK)
+                try:
+                    wide = scr.get_wch()
+                except curses.error:
+                    # No key, or a signal (for example after Ctrl+Z and `fg`).
+                    continue
+                self._edit(wide, shown, current)
+                continue
+            busy = self.loading() or self._search_busy()
+            scr.timeout(LOADING_TICK if busy else TICK)
             key = scr.getch()
             if key == -1:
                 continue
@@ -1305,7 +1377,110 @@ class Picker:
                 self.status = ""
                 self.refresh(stale=True)
             elif key == ord("/"):
-                self.text = self._read_line(scr, "/")
+                self.editing = True
+                self.typed_at = self.clock()
+
+    def _edit(self, key: int | str, shown: list[Row], current: Row | None) -> None:
+        """A key while the filter text is edited."""
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            self.editing = False
+        elif key == "\x1b":
+            self.editing = False
+            self.text = ""
+        elif key in ("\x7f", "\b", curses.KEY_BACKSPACE):
+            self.text = self.text[:-1]
+            self.typed_at = self.clock()
+        elif key == curses.KEY_UP:
+            self._move(shown, current, -1)
+        elif key == curses.KEY_DOWN:
+            self._move(shown, current, 1)
+        elif isinstance(key, str) and key.isprintable():
+            self.text += key
+            self.typed_at = self.clock()
+
+    # --- The search of the server --------------------------------------------
+
+    def _search_busy(self) -> bool:
+        """True while a search runs or waits for a pause in the typing."""
+        with self._lock:
+            if self._searching:
+                return True
+        text = self.text.strip()
+        if self.search is None or len(text) < SEARCH_MIN:
+            return False
+        return self.results is None or self.results[:2] != (text, "hybrid")
+
+    def _search_tick(self) -> None:
+        """Take the result of the last search, and start the search that the
+        filter text wants: `text` after a short pause in the typing, then
+        `hybrid` after a longer one."""
+        self._take_search()
+        text = self.text.strip()
+        search = self.search
+        if search is None or len(text) < SEARCH_MIN:
+            return
+        done = self.results[1] if self.results and self.results[0] == text else None
+        idle = self.clock() - self.typed_at
+        mode: SearchMode
+        if done != "hybrid" and idle >= HYBRID_DELAY:
+            mode = "hybrid"
+        elif done is None and idle >= TEXT_DELAY:
+            mode = "text"
+        else:
+            return
+        if self._asked == (text, mode):
+            return
+        with self._lock:
+            if self._searching:
+                return
+            self._searching = True
+        self._asked = (text, mode)
+
+        def work() -> None:
+            try:
+                result: SearchResponse | Exception = search(text, mode)
+            except Exception as exc:  # noqa: BLE001 - `_take_search` shows it
+                result = exc
+            with self._lock:
+                self._search_result = (text, mode, result)
+                self._searching = False
+
+        self.run_load(work)
+        self._take_search()
+
+    def _take_search(self) -> None:
+        with self._lock:
+            found = self._search_result
+            self._search_result = None
+        if found is None:
+            return
+        text, mode, result = found
+        if isinstance(result, Exception):
+            log.info("search: %s", result)
+            self.status = "the search failed"
+            return
+        if text != self.text.strip():
+            return
+        loaded = {r.session_id: r for r in self.found}
+        missing = [
+            r["session"]
+            for r in result["results"]
+            if r["session"]["session_id"] not in loaded
+        ]
+        made = (
+            {r.session_id: r for r in self.rows_of(missing)}
+            if missing and self.rows_of is not None
+            else {}
+        )
+        out: list[Row] = []
+        for r in result["results"]:
+            sid = r["session"]["session_id"]
+            row = loaded.get(sid) or made.get(sid)
+            if row is None:
+                continue
+            first = r["snippets"][0]["text"] if r["snippets"] else ""
+            out.append(replace(row, snippet=first))
+        self.results = (text, mode, out)
 
     def _current(self, shown: list[Row]) -> Row | None:
         for r in shown:
@@ -1397,31 +1572,6 @@ class Picker:
             except (EOFError, KeyboardInterrupt):
                 pass
 
-    def _read_line(self, scr: Any, prompt: str) -> str:
-        """A line of text at the bottom of the screen. Esc gives no text."""
-        height, width = scr.getmaxyx()
-        text = ""
-        scr.timeout(-1)
-        try:
-            while True:
-                _put(scr, height - 1, 0, (prompt + text)[: width - 1], 0, width)
-                scr.clrtoeol()
-                try:
-                    key = scr.get_wch()
-                except curses.error:
-                    # A signal, for example after Ctrl+Z and `fg`.
-                    continue
-                if key in ("\n", "\r", curses.KEY_ENTER):
-                    return text
-                if key == "\x1b":
-                    return ""
-                if key in ("\x7f", "\b", curses.KEY_BACKSPACE):
-                    text = text[:-1]
-                elif isinstance(key, str) and key.isprintable():
-                    text += key
-        finally:
-            scr.timeout(1000)
-
     def _draw(self, scr: Any, shown: list[Row], current: Row | None) -> None:
         height, width = scr.getmaxyx()
         scr.erase()
@@ -1464,14 +1614,25 @@ class Picker:
         note = self.status
         if self._refreshing():
             note = f"{note} · {REFRESHING}" if note else REFRESHING
+        with self._lock:
+            searching = self._searching
+        if searching:
+            note = f"{note} · {SEARCHING}" if note else SEARCHING
         _put(scr, height - 2, 0, note, curses.A_BOLD, width)
-        footer = TREE_FOOTER if self.tree_mode else FOOTER
-        _put(scr, height - 1, 0, footer, curses.A_DIM, width)
+        if self.editing:
+            _put(scr, height - 1, 0, f"/{self.text}", 0, width)
+            used = len(self.text) + 1
+            _put(scr, height - 1, used, f"   {EDIT_FOOTER}", curses.A_DIM, width)
+        else:
+            footer = TREE_FOOTER if self.tree_mode else FOOTER
+            _put(scr, height - 1, 0, footer, curses.A_DIM, width)
         scr.refresh()
 
     def _heading(self, r: Row) -> str | None:
         """The heading of the part of the list that has the row, or None for
         the tree of projects."""
+        if r.session_id in self.search_ids:
+            return SEARCH_TITLE
         if recently_done(r.summary):
             return RECENT_TITLE
         return None if self.tree_mode else GROUP_TITLES[r.group]
@@ -1519,9 +1680,13 @@ class Picker:
         title = _clean(r.title)[: max(0, room - prefix)]
         middle.append((title, grey if done_root else 0))
         title = "".join(t for t, _ in middle)
-        note = _clean(cells[5])
-        if note and room - len(title) > 2:
-            middle.append((f"  {note}"[: room - len(title)], self._color("grey")))
+        grey = self._color("grey")
+        if r.snippet:
+            middle += _snippet_segments(r.snippet, room - len(title), grey)
+        else:
+            note = _clean(cells[5])
+            if note and room - len(title) > 2:
+                middle.append((f"  {note}"[: room - len(title)], grey))
         used = sum(len(t) for t, _ in middle)
         middle.append((" " * max(0, room - used), 0))
         return left + middle + right
@@ -1653,6 +1818,23 @@ def _put(scr: Any, y: int, x: int, text: str, attr: int, width: int) -> None:
         pass
 
 
+def _snippet_segments(snippet: str, room: int, color: int) -> list[tuple[str, int]]:
+    """The segments of a snippet in the note column, in `room` characters:
+    the match in bold."""
+    head, _, rest = snippet.partition(SNIPPET_START)
+    match, _, tail = rest.partition(SNIPPET_END)
+    parts = [("  " + _clean(head), color), (_clean(match), color | curses.A_BOLD)]
+    parts.append((_clean(tail), color))
+    out: list[tuple[str, int]] = []
+    for text, attr in parts:
+        if room <= 0:
+            break
+        if text:
+            out.append((text[:room], attr))
+            room -= len(text[:room])
+    return out
+
+
 def load_rows(
     state: State,
     drivers: Mapping[str, Driver],
@@ -1681,6 +1863,8 @@ class Source:
     # `GET /hosts`.
     hosts: Callable[[], list[dict[str, Any]]]
     remotes: Callable[[Sequence[Mapping[str, Any]]], Mapping[str, Remote]]
+    # The hosts of the last list (`GET /hosts`).
+    records: Sequence[Mapping[str, Any]] = ()
 
     def load(self) -> list[Row]:
         """Read the server first, then this host, so that the local state is
@@ -1689,6 +1873,7 @@ class Source:
         only in the thread that opened it."""
         found = self.sessions()
         records = self.hosts()
+        self.records = records
         with closing(State(self.state.directory)) as own:
             own.put(self.key, json.dumps({"sessions": found, "hosts": records}))
             return self._rows(own, found, records)
@@ -1702,7 +1887,14 @@ class Source:
             records = list(body["hosts"])
         except (ValueError, KeyError, TypeError):
             return []
+        self.records = records
         return self._rows(self.state, found, records)
+
+    def rows_of(self, found: list[SessionSummary]) -> list[Row]:
+        """The rows of sessions that the list did not read, for example the
+        results of a search, with the state of this host now. Only in the
+        main thread."""
+        return self._rows(self.state, found, self.records)
 
     def _rows(
         self,

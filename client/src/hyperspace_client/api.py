@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from collections.abc import Iterator
 from typing import Any, Self, cast
@@ -26,6 +27,7 @@ from hyperspace_protocol import (
     ForkEvent,
     GenerationCause,
     GenerationInfo,
+    GenerationText,
     HeartbeatRequest,
     HeartbeatResponse,
     HostInfo,
@@ -37,6 +39,8 @@ from hyperspace_protocol import (
     ProjectRequest,
     RootBody,
     RootRequest,
+    SearchMode,
+    SearchResponse,
     SessionList,
     SessionMetadata,
     SessionStateBody,
@@ -44,6 +48,9 @@ from hyperspace_protocol import (
     StatusEvent,
     StatusRequest,
     TeleportResponse,
+    TextCoverage,
+    TextCoverageList,
+    TextUpload,
     WakeRequestBody,
     WakeResponse,
     encode_workspace,
@@ -81,6 +88,15 @@ class AppendConflict(ApiError):
         super().__init__(409, "conflict", f"generation length is {length}")
         self.length = length
         self.session = session
+
+
+class TextGap(ApiError):
+    """`409 text_gap`: a text upload does not start at the coverage end of
+    the generation. The client continues from `end`."""
+
+    def __init__(self, detail: str, end: int) -> None:
+        super().__init__(409, "text_gap", detail)
+        self.end = end
 
 
 class StatusConflict(ApiError):
@@ -151,6 +167,9 @@ class Api:
         detail = str(body.get("detail", response.text[:200]))
         if response.status_code == 409 and code == "conflict":
             raise AppendConflict(int(body.get("length", 0)), body.get("session"))
+        if response.status_code == 409 and code == "text_gap":
+            coverage = body.get("coverage") or {}
+            raise TextGap(detail, int(coverage.get("end", 0)))
         if response.status_code == 409 and code == "stale_status":
             raise StatusConflict(detail, body.get("status"))
         if response.status_code == 409 and code == "stale_project":
@@ -429,6 +448,47 @@ class Api:
         )
         self._raise(response)
         return response.content
+
+    # --- Search ------------------------------------------------------------
+
+    def text_coverage(self, harness: str, sid: str) -> dict[str, GenerationText]:
+        """The coverage of each generation of the logs of the session."""
+        body = cast(
+            TextCoverageList, self._json("GET", self._s(harness, sid) + "/text")
+        )
+        return body["generations"]
+
+    def put_text(
+        self, harness: str, sid: str, generation: str, upload: TextUpload
+    ) -> TextCoverage:
+        """Send the passages of a range of a generation. Raise `TextGap`."""
+        data = json.dumps(upload).encode()
+        return cast(
+            TextCoverage,
+            self._json(
+                "PUT",
+                self._s(harness, sid) + f"/generations/{generation}/text",
+                content=self._zstd.compress(data),
+                headers={
+                    "Content-Encoding": "zstd",
+                    "Content-Type": "application/json",
+                },
+            ),
+        )
+
+    def search(
+        self,
+        query: str,
+        mode: SearchMode = "text",
+        limit: int | None = None,
+        harness: str | None = None,
+    ) -> SearchResponse:
+        params: dict[str, str] = {"q": query, "mode": mode}
+        if limit is not None:
+            params["limit"] = str(limit)
+        if harness is not None:
+            params["harness"] = harness
+        return cast(SearchResponse, self._json("GET", "/search", params=params))
 
     # --- Blobs -------------------------------------------------------------
 

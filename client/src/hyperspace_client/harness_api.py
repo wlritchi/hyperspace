@@ -7,11 +7,12 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 8 of the interface (`API_VERSION`). The `hooks` part
+This is version 9 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
-tick of the launcher.
+tick of the launcher. The `search` part extracts the text of the logs for
+the transcript search (see the transcript search spec).
 """
 
 from __future__ import annotations
@@ -44,13 +45,14 @@ from hyperspace_client.kits.tmux import (
     TmuxError,
     tmux_config,
 )
+from hyperspace_protocol import MAX_PASSAGE, PassageRole
 
 if TYPE_CHECKING:
     from hyperspace_client.config import Config
     from hyperspace_client.launch_common import Detach
     from hyperspace_client.state import State
     from hyperspace_client.sync import Context
-    from hyperspace_protocol import Launch, LaunchRequest, UnclosedSession
+    from hyperspace_protocol import Launch, LaunchRequest, Passage, UnclosedSession
 
 # The kits that this module re-exports (see "Drivers" in the harness plugins
 # spec).
@@ -66,9 +68,11 @@ __all__ = [
     "cli_path",
     "holders",
     "locks_unavailable",
+    "make_passage",
     "parse_locks",
     "plugin_version",
     "process_start",
+    "record_lines",
     "session_vars",
     "started_at",
     "tmux_config",
@@ -76,7 +80,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 8
+API_VERSION = 9
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -588,6 +592,55 @@ class Tail(Protocol):
         ...
 
 
+class Search(Protocol):
+    """The `search` part: the text of the logs for the transcript search."""
+
+    # A name and a version of the extraction, for example "myharness/1".
+    # A change of the extraction changes it, so that a backfill extracts the
+    # text again.
+    extractor: str
+
+    def indexed(self, rel_path: str) -> bool:
+        """True for a log whose text the search indexes."""
+        ...
+
+    def passages(self, data: bytes) -> list[Passage]:
+        """The passages of the complete records in `data`, which starts at a
+        record boundary, with offsets in `data`. A line that is not a
+        complete record gives no passage."""
+        ...
+
+
+def record_lines(data: bytes) -> list[tuple[int, int, bytes]]:
+    """The lines of `data` that are not empty, as (start, end, line), with
+    the offsets of the line in `data`. A last line with no newline is not a
+    complete record, and is not in the list."""
+    out: list[tuple[int, int, bytes]] = []
+    start = 0
+    while True:
+        end = data.find(b"\n", start)
+        if end < 0:
+            return out
+        line = data[start:end]
+        if line.strip():
+            out.append((start, end + 1, line))
+        start = end + 1
+
+
+def make_passage(start: int, end: int, role: PassageRole, text: str) -> Passage | None:
+    """A passage of `text` without the spaces at its ends, cut to
+    `MAX_PASSAGE` bytes. None if the text is empty."""
+    text = text.strip()
+    if not text:
+        return None
+    raw = text.encode("utf-8", "replace")
+    if len(raw) > MAX_PASSAGE:
+        text = raw[: MAX_PASSAGE - 3].decode("utf-8", "ignore") + "…"
+    else:
+        text = raw.decode("utf-8")
+    return {"start": start, "end": end, "role": role, "text": text}
+
+
 class Integration(Protocol):
     """The `integration` part: the plugin of Hyperspace in the harness."""
 
@@ -1015,6 +1068,7 @@ class Harness:
     tail: Callable[[HarnessContext], Tail] | None = None
     sync: Callable[[HarnessContext], SyncSteps] | None = None
     backfill: Callable[[HarnessContext], Backfill] | None = None
+    search: Callable[[HarnessContext], Search] | None = None
 
     @property
     def process_noun(self) -> str:

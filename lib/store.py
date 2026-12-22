@@ -3498,16 +3498,17 @@ class Store:
         gen = self._gen_in_session(key, generation)
         return gen.fork_offset, gen.length
 
-    def log_generations(self, key: SessionKey) -> list[str]:
-        """The ids of the generations of the logs of the session. Use it in
-        an authorized read."""
+    def log_generations(self, key: SessionKey) -> dict[str, tuple[str, int, int]]:
+        """The path of the log, the length and the fork offset of each
+        generation of the logs of the session. Use it in an authorized
+        read."""
         session = self._require_session(key)
         rows = self._db.execute(
-            "SELECT g.id FROM generations g JOIN files f ON g.file = f.id "
-            "WHERE f.session = ?",
+            "SELECT g.id, f.path, g.length, g.fork_offset FROM generations g "
+            "JOIN files f ON g.file = f.id WHERE f.session = ?",
             (session["id"],),
         ).fetchall()
-        return [r["id"] for r in rows]
+        return {r["id"]: (r["path"], r["length"], r["fork_offset"]) for r in rows}
 
     @_reading
     def generation_owners(

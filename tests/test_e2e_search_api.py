@@ -163,7 +163,17 @@ LINES = [b'{"n": 1}\n', b'{"n": 2}\n', b'{"n": 3}\n']
 def test_coverage_rules(env: Env) -> None:
     gen = log_session(env, SID, LINES)
     r = env.client.get(f"{s(SID)}/text", headers=env.h("laptop"))
-    assert r.json() == {"generations": {}}
+    assert r.json() == {
+        "generations": {
+            gen: {
+                "path": "transcript.jsonl",
+                "length": 27,
+                "fork_offset": 0,
+                "extractor": "",
+                "end": 0,
+            }
+        }
+    }
     r = upload(
         env,
         SID,
@@ -202,7 +212,17 @@ def test_coverage_rules(env: Env) -> None:
     )
     assert r.json()["end"] == 27
     r = env.client.get(f"{s(SID)}/text", headers=env.h("laptop"))
-    assert r.json() == {"generations": {gen: {"extractor": "test/1", "end": 27}}}
+    assert r.json() == {
+        "generations": {
+            gen: {
+                "path": "transcript.jsonl",
+                "length": 27,
+                "fork_offset": 0,
+                "extractor": "test/1",
+                "end": 27,
+            }
+        }
+    }
     assert ids(search(env, "first reply")) == [(SID, "text")]
     # A new extractor starts at the fork offset and replaces the passages.
     r = upload(

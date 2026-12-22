@@ -11,7 +11,13 @@ from typing import Any, cast
 import httpx
 
 from hyperspace_client.api import ApiError
-from hyperspace_client.builtin.claude_code import backfill, children, hooks, launcher
+from hyperspace_client.builtin.claude_code import (
+    backfill,
+    children,
+    hooks,
+    launcher,
+    search,
+)
 from hyperspace_client.builtin.claude_code.adapter import (
     HARNESS as NAME,
 )
@@ -248,4 +254,5 @@ HARNESS = Harness(
     tail=Tail,
     sync=Sync,
     backfill=Backfill,
+    search=search.Search,
 )

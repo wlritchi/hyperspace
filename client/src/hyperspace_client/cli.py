@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from types import EllipsisType
@@ -31,6 +31,7 @@ from hyperspace_client import (
     projects,
     reach,
     registry,
+    textsync,
 )
 from hyperspace_client import config as config_mod
 from hyperspace_client.api import MAX_PAGE, Api, ApiError, NotFound, ProjectConflict
@@ -46,6 +47,7 @@ from hyperspace_client.harness_api import (
     HarnessContext,
     LocalSession,
     Restorer,
+    Search,
     SyncSteps,
     require,
 )
@@ -72,13 +74,18 @@ from hyperspace_protocol import (
     CAP_LAUNCH,
     CAP_LIST_CURSOR,
     CAP_PROJECTS,
+    CAP_SEARCH,
     CAP_SESSION_ORIGIN,
     CAP_SESSION_STATUS,
     ROOT,
+    SNIPPET_END,
+    SNIPPET_START,
     STATUSES,
     Launch,
     LaunchRequest,
     ProjectEvent,
+    SearchMode,
+    SearchResponse,
     SessionStateBody,
     SessionSummary,
     StatusEvent,
@@ -198,6 +205,13 @@ def _sync_steps(cfg: Config, name: str) -> SyncSteps | None:
     return harness.sync(_hctx(cfg, harness))
 
 
+def _search_part(cfg: Config, name: str) -> Search | None:
+    harness = registry.find(name)
+    if harness is None or harness.search is None:
+        return None
+    return harness.search(_hctx(cfg, harness))
+
+
 def resolve_workspace(
     ctx: Context, session: LocalSession, cwd: str | None, event: str | None
 ) -> str:
@@ -249,6 +263,9 @@ def _sync_one(
     steps = _sync_steps(cfg, session.harness)
     if steps is not None:
         steps.after_sync(ctx, session)
+    search = _search_part(cfg, session.harness)
+    if search is not None:
+        textsync.after_sync(ctx, search, session)
     if result.uploaded:
         log.info(
             "%s: uploaded %d bytes in %d files",
@@ -1163,6 +1180,158 @@ def cmd_tail(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+# --- Search --------------------------------------------------------------------------------
+
+
+def snippet_text(text: str, bold: bool) -> str:
+    """A snippet of the search for the terminal: the match in bold, or with
+    no mark."""
+    on, off = ("\x1b[1m", "\x1b[0m") if bold else ("", "")
+    head, _, rest = text.partition(SNIPPET_START)
+    match, _, tail = rest.partition(SNIPPET_END)
+    if not rest:
+        return printable(text)
+    return f"{printable(head)}{on}{printable(match)}{off}{printable(tail)}"
+
+
+def cmd_search(args: argparse.Namespace, cfg: Config) -> int:
+    url, token = cfg.require_server()
+    with Api(url, token) as api:
+        api.require_capability(CAP_SEARCH)
+        body = api.search(
+            args.query, "text" if args.text else "hybrid", args.limit, args.harness
+        )
+    if args.json:
+        print(json.dumps(body, indent=2))
+        return 0
+    return print_search(body, args.text)
+
+
+def print_search(body: SearchResponse, text_only: bool) -> int:
+    """Print the results of a search: one line for each session, and its
+    snippets under it."""
+    if not body["results"]:
+        print("no sessions match", file=sys.stderr)
+        return 1
+    now = time.time()
+    bold = sys.stdout.isatty()
+    rows = [["SESSION", "MATCH", "STATUS", "AGE", "TITLE"]]
+    for result in body["results"]:
+        _, _, cells = status_row(result["session"], now, STALLED_AFTER * 60)
+        rows.append([cells[0], result["match"], cells[1], cells[3], cells[4]])
+    widths = [max(len(printable(r[i])) for r in rows) for i in range(len(rows[0]))]
+    for i, row in enumerate(rows):
+        print(
+            "  ".join(
+                printable(c).ljust(w) for c, w in zip(row, widths, strict=True)
+            ).rstrip()
+        )
+        if i == 0:
+            continue
+        for snippet in body["results"][i - 1]["snippets"]:
+            print(f"    {snippet['role']}: {snippet_text(snippet['text'], bold)}")
+    if not body["semantic"] and not text_only:
+        print("(no semantic search on this server yet)", file=sys.stderr)
+    return 0
+
+
+def cmd_backfill_search(args: argparse.Namespace, cfg: Config) -> int:
+    filters: dict[str, str | list[str]] = {}
+    if args.since:
+        try:
+            age = parse_age(args.since)
+        except ValueError as exc:
+            raise Exit(2, str(exc)) from None
+        since = datetime.now(UTC) - timedelta(seconds=age)
+        filters["since"] = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+    harnesses = [
+        h
+        for h in registry.harnesses()
+        if h.search is not None and (args.harness is None or h.name == args.harness)
+    ]
+    if not harnesses:
+        raise Exit(2, "no harness plugin gives the text for search")
+    url, token = cfg.require_server()
+    with Api(url, token) as api:
+        sent, sessions = backfill_search(api, cfg, harnesses, filters, args.dry_run)
+    verb = "would send" if args.dry_run else "sent"
+    print(
+        f"{verb} the text of {sent} log bytes in {sessions} sessions", file=sys.stderr
+    )
+    return 0
+
+
+def backfill_search(
+    api: Api,
+    cfg: Config,
+    harnesses: Sequence[Harness],
+    filters: dict[str, str | list[str]],
+    dry_run: bool,
+) -> tuple[int, int]:
+    """Send the text of the sessions of `harnesses` that the server has no
+    text of. Return the number of log bytes and of sessions."""
+    api.require_capability(CAP_SEARCH)
+    sent = sessions = 0
+    for harness in harnesses:
+        hctx = _hctx(cfg, harness)
+        search = require(harness, "search", harness.search)(hctx)
+        files = harness.files(hctx)
+        for summary in api.all_sessions(None, harness=harness.name, **filters):
+            sid = summary["session_id"]
+            count = _backfill_session(api, search, files, harness.name, sid, dry_run)
+            if count:
+                sessions += 1
+                sent += count
+                print(f"{sid}: {count} bytes", file=sys.stderr)
+    return sent, sessions
+
+
+def _backfill_session(
+    api: Api,
+    search: Search,
+    files: Adapter,
+    harness: str,
+    sid: str,
+    dry_run: bool,
+) -> int:
+    """Send the text of the logs of one session that the server has no text
+    of. Return the number of log bytes."""
+    try:
+        coverage = api.text_coverage(harness, sid)
+    except NotFound:
+        return 0
+    total = 0
+    for gen, info in coverage.items():
+        if not search.indexed(info["path"]):
+            continue
+        start = (
+            info["end"]
+            if info["extractor"] == search.extractor
+            else info["fork_offset"]
+        )
+        if start >= info["length"]:
+            continue
+        total += info["length"] - start
+        if dry_run:
+            continue
+        path = info["path"]
+        target = textsync.Target(
+            harness,
+            sid,
+            gen,
+            info["length"],
+            lambda a, b, gen=gen: _read_range(api, sid, gen, a, b, harness),
+            lambda data, path=path: files.commit_boundary(path, data),
+        )
+        try:
+            textsync.send(api, search, target, start)
+        except ApiError as exc:
+            if exc.status == 429:
+                raise
+            log.warning("%s: generation %s: %s", sid, gen, exc)
+    return total
+
+
 # --- Projects ------------------------------------------------------------------------------
 
 
@@ -1629,8 +1798,18 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             except Exit as exc:
                 return exc.message
 
+        def search(query: str, mode: SearchMode) -> SearchResponse:
+            return ctx.api.search(query, mode)
+
         return attach.Picker(
-            load, actions, cells, last_turns, tree_mode=tree_mode, saved=source.saved
+            load,
+            actions,
+            cells,
+            last_turns,
+            tree_mode=tree_mode,
+            saved=source.saved,
+            search=search if ctx.api.has_capability(CAP_SEARCH) else None,
+            rows_of=source.rows_of,
         ).run()
     finally:
         ctx.api.close()
@@ -2516,6 +2695,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("session", nargs="?")
     p.add_argument("-n", type=int, default=3, help="the number of turns (default 3)")
     p.set_defaults(func=cmd_tail)
+
+    p = sub.add_parser(
+        "search", help="find sessions by their titles, notes and transcripts"
+    )
+    p.add_argument("query")
+    p.add_argument(
+        "--text",
+        action="store_true",
+        help="only the text search: no ranking by meaning",
+    )
+    p.add_argument("--harness")
+    p.add_argument("--limit", type=int, help="the most sessions (default 50)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser(
+        "backfill-search",
+        help="send the transcript text for search of sessions that have none",
+    )
+    p.add_argument("--harness")
+    p.add_argument(
+        "--since",
+        metavar="AGE",
+        help="only sessions with an append in this time, for example 30d",
+    )
+    p.add_argument(
+        "--dry-run", action="store_true", help="show the amount, and send nothing"
+    )
+    p.set_defaults(func=cmd_backfill_search)
 
     p = sub.add_parser(
         "backfill-status",

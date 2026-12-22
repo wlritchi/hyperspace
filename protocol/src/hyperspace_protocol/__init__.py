@@ -1183,11 +1183,23 @@ class TextCoverage(TypedDict):
     end: int
 
 
-class TextCoverageList(TypedDict):
-    """The body of `GET /sessions/{harness}/{sid}/text`: only the
-    generations that have coverage."""
+class GenerationText(TypedDict):
+    """The coverage of one generation of a log. `extractor` is empty and
+    `end` is `fork_offset` if the generation has no coverage."""
 
-    generations: dict[str, TextCoverage]
+    # The session file path of the log.
+    path: str
+    length: int
+    fork_offset: int
+    extractor: str
+    end: int
+
+
+class TextCoverageList(TypedDict):
+    """The body of `GET /sessions/{harness}/{sid}/text`: each generation of
+    the logs of the session."""
+
+    generations: dict[str, GenerationText]
 
 
 class Snippet(TypedDict):

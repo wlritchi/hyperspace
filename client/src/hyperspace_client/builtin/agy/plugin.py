@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 from hyperspace_client import config as config_mod
-from hyperspace_client.builtin.agy import driver, hooks, install
+from hyperspace_client.builtin.agy import driver, hooks, install, search
 from hyperspace_client.builtin.agy.adapter import HARNESS as NAME
 from hyperspace_client.builtin.agy.adapter import LOG, SESSION_ENV, Agy
 from hyperspace_client.builtin.agy.settings import SETTINGS
@@ -175,4 +175,5 @@ HARNESS = Harness(
     driver=Driver,
     integration=Integration,
     tail=Tail,
+    search=search.Search,
 )

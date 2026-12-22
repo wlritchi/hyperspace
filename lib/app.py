@@ -1218,8 +1218,19 @@ def create_app(
             principal.read,
             lambda: store.log_generations(key),
         )
-        coverage = await run_in_threadpool(store.search_index().coverage, generations)
-        body: TextCoverageList = {"generations": coverage}
+        coverage = await run_in_threadpool(
+            store.search_index().coverage, list(generations)
+        )
+        body: TextCoverageList = {"generations": {}}
+        for gen, (path, length, fork_offset) in generations.items():
+            found = coverage.get(gen)
+            body["generations"][gen] = {
+                "path": path,
+                "length": length,
+                "fork_offset": fork_offset,
+                "extractor": found["extractor"] if found is not None else "",
+                "end": found["end"] if found is not None else fork_offset,
+            }
         return JSONResponse(body)
 
     @authed("append", "read")
