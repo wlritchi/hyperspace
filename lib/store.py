@@ -55,6 +55,7 @@ from hyperspace_protocol import (
     Liveness,
     LogManifest,
     Manifest,
+    PassageRange,
     Placement,
     PlacementCause,
     ProjectEvent,
@@ -80,7 +81,7 @@ from hyperspace_protocol import (
 )
 from objects import ObjectStore
 from projects import Graph, Node
-from search import SEARCH_FILE, SearchIndex
+from search import SEARCH_FILE, SearchIndex, TextPart
 
 # One activity record after the branch point makes a branch meaningful.
 MEANINGFUL_ACTIVITY = 1
@@ -3553,6 +3554,48 @@ class Store:
         Use it in an authorized read."""
         gen = self._gen_in_session(key, generation)
         return gen.fork_offset, gen.length
+
+    def read_passages(
+        self, key: SessionKey, generation: str, start: int, end: int | None, limit: int
+    ) -> PassageRange:
+        """The passages of bytes `[start, end)` of a generation, including the
+        passages of the prefix that it inherits from its parents (see
+        "Passage read" in the transcript search spec).
+
+        Use it in `existing_authorized`: a purge deletes the generations from
+        the index before it deletes their search rows, so a purge cannot
+        commit while this transaction finds the generations and reads the
+        passages."""
+        gen = self._gen_in_session(key, generation)
+        if end is None or end > gen.length:
+            end = gen.length
+        if start > end:
+            raise StoreError("bad_range", "invalid range")
+        parts: list[TextPart] = []
+        g = gen
+        hi = end
+        cap: int | None = None
+        while True:
+            lo = max(start, g.fork_offset)
+            if lo < hi:
+                parts.append(TextPart(g.id, lo, hi, cap))
+            hi = min(hi, g.fork_offset)
+            if g.parent is None or start >= hi:
+                break
+            # The record across the fork offset can be different in the
+            # child, so a passage of a parent must end before it.
+            cap = hi
+            g = self._gen(g.parent)
+        read = self.search_index().read_passages(parts, start, limit, MAX_BODY)
+        return {
+            "generation": gen.id,
+            "length": gen.length,
+            "fork_offset": gen.fork_offset,
+            "start": read.start,
+            "end": end,
+            "covered": read.covered,
+            "passages": read.passages,
+        }
 
     def log_generations(self, key: SessionKey) -> dict[str, tuple[str, int, int]]:
         """The path of the log, the length and the fork offset of each

@@ -23,6 +23,8 @@ from pathlib import Path
 from hyperspace_protocol import (
     SNIPPET_END,
     SNIPPET_START,
+    CoveredPart,
+    Passage,
     PassageRole,
     TextCoverage,
     TextUpload,
@@ -89,6 +91,12 @@ _MIGRATIONS: list[list[str]] = [
         "CREATE INDEX vectors_model ON vectors (model, account, id)",
         "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     ],
+    # A passage read takes the passages of a generation by `start`, from the
+    # end.
+    [
+        "CREATE INDEX passages_range ON passages (generation, start)",
+        "DROP INDEX passages_generation",
+    ],
 ]
 
 
@@ -122,6 +130,27 @@ class PassageRow:
     session_id: str
     role: PassageRole
     text: str
+
+
+@dataclass(frozen=True)
+class TextPart:
+    """The part of a passage read in one generation: the passages that start
+    in `[start, end)` and, if `cap` is set, end at or before `cap`."""
+
+    generation: str
+    start: int
+    end: int
+    cap: int | None
+
+
+@dataclass(frozen=True)
+class PassageRead:
+    """The answer to a passage read. `start` is the start of the range that
+    the answer covers in full."""
+
+    start: int
+    covered: list[CoveredPart]
+    passages: list[Passage]
 
 
 @dataclass(frozen=True)
@@ -351,6 +380,82 @@ class SearchIndex:
                 (_json_list(list(ids)),),
             ).fetchall()
         return {r["id"]: _passage(r) for r in rows}
+
+    def read_passages(
+        self, parts: Sequence[TextPart], start: int, limit: int, budget: int
+    ) -> PassageRead:
+        """The passages of `parts`, with the rules of "Passage read" in the
+        spec. `parts` are in the order from the end of the range to its
+        `start`. If the answer has more than `limit` passages or `budget`
+        bytes of text, keep the passages nearest to the end, and never
+        separate the passages of one record."""
+        kept: list[Passage] = []  # From the end.
+        size = 0
+        cut = False
+
+        def keep(group: list[Passage], group_size: int) -> bool:
+            nonlocal size
+            if kept and (len(kept) + len(group) > limit or size + group_size > budget):
+                return False
+            kept.extend(group)
+            size += group_size
+            return True
+
+        with self._read() as db:
+            coverage = {
+                r["generation"]: r
+                for r in db.execute(
+                    'SELECT generation, extractor, "end" FROM coverage '
+                    "WHERE generation IN (SELECT value FROM json_each(?))",
+                    (_json_list([part.generation for part in parts]),),
+                )
+            }
+            for part in parts:
+                sql = (
+                    'SELECT start, "end", role, text FROM passages '
+                    "WHERE generation = ? AND start >= ? AND start < ?"
+                )
+                params: list[object] = [part.generation, part.start, part.end]
+                if part.cap is not None:
+                    sql += ' AND "end" <= ?'
+                    params.append(part.cap)
+                sql += " ORDER BY start DESC, id DESC"
+                group: list[Passage] = []
+                group_size = 0
+                for r in db.execute(sql, params):
+                    if group and r["start"] != group[0]["start"]:
+                        if not keep(group, group_size):
+                            cut = True
+                            break
+                        group, group_size = [], 0
+                    group.append(
+                        {
+                            "start": r["start"],
+                            "end": r["end"],
+                            "role": r["role"],
+                            "text": r["text"],
+                        }
+                    )
+                    group_size += len(r["text"].encode("utf-8"))
+                if not cut and group and not keep(group, group_size):
+                    cut = True
+                if cut:
+                    break
+        if cut:
+            start = kept[-1]["start"]
+        covered: list[CoveredPart] = []
+        for part in reversed(parts):
+            found = coverage.get(part.generation)
+            if found is None:
+                continue
+            lo = max(part.start, start)
+            hi = min(part.end, found["end"])
+            if lo < hi:
+                covered.append(
+                    {"start": lo, "end": hi, "extractor": found["extractor"]}
+                )
+        kept.reverse()
+        return PassageRead(start, covered, kept)
 
     # --- Text search ------------------------------------------------------
 

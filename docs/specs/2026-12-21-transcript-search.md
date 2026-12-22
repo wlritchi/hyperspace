@@ -27,6 +27,9 @@ matches. The user cannot find a session by what was said in it.
 - `hyperspace search QUERY` gives the same results on the command line.
 - The server stays a store that does not parse transcripts. The harness
   plugins extract the text.
+- A reader that has no plugin for the harness of a session (for example a
+  mobile app and a harness of a third party) can show the passages of the
+  session as its text.
 - The embedding model and the vector store are behind small interfaces. A
   later change can add a remote Ollama server, an embedding API of a third
   party, or a vector database, as a setting of the server.
@@ -34,7 +37,9 @@ matches. The user cannot find a session by what was said in it.
 ## Non-goals
 
 - Answers to questions about transcripts (retrieval for an LLM).
-- Search inside one session (`hyperspace tail` and the harness do that).
+- Search inside one session (`hyperspace tail` and the harness do that). A
+  reader can get the passages of a range of a log (see "Passage read"), but
+  the server does not search them.
 - Search of tool results, files and blobs. They are large, and most of their
   text is output of programs.
 - A server that makes the text of old sessions itself. Only clients run
@@ -231,11 +236,12 @@ implements the same interface.
 
 ### HTTP API
 
-| Method and path                                        | Scope            | Purpose                                                 |
-| ------------------------------------------------------ | ---------------- | ------------------------------------------------------- |
-| `GET /sessions/{harness}/{sid}/text`                   | `read`           | The coverage of each generation of the session          |
-| `PUT /sessions/{harness}/{sid}/generations/{gen}/text` | `append`, `read` | Add the passages of a range of a generation (see below) |
-| `GET /search?q=&mode=&limit=&harness=`                 | `read`           | Search (see "Search")                                   |
+| Method and path                                                           | Scope            | Purpose                                                      |
+| ------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------ |
+| `GET /sessions/{harness}/{sid}/text`                                      | `read`           | The coverage of each generation of the session               |
+| `PUT /sessions/{harness}/{sid}/generations/{gen}/text`                    | `append`, `read` | Add the passages of a range of a generation (see below)      |
+| `GET /sessions/{harness}/{sid}/generations/{gen}/text?start=&end=&limit=` | `read`           | The passages of a range of a generation (see "Passage read") |
+| `GET /search?q=&mode=&limit=&harness=`                                    | `read`           | Search (see "Search")                                        |
 
 The capability is `search`. A server without it gives no search, and the
 client keeps the filter of today.
@@ -268,6 +274,67 @@ more: it does not read the manifest.
 The server cannot check that the text is the text of the log. A credential
 that can append to a session can put any text in its search data. This is the
 same trust as for the log itself.
+
+### Passage read
+
+The capability is `passages`. A server with it gives the passages of a range
+of a generation to a reader:
+`GET /sessions/{harness}/{sid}/generations/{gen}/text?start=S&end=E&limit=N`.
+
+- `S` and `E` are byte offsets in the generation, as for
+  `GET .../generations/{gen}`. The defaults are 0 and the length of the
+  generation. The server makes `E` the length if it is more. If `S` is more
+  than `E`, the server answers `400 bad_range`.
+- A passage is in the range if its `start` is in `[S, E)`. Its `end` can be
+  after `E`: the reader can ask for a range that does not end at a record
+  boundary.
+- The range includes the bytes that the generation inherits. The passages of
+  the bytes before the fork offset come from the parent generation (and from
+  its parents), as the bytes do. A passage of a parent is in the range only if
+  it ends at or before the fork offset. Thus a record across the fork offset
+  has no passage there.
+- `N` is the most passages, default 500, at most `MAX_PASSAGE_READ` (2000).
+  The text of the passages is also at most 8 MiB of UTF-8. If the range has
+  more, the server gives the passages nearest to `E` and moves `start` of the
+  answer to the `start` of the first passage that it gives. It does not
+  separate the passages of one record (the same `start`), and it always gives
+  the passages of at least one record. The server cuts at the start of the
+  range because a reader usually shows the last turns first. To show more, the
+  reader asks for the range `[S, start)`.
+
+The answer:
+
+```
+{"generation": "<gen>", "length": L, "fork_offset": F,
+ "start": S, "end": E,
+ "covered": [{"start": A, "end": B, "extractor": "…"}],
+ "passages": [{"start", "end", "role", "text"}]}
+```
+
+- `passages` are in the order of `start`.
+- `covered` gives the parts of `[start, end)` that have passages, in the order
+  of `start`: for each generation of the range, the part before its coverage
+  end. All passages that start in a covered part are in the answer. A part of
+  the range that is not covered has no text on the server yet (the client did
+  not send it, or the generation has no coverage). The reader uses its own
+  fallback for that part, for example its best guess from the log. The
+  `extractor` of a part tells which plugin made its text.
+- A generation without coverage, and a log that the plugin does not index,
+  give no `covered` parts and no `passages`. This is not an error.
+
+Access and audit:
+
+- The credential needs `read`, and the session must be readable by it, as for
+  a log read. A generation of another session gives `404`, the same answer as
+  a generation that does not exist.
+- The server writes one read audit row, `what = "text:<gen>"`, as it writes
+  `log:<gen>` for a log read.
+- The server reads the passages while it holds the index transaction that
+  finds the generation and its parents and writes the audit row. A purge
+  deletes the generation from the index before it deletes the search rows, and
+  it waits for that transaction. Thus the answer never has a passage of a
+  purged generation. Generation ids are unique, so the rows that a stopped
+  purge left (see "Purges") belong to no generation that the server can find.
 
 ### Search
 
@@ -399,6 +466,8 @@ has the capability `search`:
 ## Compatibility
 
 - A client without search support ignores the new capability.
+- A reader asks for passages only from a server with the capability
+  `passages`. An older server answers `405` for the route.
 - A new client with an old server: no capability, no search requests, no text
   uploads.
 - A plugin of interface version 8 does not load in a client of version 9. The
@@ -414,6 +483,8 @@ has the capability `search`:
    FTS5 index, the sync step, the backfill, and the text group of the search.
 3. Embeddings: the embedder and vector index interfaces, the local provider,
    the embed worker, and `hybrid` mode.
+4. Passage read: the read route for the passages of a range, and the
+   capability `passages`.
 
 ## Decisions
 

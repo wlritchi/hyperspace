@@ -49,6 +49,9 @@ CAP_PROJECTS = "projects"
 # `GET /search`, the text routes of a session, and `text=` for `GET
 # /sessions` (see the transcript search spec).
 CAP_SEARCH = "search"
+# `GET /sessions/{harness}/{sid}/generations/{gen}/text`: the passages of a
+# range of a generation (see "Passage read" in the transcript search spec).
+CAP_PASSAGES = "passages"
 CAPABILITIES = [
     CAP_WORKSPACE_UTF8,
     CAP_RESTORE_PRECONDITION,
@@ -62,6 +65,7 @@ CAPABILITIES = [
     CAP_HEARTBEAT_HARNESSES,
     CAP_PROJECTS,
     CAP_SEARCH,
+    CAP_PASSAGES,
 ]
 
 # The project that means "the root session of the account". Session ids are
@@ -88,6 +92,10 @@ MAX_PASSAGE = 16 * 1024
 MAX_EXTRACTOR_LENGTH = 64
 # The most passages of one text upload.
 MAX_PASSAGES = 20000
+# The default and the most passages of one passage read. The text of one
+# read is also at most `MAX_BODY` bytes.
+DEFAULT_PASSAGE_READ = 500
+MAX_PASSAGE_READ = 2000
 MAX_SEARCH_QUERY = 500
 MAX_SEARCH_LIMIT = 200
 # The marks around the match in a snippet of a text match.
@@ -1200,6 +1208,27 @@ class TextCoverageList(TypedDict):
     the logs of the session."""
 
     generations: dict[str, GenerationText]
+
+
+class CoveredPart(TypedDict):
+    """A part of a passage read whose passages are all in the answer."""
+
+    start: int
+    end: int
+    extractor: str
+
+
+class PassageRange(TypedDict):
+    """The body of `GET /sessions/{harness}/{sid}/generations/{gen}/text`.
+    `start` is more than the requested start if the limit cut the answer."""
+
+    generation: str
+    length: int
+    fork_offset: int
+    start: int
+    end: int
+    covered: list[CoveredPart]
+    passages: list[Passage]
 
 
 class Snippet(TypedDict):

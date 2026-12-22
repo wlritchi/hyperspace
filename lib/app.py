@@ -44,6 +44,7 @@ from finder import Finder
 from hyperspace_protocol import (
     API_PREFIX,
     CAPABILITIES,
+    DEFAULT_PASSAGE_READ,
     HEADER_ACTIVITY,
     HEADER_BASE_LENGTH,
     HEADER_SHA256,
@@ -52,6 +53,7 @@ from hyperspace_protocol import (
     LIVENESS_STATES,
     MAX_BODY,
     MAX_HEARTBEAT_HARNESSES,
+    MAX_PASSAGE_READ,
     MAX_REACH_ENTRIES,
     MAX_SEARCH_LIMIT,
     MAX_SEARCH_QUERY,
@@ -1234,6 +1236,26 @@ def create_app(
             }
         return JSONResponse(body)
 
+    @authed("read")
+    async def get_passages(request: Request, principal: Principal) -> Response:
+        key = session_key(request, principal)
+        generation = validate_id(request.path_params["gen"])
+        start = int_param(request, "start", 0) or 0
+        end = int_param(request, "end", None)
+        limit = int_param(request, "limit", DEFAULT_PASSAGE_READ)
+        if limit is None or limit < 1:
+            raise ApiError("bad_request", "limit must be at least 1")
+        limit = min(limit, MAX_PASSAGE_READ)
+        body = await run_in_threadpool(
+            store.existing_authorized,
+            key,
+            principal.host,
+            principal.read,
+            lambda: store.read_passages(key, generation, start, end, limit),
+            f"text:{generation}",
+        )
+        return JSONResponse(body)
+
     @authed("append", "read")
     async def put_text(request: Request, principal: Principal) -> Response:
         key = session_key(request, principal)
@@ -1541,6 +1563,7 @@ def create_app(
         Route(f"{s}/generations/{{gen}}/append", post_append, methods=["POST"]),
         Route(f"{s}/generations/{{gen}}", get_generation, methods=["GET"]),
         Route(f"{s}/generations/{{gen}}/text", put_text, methods=["PUT"]),
+        Route(f"{s}/generations/{{gen}}/text", get_passages, methods=["GET"]),
         Route(f"{s}/text", get_text, methods=["GET"]),
         Route(f"{s}/blobs/{{path:path}}", put_blob, methods=["PUT"]),
         Route(f"{s}/blobs/{{path:path}}", get_blob, methods=["GET"]),

@@ -25,6 +25,7 @@ from app import Settings, create_app
 from embedding import EmbedWorker, HashEmbedder, chunks
 from finder import Finder
 from hyperspace_protocol import SNIPPET_END, SNIPPET_START
+from search import TextPart
 from store import SessionKey, Store
 from vectors import MemoryVectorIndex
 
@@ -60,6 +61,7 @@ def env(tmp_path: Path) -> Iterator[Env]:
         "laptop": ("laptop", {"append", "read", "grant"}, "all"),
         "agent": ("agent-1", {"append", "read", "grant"}, "granted"),
         "reader": ("reader", {"read"}, "all"),
+        "writer": ("writer", {"append"}, "all"),
     }
     tokens: dict[str, str] = {}
     creds: list[Credential] = []
@@ -122,6 +124,41 @@ def log_session(env: Env, sid: str, lines: list[bytes], who: str = "laptop") -> 
         content=data,
     )
     assert r.status_code == 200, r.text
+    return gen
+
+
+def append(env: Env, sid: str, gen: str, base: int, data: bytes) -> None:
+    r = env.client.post(
+        f"{s(sid)}/generations/{gen}/append",
+        headers=env.h(
+            "laptop",
+            WS,
+            **{
+                "Hyperspace-Base-Length": str(base),
+                "Hyperspace-Sha256": hashlib.sha256(data).hexdigest(),
+            },
+        ),
+        content=data,
+    )
+    assert r.status_code == 200, r.text
+
+
+def fork(env: Env, sid: str, parent: str, fork_offset: int, data: bytes) -> str:
+    """Make a generation of the log of `sid` from `parent` at `fork_offset`,
+    with its own bytes `data`, and return it."""
+    r = env.client.post(
+        f"{s(sid)}/generations",
+        headers=env.h("laptop", WS),
+        json={
+            "path": "transcript.jsonl",
+            "parent": parent,
+            "fork_offset": fork_offset,
+            "cause": "rewrite",
+        },
+    )
+    assert r.status_code == 200, r.text
+    gen = r.json()["id"]
+    append(env, sid, gen, fork_offset, data)
     return gen
 
 
@@ -468,3 +505,214 @@ def test_chunks() -> None:
     assert [len(p) for p in parts] == [2000, 2000, 500]
     assert parts[1].startswith(text[1800:1810])
     assert parts[-1].endswith(text[-10:])
+
+
+def read(env: Env, sid: str, gen: str, who: str = "laptop", **params: int) -> Any:
+    r = env.client.get(
+        f"{s(sid)}/generations/{gen}/text", headers=env.h(who), params=params
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def texts(body: Any) -> list[str]:
+    return [p["text"] for p in body["passages"]]
+
+
+def three_records(env: Env) -> str:
+    """A log of `LINES` with passages for the first two records: one for the
+    first, and two (one record, two tool calls) for the second."""
+    gen = log_session(env, SID, LINES)
+    r = upload(
+        env,
+        SID,
+        gen,
+        {
+            "extractor": "test/1",
+            "start": 0,
+            "end": 18,
+            "passages": [
+                passage(0, 9, "a prompt", "user"),
+                passage(9, 18, "Read a.py", "tool"),
+                passage(9, 18, "Read b.py", "tool"),
+            ],
+        },
+    )
+    assert r.status_code == 200, r.text
+    return gen
+
+
+ALL = ["a prompt", "Read a.py", "Read b.py"]
+
+
+def test_passage_read_range(env: Env) -> None:
+    gen = three_records(env)
+    body = read(env, SID, gen)
+    assert body == {
+        "generation": gen,
+        "length": 27,
+        "fork_offset": 0,
+        "start": 0,
+        "end": 27,
+        # The last record has no text yet.
+        "covered": [{"start": 0, "end": 18, "extractor": "test/1"}],
+        "passages": [
+            passage(0, 9, "a prompt", "user"),
+            passage(9, 18, "Read a.py", "tool"),
+            passage(9, 18, "Read b.py", "tool"),
+        ],
+    }
+    # A passage is in the range if its start is.
+    body = read(env, SID, gen, start=9)
+    assert texts(body) == ["Read a.py", "Read b.py"]
+    assert body["covered"] == [{"start": 9, "end": 18, "extractor": "test/1"}]
+    assert texts(read(env, SID, gen, start=10, end=18)) == []
+    assert texts(read(env, SID, gen, end=5)) == ["a prompt"]
+    body = read(env, SID, gen, start=20, end=100)
+    assert (body["start"], body["end"], body["covered"]) == (20, 27, [])
+    r = env.client.get(
+        f"{s(SID)}/generations/{gen}/text",
+        headers=env.h("laptop"),
+        params={"start": 10, "end": 5},
+    )
+    assert r.status_code == 400
+    assert r.json()["error"] == "bad_range"
+    # Each read gets an audit row; the refused read gets none.
+    rows = env.store._db.execute(
+        "SELECT session_id, what FROM read_audit WHERE what LIKE 'text:%'"
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [(SID, f"text:{gen}")] * 5
+
+
+def test_passage_read_limits(env: Env) -> None:
+    gen = three_records(env)
+    # The limit keeps the passages nearest to the end, and keeps the
+    # passages of one record together.
+    body = read(env, SID, gen, limit=2)
+    assert body["start"] == 9
+    assert texts(body) == ["Read a.py", "Read b.py"]
+    assert body["covered"] == [{"start": 9, "end": 18, "extractor": "test/1"}]
+    # One record is more than the limit: it comes whole.
+    assert texts(read(env, SID, gen, limit=1)) == ["Read a.py", "Read b.py"]
+    # The reader asks for the rest.
+    body = read(env, SID, gen, end=9, limit=1)
+    assert (body["start"], texts(body)) == (0, ["a prompt"])
+    assert texts(read(env, SID, gen, limit=100000)) == ALL
+    for bad in ("0", "x", "-1"):
+        r = env.client.get(
+            f"{s(SID)}/generations/{gen}/text",
+            headers=env.h("laptop"),
+            params={"limit": bad},
+        )
+        assert r.status_code == 400, bad
+    # The byte budget cuts as the limit does.
+    index = env.store.search_index()
+    part = TextPart(gen, 0, 27, None)
+    got = index.read_passages([part], 0, 100, len("Read a.pyRead b.py"))
+    assert (got.start, [p["text"] for p in got.passages]) == (
+        9,
+        ["Read a.py", "Read b.py"],
+    )
+    got = index.read_passages([part], 0, 100, 1)
+    assert [p["text"] for p in got.passages] == ["Read a.py", "Read b.py"]
+
+
+def test_passage_read_access(env: Env) -> None:
+    gen = three_records(env)
+    assert texts(read(env, SID, gen, who="reader")) == ALL
+    url = f"{s(SID)}/generations/{gen}/text"
+    assert env.client.get(url, headers=env.h("writer")).status_code == 403
+    # The agent cannot read the session of the laptop: the same answer as a
+    # session that does not exist.
+    assert env.client.get(url, headers=env.h("agent")).status_code == 404
+    other = log_session(env, OTHER, LINES)
+    r = env.client.get(f"{s(OTHER)}/generations/{gen}/text", headers=env.h("laptop"))
+    assert r.status_code == 404
+    r = env.client.get(f"{s(SID)}/generations/{other}/text", headers=env.h("laptop"))
+    assert r.status_code == 404
+    # A purged generation is gone, also when its search rows stay.
+    index = env.store.search_index()
+    env.store._search = None
+    (env.store.data_dir / "search.sqlite3").rename(env.store.data_dir / "aside")
+    env.store.purge_generation(SessionKey("default", "claude-code", SID), gen, "x")
+    (env.store.data_dir / "aside").rename(env.store.data_dir / "search.sqlite3")
+    env.store._search = index
+    assert index.generations() == {gen}
+    assert env.client.get(url, headers=env.h("laptop")).status_code == 404
+
+
+def test_passage_read_without_coverage(env: Env) -> None:
+    gen = log_session(env, SID, LINES)
+    body = read(env, SID, gen)
+    assert (body["start"], body["end"], body["covered"], body["passages"]) == (
+        0,
+        27,
+        [],
+        [],
+    )
+
+
+def test_passage_read_fork(env: Env) -> None:
+    gen = three_records(env)
+    upload(
+        env,
+        SID,
+        gen,
+        {
+            "extractor": "test/1",
+            "start": 18,
+            "end": 27,
+            "passages": [passage(18, 27, "parent reply")],
+        },
+    )
+    child = fork(env, SID, gen, 18, b'{"n": 4}\n')
+    # The child has no text yet: the parent covers its prefix.
+    body = read(env, SID, child)
+    assert (body["generation"], body["length"], body["fork_offset"]) == (
+        child,
+        27,
+        18,
+    )
+    assert texts(body) == ALL
+    assert body["covered"] == [{"start": 0, "end": 18, "extractor": "test/1"}]
+    r = upload(
+        env,
+        SID,
+        child,
+        {
+            "extractor": "test/2",
+            "start": 18,
+            "end": 27,
+            "passages": [passage(18, 27, "child reply")],
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = read(env, SID, child)
+    assert texts(body) == [*ALL, "child reply"]
+    assert body["covered"] == [
+        {"start": 0, "end": 18, "extractor": "test/1"},
+        {"start": 18, "end": 27, "extractor": "test/2"},
+    ]
+    body = read(env, SID, child, start=9, end=20)
+    assert texts(body) == ["Read a.py", "Read b.py", "child reply"]
+    assert body["covered"] == [
+        {"start": 9, "end": 18, "extractor": "test/1"},
+        {"start": 18, "end": 20, "extractor": "test/2"},
+    ]
+    # The limit cuts across the generations, from the end.
+    body = read(env, SID, child, limit=3)
+    assert (body["start"], texts(body)) == (
+        9,
+        ["Read a.py", "Read b.py", "child reply"],
+    )
+    # The parent keeps its own passages.
+    assert texts(read(env, SID, gen, start=18)) == ["parent reply"]
+    # A fork inside a record: the passages of the parent record across the
+    # fork offset are not in the child.
+    inner = fork(env, SID, gen, 13, b'x": 9}\n')
+    body = read(env, SID, inner)
+    assert texts(body) == ["a prompt"]
+    assert body["covered"] == [{"start": 0, "end": 13, "extractor": "test/1"}]
+    # A fork of a fork reads through both parents.
+    grandchild = fork(env, SID, child, 27, b'{"n": 5}\n')
+    assert texts(read(env, SID, grandchild)) == [*ALL, "child reply"]
