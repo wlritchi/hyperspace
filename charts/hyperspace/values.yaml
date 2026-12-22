@@ -90,6 +90,32 @@ accountsSecrets: []
 
 extraEnv: []
 
+# Probes of the server container. Each value is a Kubernetes probe. Helm
+# merges your value with these defaults. To use another handler, set
+# `httpGet` to null and set the new handler. To remove a probe, set the probe
+# to null.
+#
+# Before it listens, the server opens the index and checks the generation
+# files on the volume. On a new node or on slow storage, this can take
+# minutes; the log lines "startup: ..." give the time of each step. The
+# other probes start after the startup probe succeeds.
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 5
+  failureThreshold: 60
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 10
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 30
+
 resources: {}
 
 nodeSelector: {}

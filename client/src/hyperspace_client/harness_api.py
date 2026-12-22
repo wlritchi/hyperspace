@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 10 of the interface (`API_VERSION`). The `hooks` part
+This is version 11 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -82,7 +82,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 10
+API_VERSION = 11
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -806,15 +806,20 @@ class NewStart:
     """The result of `Driver.start_new`: the new process, else the reason of
     the failure. `session` is the new session, if the harness made it before
     its first message. The project that the user selected goes to
-    `session`, else to the first session of the process `live.pid`. With
-    neither, it goes to the session that `Driver.settle` gives: the attach
-    command itself starts the process, so the driver knows no pid."""
+    `session`, else to the first session of the process `live.pid`. If
+    both are None, the attach command itself starts the process. Then the
+    project goes to the session that `find_session` finds during the
+    attach, else to the session that `Driver.settle` gives."""
 
     live: Live | None = None
     session: str | None = None
     reason: str | None = None
     # The driver's name of the process, also after a failure.
     handle: str | None = None
+    # The new session, if the process has one now, else None. `attach` calls
+    # it from a different thread while the user is attached, with the state
+    # of that thread.
+    find_session: Callable[[State], str | None] | None = None
 
     @property
     def pid(self) -> int | None:

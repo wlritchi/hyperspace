@@ -153,7 +153,10 @@ generation id, and the index is the source of truth:
   generations after the index transaction commits. `scripts/purge.py` does the
   same, because it uses the same store code.
 - At start, the server deletes the search rows of generations that are not in
-  the index. This removes rows that a stop between the two commits left.
+  the index. This removes rows that a stop between the two commits left. The
+  sweep reads the generation of each passage, so it runs in a background
+  thread and does not delay the listen. Search results go through the index
+  (see the next rule), so a purged text does not show before the sweep ends.
 - Each search result goes through the index: the server maps the generation of
   each hit to its session in the index, and drops a hit whose generation is
   not there. Thus a purged text never shows, also before the clean-up.

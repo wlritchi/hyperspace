@@ -67,6 +67,20 @@ still fit: give the pod a memory request that covers the page caches above and
 the index. For the lowest latency, put the PVC on storage with a low read
 latency.
 
+Before it listens, the server opens its databases and checks the generation
+files on the PVC. It logs each step with its time and the bytes that it read
+from storage, for example
+`startup: recover the generation files: 1.204s, read 1310720 bytes from storage`,
+and a last line `startup: all steps before listen`. On network storage with a
+cold page cache (a new pod or a new node), these bytes set the start time: at
+160 KB/s, 1 MB takes about 6 seconds. The startup probe of the chart lets the
+server start for 5 minutes. To change it, set the value `startupProbe` (also
+`readinessProbe` and `livenessProbe`); Helm merges your value into the
+default. The first start after an upgrade from 0.43 or older reads all
+segments of the index once, to fill a new column; on slow storage, it takes as
+long as a start of the older server. At a graceful stop, the server empties
+its SQLite WAL files, so that the next start does not read them back.
+
 Transcript search (see the
 [transcript search spec](specs/2026-12-21-transcript-search.md)) keeps its
 data in `search.sqlite3` on the PVC. For semantic search, the server downloads

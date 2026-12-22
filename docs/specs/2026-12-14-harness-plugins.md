@@ -303,7 +303,7 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 10
+### Interface version 11
 
 Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
@@ -321,9 +321,11 @@ so that the agy and Codex drivers run on macOS. Version 9 adds the optional
 [transcript search spec](2026-12-21-transcript-search.md)). Version 10 gives a
 driver with no hooks a kit in `maintain`, and adds the optional `close` of the
 driver part and `no_restore` (see the
-[observed sessions spec](2026-12-16-observed-sessions.md)). The other parts
-wrap the code of the built-in harnesses, so that the phases change no
-behavior. Version 10 is different from the sections below in these points:
+[observed sessions spec](2026-12-16-observed-sessions.md)). Version 11 adds
+`find_session` to `NewStart`, so that a new Codex thread gets its project
+while the user is attached. The other parts wrap the code of the built-in
+harnesses, so that the phases change no behavior. Version 11 is different from
+the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -389,9 +391,14 @@ behavior. Version 10 is different from the sections below in these points:
   sessions spec.
 - `start_new` can give a `NewStart` with a `live` that has no pid and no
   session, if the attach command itself starts the process (Codex). Then
-  `attach` gives the project that the user selected to the session of
-  `settle`, and sends it at once, because the sync of the first message can be
-  done already.
+  `NewStart.find_session(state)` gives the new session when the process has
+  one, else None. While the user is attached, `attach` calls it every 2
+  seconds in a thread of its own, with a state of that thread. When it gives a
+  session, `attach` gives that session the project that the user selected, and
+  sends it at once, because the sync of the first message can be done already.
+  If no session is found before the attach ends, `attach` gives the project to
+  the session of `settle`. While the search runs, the log records do not go to
+  stderr, because the harness has the screen.
 - `sync` has `before_sweep(ctx)`, which links the child sessions of Claude
   Code (see "Changes to the adapter"), and `after_sync(ctx, session)`, which
   ends a session that continued in a background job of Claude Code.
@@ -957,8 +964,10 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   rollout that did not exist at the start, with a thread id from after the
   start (X-23), the workspace as its `cwd`, no parent, and no launch link. If
   there is none, the TUI got no message: Codex wrote no rollout, and the
-  daemon unloads the thread (X-12). `attach` gives the project to the new
-  thread (see "Interface version 10"). The user selected this on 2026-12-15.
+  daemon unloads the thread (X-12). `find_session` of the `NewStart` uses the
+  same rule, so that the new thread gets its project soon after its first
+  message (see "Interface version 11"). The settle alone is too late: a TUI
+  can stay attached for days.
 - `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
   `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the
   settings is not the home of the environment, the command starts with

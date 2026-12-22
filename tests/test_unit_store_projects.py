@@ -439,18 +439,27 @@ def test_a_restart_repairs_the_project_copies(tmp_path: Path) -> None:
         make(store, "p")
         make(store, "s")
         move(store, "s", "p")
+        make(store, "t")
+        move(store, "t", "p")
     # An older server purges `s` and keeps its events, and makes a new `s`.
+    # It also writes copies that are not current.
     with closing(sqlite3.connect(data / "index.sqlite3", isolation_level=None)) as db:
         db.execute("DELETE FROM metadata_events")
         db.execute("DELETE FROM sessions WHERE session_id = 's'")
         db.execute("UPDATE sessions SET project = 'q' WHERE session_id = 'p'")
+        db.execute("UPDATE sessions SET project = NULL WHERE session_id = 't'")
     # The start of the store repairs the index.
     Store(data, clock=Clock()).close()
     with closing(sqlite3.connect(data / "index.sqlite3")) as db:
-        assert db.execute("SELECT COUNT(*) FROM project_events").fetchone() == (0,)
+        assert db.execute(
+            "SELECT COUNT(*) FROM project_events WHERE session_id = 's'"
+        ).fetchone() == (0,)
         assert db.execute(
             "SELECT project FROM sessions WHERE session_id = 'p'"
         ).fetchone() == (None,)
+        assert db.execute(
+            "SELECT project FROM sessions WHERE session_id = 't'"
+        ).fetchone() == ("p",)
 
 
 def test_the_requests_are_checked() -> None:

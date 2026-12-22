@@ -171,6 +171,13 @@ class SearchIndex:
                 db.execute("ROLLBACK")
                 raise
 
+    def checkpoint(self) -> bool:
+        """Empty the WAL file. Return False if a reader or a writer blocked
+        it."""
+        with self._lock:
+            row = self._writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return row[0] == 0
+
     @contextmanager
     def _write(self) -> Generator[sqlite3.Connection]:
         with self._lock:
