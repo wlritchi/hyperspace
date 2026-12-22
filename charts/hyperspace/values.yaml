@@ -57,6 +57,13 @@ server:
   embedder: ""
   # The threads of the local embedding model. Empty for the default (2).
   embedThreads: ""
+  # A directory in the container with the files of the embedding model, for
+  # a server that must not use Hugging Face. When set, the server never
+  # downloads the model: it checks the files against the hashes that it
+  # keeps, and loads them. The model must be one that the server pins (the
+  # default model is). Use a path on the data volume (for example
+  # /data/model-files) or mount a volume with extraVolumes. Empty: download.
+  localModelDir: ""
 
 # Prometheus metrics on a separate port. The Service has the port, and the
 # Ingress does not route it. The endpoint has no authentication, so let only
@@ -89,6 +96,11 @@ metrics:
 accountsSecrets: []
 
 extraEnv: []
+
+# More volumes of the pod, and their mounts in the server container. For
+# example, a read-only volume with the files of server.localModelDir.
+extraVolumes: []
+extraVolumeMounts: []
 
 # Probes of the server container. Each value is a Kubernetes probe. Helm
 # merges your value with these defaults. To use another handler, set

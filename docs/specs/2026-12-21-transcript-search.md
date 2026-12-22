@@ -179,8 +179,8 @@ class Embedder(Protocol):
     def embed_query(self, text: str) -> Vectors: ...  # one row
 ```
 
-`make_embedder(spec, model_dir, threads)` makes one from the setting
-`HYPERSPACE_EMBEDDER`:
+`make_embedder(spec, model_dir, threads, local_dir)` makes one from the
+setting `HYPERSPACE_EMBEDDER`:
 
 - `fastembed:<model>`: a local ONNX model through `fastembed`. The server
   downloads the model on first use into `HYPERSPACE_MODEL_DIR` (default
@@ -189,6 +189,19 @@ class Embedder(Protocol):
   not set, the server sets it to `<model dir>/huggingface` at startup: the
   download also writes logs and staging files there, and the container of the
   chart has a read-only root file system.
+
+  If `HYPERSPACE_LOCAL_MODEL_DIR` is set, the server never downloads the
+  model, and it does not use `HYPERSPACE_MODEL_DIR`. It loads the model files
+  from that directory, which has the layout of the Hugging Face repository of
+  the ONNX files (for example `tokenizer.json` and `onnx/model.onnx`). The
+  server keeps the SHA-256 of each file that `fastembed` reads, for a fixed
+  revision of the repository (`PINNED_MODELS` in `lib/embedding.py`). Before
+  the first use, it checks each file. If a file is missing or has a different
+  hash, the embed worker logs the names of the bad files and tries again later
+  (see "Embed worker"); the server does not load the model. A model that has
+  no pinned files does not start the server. The server also sets
+  `HF_HUB_OFFLINE=1`, and it writes nothing in the directory.
+
 - `hash[:<dimensions>]`: a deterministic bag-of-words vector, for tests. It
   needs no model.
 - `none`: no embeddings; no semantic search.

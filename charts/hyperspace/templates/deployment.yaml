@@ -77,7 +77,8 @@ spec:
                 "HYPERSPACE_SLOW_REQUEST_SECONDS" .Values.server.slowRequestSeconds
                 "HYPERSPACE_INDEX_WARM_SECONDS" .Values.server.indexWarmSeconds
                 "HYPERSPACE_EMBEDDER" .Values.server.embedder
-                "HYPERSPACE_EMBED_THREADS" .Values.server.embedThreads }}
+                "HYPERSPACE_EMBED_THREADS" .Values.server.embedThreads
+                "HYPERSPACE_LOCAL_MODEL_DIR" .Values.server.localModelDir }}
             {{- if $value }}
             - name: {{ $name }}
               value: {{ $value | quote }}
@@ -120,6 +121,9 @@ spec:
               mountPath: /etc/hyperspace/accounts.d
               readOnly: true
             {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -140,6 +144,9 @@ spec:
                   name: {{ . | quote }}
                   optional: true
               {{- end }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
