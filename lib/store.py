@@ -1086,6 +1086,14 @@ class Store:
             version = row["version"] if row else 0
             if row is None:
                 self._db.execute("INSERT INTO schema_version VALUES (0)")
+            if version == len(_MIGRATIONS):
+                return
+            # A migration can read all rows of a large table, which on slow
+            # storage takes minutes. These lines tell an operator why.
+            log.info(
+                "migrating the index from version %d to %d", version, len(_MIGRATIONS)
+            )
+            start = time.monotonic()
             for index in range(version, len(_MIGRATIONS)):
                 self._db.execute("BEGIN IMMEDIATE")
                 try:
@@ -1098,6 +1106,7 @@ class Store:
                 except BaseException:
                     self._db.execute("ROLLBACK")
                     raise
+            log.info("migrated the index in %.3fs", time.monotonic() - start)
 
     def _repair_copies(self) -> None:
         """Fill the copies of the latest status and metadata in the session

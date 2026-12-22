@@ -870,7 +870,9 @@ data. On network storage with a cold page cache, the bytes that these steps
 read set the time until the server listens. Thus the server logs each step,
 with its time and the bytes that it read from storage:
 `startup: <step>: <seconds>s, read <bytes> bytes from storage`. A last line
-gives the total from the start of the process.
+gives the total from the start of the process. A migration can read all rows
+of a large table, so the server also logs a line before the migrations of each
+database, and their time after them.
 
 Work that does not have to be done before the server accepts writes starts
 after these steps, in background threads: the sweep of the search data (see

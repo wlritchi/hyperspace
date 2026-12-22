@@ -156,7 +156,9 @@ def test_recovery_cuts_uncommitted_frames(tmp_path: Path) -> None:
     s.close()
 
 
-def test_the_migration_fills_the_frame_ends(tmp_path: Path) -> None:
+def test_the_migration_fills_the_frame_ends(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     data = tmp_path / "data"
     s = Store(data, clock=Clock())
     g = root(s)
@@ -173,7 +175,12 @@ def test_the_migration_fills_the_frame_ends(tmp_path: Path) -> None:
         db.execute("UPDATE schema_version SET version = ?", (len(_MIGRATIONS) - 1,))
     with open(log, "ab") as f:
         f.write(b"garbage from a write that did not commit")
-    s = Store(data, clock=Clock())
+    with caplog.at_level("INFO", "hyperspace.store"):
+        s = Store(data, clock=Clock())
+    # An operator sees why the first start after an upgrade is slow.
+    n = len(_MIGRATIONS)
+    assert f"migrating the index from version {n - 1} to {n}" in caplog.text
+    assert "migrated the index in " in caplog.text
     assert s.recover() == [g]
     assert log.stat().st_size == size
     assert s.read_log(KEY, g, 0, None) == b"one\ntwo\n"

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from search import Owner
+from search import _MIGRATIONS, SEARCH_FILE, Owner, SearchIndex
 from startup import StartupLog, process_age, read_bytes, start_search_sweep
 from store import Store
 
@@ -83,3 +83,17 @@ def test_the_process_counters() -> None:
     assert read is not None and read >= 0
     age = process_age()
     assert age is not None and 0 < age < 24 * 3600
+
+
+def test_a_search_migration_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, "search"):
+        SearchIndex(tmp_path / SEARCH_FILE)
+    n = len(_MIGRATIONS)
+    assert f"migrating the search data from version 0 to {n}" in caplog.text
+    assert "migrated the search data in " in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.INFO, "search"):
+        SearchIndex(tmp_path / SEARCH_FILE)
+    assert "migrat" not in caplog.text

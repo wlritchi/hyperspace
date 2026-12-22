@@ -76,10 +76,20 @@ cold page cache (a new pod or a new node), these bytes set the start time: at
 160 KB/s, 1 MB takes about 6 seconds. The startup probe of the chart lets the
 server start for 5 minutes. To change it, set the value `startupProbe` (also
 `readinessProbe` and `livenessProbe`); Helm merges your value into the
-default. The first start after an upgrade from 0.44 or older reads all
-segments of the index once, to fill a new column; on slow storage, it takes as
-long as a start of the older server. At a graceful stop, the server empties
-its SQLite WAL files, so that the next start does not read them back.
+default. At a graceful stop, the server empties its SQLite WAL files, so that
+the next start does not read them back.
+
+Before the server migrates a database, it logs
+`migrating the index from version N to M` or
+`migrating the search data from version N to M`. After the migration, it logs
+the time. A migration can read all rows of a large table. The first start
+after an upgrade from 0.44 or older has two such migrations: the index fills a
+new column from all segments, and the search data builds an index on all
+passages. On one deployment with about 350,000 passages, this start read 445
+MB and took 8 minutes, so the default startup probe was too short. For such an
+upgrade, set a longer startup probe first, for example
+`startupProbe: {periodSeconds: 20}` (20 minutes), and a Helm timeout that is
+longer than it. Remove it after the start.
 
 Transcript search (see the
 [transcript search spec](specs/2026-12-21-transcript-search.md)) keeps its

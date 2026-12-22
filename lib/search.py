@@ -15,6 +15,7 @@ import logging
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Generator, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -188,6 +189,16 @@ class SearchIndex:
         db.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER)")
         row = db.execute("SELECT version FROM schema_version").fetchone()
         version = row[0] if row is not None else 0
+        if version == len(_MIGRATIONS):
+            return
+        # A migration can read all passages, which on slow storage takes
+        # minutes. These lines tell an operator why.
+        log.info(
+            "migrating the search data from version %d to %d",
+            version,
+            len(_MIGRATIONS),
+        )
+        start = time.monotonic()
         for i in range(version, len(_MIGRATIONS)):
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -199,6 +210,7 @@ class SearchIndex:
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
+        log.info("migrated the search data in %.3fs", time.monotonic() - start)
 
     def checkpoint(self) -> bool:
         """Empty the WAL file. Return False if a reader or a writer blocked
