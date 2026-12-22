@@ -31,6 +31,7 @@ from hyperspace_client.harness_api import (
     Fork,
     LocalSession,
     RestoreRefused,
+    locks_unavailable,
 )
 from hyperspace_client.state import State
 from hyperspace_harness_codex import rollout
@@ -194,6 +195,9 @@ def test_the_move_aside_renames_each_rollout(tmp_path: Path) -> None:
     assert other.exists()
 
 
+# The host must tell which process holds a flock: Linux needs `/proc/locks`,
+# macOS needs `lsof`.
+@pytest.mark.skipif(locks_unavailable() is not None, reason="cannot read locks")
 def test_the_move_aside_refuses_a_loaded_thread(tmp_path: Path) -> None:
     write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))
     restorer = CodexRestorer(tmp_path)
