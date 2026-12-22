@@ -51,6 +51,12 @@ server:
   # Seconds between two reads of the index files, which keep their pages in
   # the page cache. "0" stops the reads. Empty for the default (30).
   indexWarmSeconds: ""
+  # The embedding model of semantic search: "fastembed:<model>" or "none".
+  # The server downloads the model into the data volume on first use. Empty
+  # for the default (fastembed:ibm-granite/granite-embedding-small-english-r2).
+  embedder: ""
+  # The threads of the local embedding model. Empty for the default (2).
+  embedThreads: ""
 
 # Prometheus metrics on a separate port. The Service has the port, and the
 # Ingress does not route it. The endpoint has no authentication, so let only

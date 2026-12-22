@@ -167,19 +167,19 @@ generation id, and the index is the source of truth:
 ```python
 class Embedder(Protocol):
     model: str          # stable id, recorded with each vector
-    dimensions: int
-    def embed_documents(self, texts: Sequence[str]) -> list[Vector]: ...
-    def embed_query(self, text: str) -> Vector: ...
+    def embed_documents(self, texts: Sequence[str]) -> Vectors: ...
+    def embed_query(self, text: str) -> Vectors: ...  # one row
 ```
 
-`make_embedder(spec, cache_dir)` makes one from the setting
+`make_embedder(spec, model_dir, threads)` makes one from the setting
 `HYPERSPACE_EMBEDDER`:
 
 - `fastembed:<model>`: a local ONNX model through `fastembed`. The server
   downloads the model on first use into `HYPERSPACE_MODEL_DIR` (default
   `$HYPERSPACE_DATA_DIR/models`). The default value of the setting is
   `fastembed:ibm-granite/granite-embedding-small-english-r2`.
-- `hash`: a deterministic bag-of-words vector, for tests. It needs no model.
+- `hash[:<dimensions>]`: a deterministic bag-of-words vector, for tests. It
+  needs no model.
 - `none`: no embeddings; no semantic search.
 
 The module imports `fastembed` only when the setting names it. A later
@@ -211,19 +211,17 @@ a semantic search gives the text results only (see "Search").
 
 ```python
 class VectorIndex(Protocol):
-    def add(self, rows: Sequence[tuple[int, int, Vector]]) -> None: ...
-        # (chunk id, passage id, vector)
-    def search(self, account: str, query: Vector, limit: int)
-        -> list[tuple[int, float]]: ...  # (passage id, score), best first
+    def search(self, account: str, query: Vectors, limit: int)
+        -> list[tuple[int, float]]: ...  # (passage id, similarity), best first
 ```
 
 The first implementation keeps the vectors of the current model in
 `search.sqlite3`, and in memory as one numpy matrix for each account. A search
 is a product of the matrix and the query: at 100,000 chunks of 384 dimensions
 this takes a few milliseconds. The server loads the matrix on the first search
-of an account, adds rows when the worker writes them, and loads again when the
-deletion counter changes. A later vector database implements the same
-interface.
+of an account, adds the rows that the worker wrote since then at each search,
+and loads again when the deletion counter changes. A later vector database
+implements the same interface.
 
 ### HTTP API
 
@@ -237,8 +235,10 @@ The capability is `search`. A server without it gives no search, and the
 client keeps the filter of today.
 
 `GET .../text` gives
-`{"generations": {"<gen>": {"extractor": "…", "end": N}}}`, with only the
-generations that have coverage.
+`{"generations": {"<gen>": {"path", "length", "fork_offset", "extractor", "end"}}}`
+for each generation of each log of the session. A generation without coverage
+has the extractor `""` and the end `fork_offset`. The backfill needs nothing
+more: it does not read the manifest.
 
 `PUT .../text` takes
 `{"extractor": "…", "start": S, "end": E, "passages": […]}`:
@@ -246,8 +246,10 @@ generations that have coverage.
 - The credential needs `append`, and the session must be readable by it. The
   upload does not need the lease: a backfill on one host adds text to sessions
   of other hosts.
+- The body is JSON, and can be zstd-compressed as for an append.
 - `E` must not be more than the length of the generation. Each passage must be
-  in `[S, E)`, in the order of `start`, with a valid role and text.
+  in `[S, E)`, in the order of `start`, with a valid role and text. An upload
+  has at most `MAX_PASSAGES` (20,000) passages.
 - If the generation's coverage has the same extractor: `S` must be the
   coverage end. If `E` is not more than the coverage end, the upload is a
   repeat, and the server answers 200 with no change. Otherwise, if `S` is not
@@ -287,13 +289,16 @@ The order:
    the server takes the best 200 passages by text and the best 200 passages by
    vector, makes each a ranked list of sessions, and joins the two lists with
    reciprocal rank fusion (k = 60). A session from the vectors only has the
-   match `semantic`. If the embedder is `none` or has no vectors yet, `hybrid`
-   gives the `text` results with `semantic: false`.
+   match `semantic`. At most 10 sessions come from the vectors only, and a
+   vector hit counts only if its similarity is more than `min_similarity`
+   (default 0), so that a query with no good match does not fill the results
+   with noise. If the embedder is `none` or has no vectors yet, `hybrid` gives
+   the `text` results with `semantic: false`.
 
-A snippet of a text match is the FTS5 snippet of the passage, with the match
-between the characters U+0002 and U+0003. A snippet of a semantic match is the
-start of the chunk. The client removes the two characters or shows the match
-in bold.
+A snippet of a text match is a window of the passage around the first match
+(40 characters before it, 160 after it), with the match between the characters
+U+0002 and U+0003. A snippet of a semantic match is the start of the chunk.
+The client removes the two characters or shows the match in bold.
 
 The server writes one read audit row (`what = "search"`) for each session of
 the results that has snippets, in one transaction for the request.
@@ -328,48 +333,55 @@ complete record. The Claude Code, agy and Codex plugins give it.
 After `sync_log` appends a log that the search part indexes, and the server
 has the capability `search`, the client sends the text of the new records:
 
-1. The client keeps the coverage end of each generation in its state (key
-   `search_text:<harness>:<sid>:<gen>`). If it has none, it reads the coverage
-   of the session from the server.
+1. The client keeps the extractor and the coverage end of each generation in
+   its state (key `search_text:<harness>:<sid>:<gen>`). If it has none, or its
+   extractor is different, it reads the coverage of the session from the
+   server.
 2. It reads the local file from the coverage end to the end of the appended
-   bytes, cut at the last record boundary, in parts of at most 4 MiB.
+   bytes, cut at the last record boundary, in parts of at most 2 MiB. A record
+   longer than a part is read whole.
 3. It sends the passages of each part. A `409 text_gap` gives the coverage end
    of the server; the client continues from it.
 
-The text step does not stop the sync. An error is logged, and the next sync,
-or a backfill, sends the text.
+The text step does not stop the sync of the session. An error is logged, and
+the next sync, or a backfill, sends the text. A `429` (the byte quota) stops a
+sweep, as it does for an append.
 
 ### Backfill
 
-`hyperspace backfill-search [--harness H] [--since DURATION]` sends the text
-of sessions that have none, or whose extractor is old. It reads the session
-list (all statuses), and for each session whose harness has a `search` part,
-the manifest. For each indexed log and each generation whose coverage is less
-than its length or has an old extractor, it reads the log bytes from the
-server (as `hyperspace tail` does), extracts and sends them. It shows its
+`hyperspace backfill-search [--harness H] [--since AGE] [--dry-run]` sends the
+text of sessions that have none, or whose extractor is old. It reads the
+session list (all statuses), and for each session whose harness has a `search`
+part, `GET .../text`. For each indexed log and each generation whose coverage
+is less than its length or has an old extractor, it reads the log bytes from
+the server (as `hyperspace tail` does), extracts and sends them. It shows its
 progress, and it can stop and start again: the coverage on the server is the
-progress.
+progress. With `--dry-run` it only counts the log bytes.
 
 The backfill reads each log through the server, so the server writes a read
 audit row for each one. A backfill of all sessions reads all main logs once.
 
 ### `hyperspace search`
 
-`hyperspace search QUERY [--text] [--limit N] [--json]` gives the results of
-`GET /search` in `hybrid` mode (with `--text`, `text` mode): one line for each
-session, as `hyperspace ls`, and its snippets under it.
+`hyperspace search QUERY [--text] [--harness H] [--limit N] [--json]` gives
+the results of `GET /search` in `hybrid` mode (with `--text`, `text` mode):
+one line for each session, as `hyperspace ls`, and its snippets under it.
 
 ### The attach list
 
-The filter (`/`) works as today on the loaded rows. In addition, when the
-server has the capability `search`:
+The filter (`/`) is a live edit: the list filters the loaded rows at each key,
+as the filter of today does on Enter. ↑ and ↓ move the selection, Enter ends
+the edit and keeps the filter, and Esc clears it. In addition, when the server
+has the capability `search`:
 
 - 300 ms after the last key, and if the filter text has at least 3 characters,
-  the list sends `GET /search?mode=text` in the thread of the list reads.
+  the list sends `GET /search?mode=text` in a thread.
 - 1500 ms after the last key, it sends `mode=hybrid`. Its results replace the
-  results of `text`.
-- A new key cancels the use of the answers of older queries. The list shows
-  only the answer for the current text.
+  results of `text`. The searches continue after the edit ends.
+- Only one search runs at a time. The list shows only the answer for the
+  current text, and ignores the answers for older texts.
+- A failed search shows `the search failed` on the status line, and does not
+  run again for the same text and mode.
 - Below the rows that the filter shows today, a group "Search" shows the
   results whose session is not one of those rows, in the order of the server.
   A row of this group shows the first snippet in the note column. A session

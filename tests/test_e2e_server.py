@@ -30,6 +30,8 @@ def server(tmp_path: Path) -> Iterator[tuple[str, Path, str]]:
         "HYPERSPACE_DATA_DIR": str(data),
         "HYPERSPACE_PORT": str(port),
         "HYPERSPACE_METRICS_PORT": str(metrics_port),
+        # No model download in the tests.
+        "HYPERSPACE_EMBEDDER": "hash",
     }
     proc = subprocess.Popen(
         ["uv", "run", "-qs", str(ROOT / "server/hyperspace-server.py")],
