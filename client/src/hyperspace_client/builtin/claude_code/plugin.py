@@ -95,6 +95,7 @@ class Driver:
         self.idle_stop: float = hctx.settings["idle_stop_minutes"] * 60.0
         self.config_dir = ClaudeCode().config_dir
         self.close_job: Callable[[Context, str], None] | None = self._close_job
+        self.close: Callable[[Context, str, float], str | None] | None = None
 
     def unavailable(self) -> str | None:
         if shutil.which(self.claude):

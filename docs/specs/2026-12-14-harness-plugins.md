@@ -303,12 +303,7 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-Version 9 is planned: see the
-[observed sessions spec](2026-12-16-observed-sessions.md). It gives a driver a
-kit in `maintain` for status and sync, an optional `close` after `done`, and
-the optional `no_restore`.
-
-### Interface version 8
+### Interface version 10
 
 Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
@@ -321,9 +316,14 @@ the restorer and the adapter for the Codex restore and fork (see "Changes to
 the adapter" and "Changes to the restorer"). Version 7 adds `other_copies` to
 the restorer, for an older copy of a Codex thread at its own place. Version 8
 adds the kits `locks_unavailable` and `ancestors`, and `holders` gets `pids`,
-so that the agy and Codex drivers run on macOS. The other parts wrap the code
-of the built-in harnesses, so that the phases change no behavior. Version 8 is
-different from the sections below in these points:
+so that the agy and Codex drivers run on macOS. Version 9 adds the optional
+`search` part (see the
+[transcript search spec](2026-12-21-transcript-search.md)). Version 10 gives a
+driver with no hooks a kit in `maintain`, and adds the optional `close` of the
+driver part and `no_restore` (see the
+[observed sessions spec](2026-12-16-observed-sessions.md)). The other parts
+wrap the code of the built-in harnesses, so that the phases change no
+behavior. Version 10 is different from the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -397,6 +397,17 @@ different from the sections below in these points:
   ends a session that continued in a background job of Claude Code.
 - `backfill` gives `select` and `run` of `hyperspace backfill-status`. Only
   Claude Code has it.
+- `maintain(live, kit)` gets a `TickKit`: `status(event)` queues the status
+  write of an event of the hook vocabulary, `end(session, note)` queues an
+  automatic `done`, and `sync(session)` asks for a sync. After `maintain`, the
+  core starts one checkpoint for each session of these calls (see "The tick
+  kit" in the observed sessions spec).
+- The driver part has `close`, None or a function that closes a session in the
+  harness after a `done` write of `hyperspace done` or
+  `hyperspace status done` (see "Close after done" in the observed sessions
+  spec).
+- `Harness` has `no_restore`: the refusal of restore, teleport and fork for a
+  harness with no `restorer` part.
 
 ## Parts
 
@@ -623,7 +634,7 @@ The primitives of a driver:
 | `live() -> dict[str, Live]`                       | The live sessions: the pid, `managed` (the driver started it), the `handle` (a job or a tmux session) |
 | `processes() -> int`                              | The number of processes of the harness on this host, for the cap                                      |
 | `unclosed()`                                      | The sessions that the driver did not close, with the reason, for the heartbeat                        |
-| `maintain(live)`                                  | Other work of each tick that only this harness has, for example the job records of Claude Code        |
+| `maintain(live, kit)`                             | Other work of each tick that only this harness has, for example the job records of Claude Code        |
 | `idle_since(sid, live) -> float \| None`          | The time at which the process became idle, or None. The core applies the stop rule                    |
 | `stop(sid, live)`                                 | Stop the process of a session and keep the session                                                    |
 | `resume(sid, prompt, home) -> bool`               | Give the session a process, with an optional first prompt                                             |
@@ -947,7 +958,7 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   start (X-23), the workspace as its `cwd`, no parent, and no launch link. If
   there is none, the TUI got no message: Codex wrote no rollout, and the
   daemon unloads the thread (X-12). `attach` gives the project to the new
-  thread (see "Interface version 8"). The user selected this on 2026-12-15.
+  thread (see "Interface version 10"). The user selected this on 2026-12-15.
 - `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
   `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the
   settings is not the home of the environment, the command starts with

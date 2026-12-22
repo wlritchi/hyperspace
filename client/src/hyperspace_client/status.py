@@ -255,6 +255,22 @@ def on_event(state: State, event: HookEvent) -> None:
     )
 
 
+def end(state: State, harness: str, session_id: str, note: str) -> bool:
+    """Queue an automatic `done` with `note` for a session that ended in the
+    harness, if the client does not know it as `done`. Return True if it
+    queued the write. A prompt of the user reopens the session, as for each
+    automatic `done`."""
+    # Read the queue before the record, as `on_event` does.
+    queued = state.wanted_status(harness, session_id)
+    record = state.session(harness, session_id)
+    if known_of(record, queued).status == "done":
+        return False
+    want = make_want("done", note=clean_note(printable(note)))
+    want["base_seq"] = seq(record.status)
+    queue(state, harness, session_id, want, queued)
+    return True
+
+
 def drop_queue(state: State, harness: str, session_id: str) -> None:
     """Remove the queued write of a session whose sync lock the caller
     holds. No write is in flight then, so no later write is on top of the

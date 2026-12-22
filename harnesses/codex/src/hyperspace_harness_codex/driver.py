@@ -41,6 +41,7 @@ from hyperspace_client.harness_api import (
     Restorer,
     Settled,
     Started,
+    TickKit,
     child_env,
     holders,
     locks_unavailable,
@@ -373,7 +374,7 @@ class CodexDriver:
     def unclosed(self) -> list[UnclosedSession]:
         return []
 
-    def maintain(self, live: Mapping[str, Live], /) -> None:
+    def maintain(self, live: Mapping[str, Live], kit: TickKit, /) -> None:
         return
 
     def idle_since(self, session_id: str, live: Live, /) -> float | None:
@@ -601,6 +602,7 @@ class DriverPart:
         self.args: list[str] = hctx.settings["args"]
         self.config_dir = home
         self.close_job: Callable[[Context, str], None] | None = None
+        self.close: Callable[[Context, str, float], str | None] | None = None
 
     def unavailable(self, locks: Path = LOCKS) -> str | None:
         if shutil.which(self.bin) is None:

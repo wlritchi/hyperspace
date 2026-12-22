@@ -149,6 +149,7 @@ def after_sync(
     adapter: Restorer,
     session: LocalSession,
     branch_hosts: list[str] | None = None,
+    can_move: bool = True,
 ) -> None:
     """Act on the lease state that the last sync saw, with the session lock held.
 
@@ -159,13 +160,17 @@ def after_sync(
     the lease, a running session, a conflict, bytes not yet uploaded) it
     only adds a notice: the client never moves a file that it cannot prove
     is safe on the server.
+
+    With `can_move` False (a harness with no `restorer` part), it only adds
+    the notice and does not move the copy.
     """
     record = ctx.state.session(session.harness, session.session_id)
     problem = _problem(record, ctx.host, branch_hosts)
     if problem is None:
         return
     movable = (
-        record.held_lease
+        can_move
+        and record.held_lease
         and record.state != "conflicted"
         and record.lease_state == "held"
         and not ctx.state.get(f"restore_pending:{session.harness}:{session.session_id}")

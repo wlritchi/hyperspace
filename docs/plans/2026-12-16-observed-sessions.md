@@ -1,4 +1,4 @@
-# Plan: drivers that observe their sessions (interface version 9)
+# Plan: drivers that observe their sessions (interface version 10)
 
 Spec:
 [2026-12-16-observed-sessions](../specs/2026-12-16-observed-sessions.md).
@@ -17,10 +17,10 @@ Spec:
 
 ## Steps
 
-1. `harness_api.py`: `API_VERSION = 9`. A `TickKit` protocol with `status`,
+1. `harness_api.py`: `API_VERSION = 10`. A `TickKit` protocol with `status`,
    `end` and `sync`. `Driver.maintain(live, kit, /)`. The optional `close`
    attribute of `DriverPart`. `Harness.no_restore: str = ""`. The module
-   docstring names version 9.
+   docstring names version 10.
 2. `status.py`: `end(state, session, note)` queues an automatic `done` with
    the note if the known status is not `done`. It reads the queue before the
    record, as `on_event` does. `hook_core`: move the status step to a function
@@ -42,7 +42,7 @@ Spec:
    `Harness.no_restore` in place of the `MissingPart` message for the
    `restorer` part, and `attach` prints it for a harness whose `moves` is
    false, if it is set.
-6. The built-in plugins and `harnesses/codex`: `api_version` 9, and
+6. The built-in plugins and `harnesses/codex`: `api_version` 10, and
    `maintain(live, kit)`. The Claude Code `Launcher.sweep` passes a kit that
    does nothing, or the core kit. No other change.
 7. Tests:
@@ -57,12 +57,34 @@ Spec:
    - The tests of the built-in plugins and of Codex pass with no change to
      their expected values.
 8. Docs: the harness plugins spec. Rename "Interface version 8" to "Interface
-   version 9", add version 9 to its history, change the `maintain` row of the
-   table in "Drivers", and update the reference in the Codex section. Change
-   the status of the observed sessions spec to accepted.
+   version 10", add versions 9 and 10 to its history, change the `maintain`
+   row of the table in "Drivers", and update the reference in the Codex
+   section. Change the status of the observed sessions spec to accepted.
 
 ## Checks before the merge
 
 - `uv run -qs tests/run.py`, also with `UV_PYTHON=3.12`.
 - `uvx ruff@0.17.0 format`, `uvx ruff@0.17.0 check`, pyright, prettier.
 - The comment review of the house style on the branch.
+
+## What the implementation did
+
+- The transcript search took interface version 9 before this change, so this
+  change is version 10.
+- The status step is `hook_core.queue_status`, not a function in `status.py`:
+  `status` cannot import `launch_common` (for the wake prefix), because
+  `launch_common` imports `sync`, which imports `status`. `status.end` is in
+  `status.py`, and the Claude Code `end_continued` uses it.
+- The driver part has `close` as an attribute that each plugin sets, as for
+  `close_job`. The built-in plugins and Codex set it to None.
+- `require` raises `MissingPart` with `no_restore` for the `restorer` part,
+  and the CLI prints a `MissingPart` as an error (exit code 1). Teleport now
+  checks for the `restorer` part before the send: it cast the adapter.
+- `after_sync` gets `can_move`. The sync of a harness with no `restorer` part
+  adds only the notice of a lost lease, and calls no operation of the restorer
+  on the adapter.
+- The tick counts each start toward the cap for the rest of the tick, also for
+  a driver whose `processes()` is 0. The spec says so.
+- Tests: `tests/harness_fake/observed.py` and
+  `tests/test_e2e_observed_sessions.py`. `FakeFiles` takes its harness name
+  from `harness`, so that the observed plugin uses it as its adapter.

@@ -127,6 +127,15 @@ def handle(
     return hooks.render(last, reply)
 
 
+def queue_status(state: State, event: HookEvent) -> None:
+    """Queue the status write that `event` causes: the status work of a hook
+    event, also for an event that a driver saw at its tick (see "The tick
+    kit" in the observed sessions spec)."""
+    if event.kind not in _STATUS_KINDS or not event.known:
+        return
+    status.on_event(state, _wake_rule(event))
+
+
 def _wake_rule(event: HookEvent) -> HookEvent:
     """`event`, with `by_user` False for a prompt that the client gave the
     session, for example at a wake. Such a prompt does not reopen a `done`
@@ -260,10 +269,8 @@ class _Core:
     # --- Parts -----------------------------------------------------------------------
 
     def _status(self, event: HookEvent) -> None:
-        if event.kind not in _STATUS_KINDS or not event.known:
-            return
         try:
-            status.on_event(self.state, event)
+            queue_status(self.state, event)
         except Exception as exc:  # noqa: BLE001
             # The status must not stop the backup.
             log.warning(

@@ -49,6 +49,7 @@ from hyperspace_client.harness_api import (
     Setting,
     Settled,
     Started,
+    TickKit,
     Vocabulary,
     aside_path,
 )
@@ -116,12 +117,12 @@ class FakeFiles:
 
     def discover(self) -> list[LocalSession]:
         found = sorted((self.root / "sessions").glob("*.jsonl"))
-        return [LocalSession(NAME, p.stem, p) for p in found]
+        return [LocalSession(self.harness, p.stem, p) for p in found]
 
     def session_for_transcript(self, path: Path) -> LocalSession | None:
         if path.suffix != ".jsonl" or path != self.log_path(path.stem):
             return None
-        return LocalSession(NAME, path.stem, path)
+        return LocalSession(self.harness, path.stem, path)
 
     def files(self, session: LocalSession, metadata: dict[str, Any]) -> list[LocalFile]:
         return [LocalFile(LOG, "log", session.transcript)]
@@ -397,7 +398,10 @@ class FakeDriver:
     def unclosed(self) -> list[UnclosedSession]:
         return []
 
-    def maintain(self, live: Mapping[str, Live], /) -> None:
+    def maintain(self, live: Mapping[str, Live], kit: TickKit, /) -> None:
+        self.sync_changed()
+
+    def sync_changed(self) -> None:
         """Sync each log that changed. The fake program runs no hooks."""
         for session in self.files.discover():
             size = session.transcript.stat().st_size
@@ -454,7 +458,7 @@ class FakeDriver:
         return Started(sid, handle=sid)
 
     def started(self, session_id: str, /) -> None:
-        self.maintain(self.live())
+        self.sync_changed()
 
     def local(self, state: State, /) -> dict[str, Live]:
         return self.live()
@@ -492,7 +496,7 @@ class FakeDriver:
             return Settled(session_id)
         path = self.files.log_path(session_id)
         if path.is_file() and not self.files.is_stub_data(path.read_bytes()):
-            self.maintain({session_id: live})
+            self.sync_changed()
             return Settled(session_id)
         self.stop(session_id, live)
         path.unlink(missing_ok=True)
@@ -503,6 +507,7 @@ class FakeDriver:
 class FakeDriverPart:
     files: FakeFiles
     close_job: Callable[[Context, str], None] | None = None
+    close: Callable[[Context, str, float], str | None] | None = None
     config_dir: Path = field(init=False)
 
     def __post_init__(self) -> None:

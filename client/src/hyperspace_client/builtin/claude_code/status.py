@@ -15,14 +15,7 @@ from hyperspace_client.builtin.claude_code.adapter import ClaudeCode, Job
 from hyperspace_client.builtin.claude_code.hooks import event_of
 from hyperspace_client.harness_api import LocalSession
 from hyperspace_client.state import State
-from hyperspace_client.status import (
-    Known,
-    known_of,
-    make_want,
-    queue,
-    send_wanted,
-    seq,
-)
+from hyperspace_client.status import Known, send_wanted
 from hyperspace_client.sync import Context
 
 log = logging.getLogger("hyperspace")
@@ -130,19 +123,11 @@ def _end_continued(ctx: Context, adapter: ClaudeCode, source: str, target: str) 
     transcripts = adapter.find_transcripts(source)
     if not transcripts or adapter.continued_in(source, last=True) != {target}:
         return
-    # Read the queue before the record, as `on_hook` does.
-    queued = state.wanted_status(h, source)
-    record = state.session(h, source)
-    write = known_of(record, queued).status != "done"
-    if write:
-        # Not explicit: the client infers this, as a hook does. A prompt or
-        # `hyperspace reopen` reopens S as usual. An explicit done from
-        # outside the session gives a notice, but no agent runs in S.
-        want = make_want("done", note=f"continued in {target}")
-        want["base_seq"] = seq(record.status)
-        # This replaces a queued write of a hook of J from before the copy,
-        # when the hooks of J acted on S.
-        queue(state, h, source, want, queued)
+    # Not explicit: the client infers this, as a hook does. A prompt or
+    # `hyperspace reopen` reopens S as usual. An explicit done from outside
+    # the session gives a notice, but no agent runs in S. The write replaces
+    # a write that a hook of J queued for S before the copy.
+    write = status.end(state, h, source, f"continued in {target}")
     # Decide only once for each job. Thus a later `hyperspace reopen` of S,
     # or a resume of S, stays open.
     state.put(key, target)

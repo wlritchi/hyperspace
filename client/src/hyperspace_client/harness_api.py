@@ -7,12 +7,14 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 9 of the interface (`API_VERSION`). The `hooks` part
+This is version 10 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
-tick of the launcher. The `search` part extracts the text of the logs for
-the transcript search (see the transcript search spec).
+tick of the launcher. A driver with no hooks gives the state of its
+sessions to the core with a `TickKit` (see the observed sessions spec). The
+`search` part extracts the text of the logs for the transcript search (see
+the transcript search spec).
 """
 
 from __future__ import annotations
@@ -80,7 +82,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 9
+API_VERSION = 10
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -528,6 +530,27 @@ class HookKit:
     start: Detach
 
 
+class TickKit(Protocol):
+    """What `Driver.maintain` gets: the operations of a driver that learns
+    the state of its sessions at its tick, not from hooks. See "The tick
+    kit" in the observed sessions spec. After `maintain` returns, the core
+    starts one sync for each session that the driver gave to the kit."""
+
+    def status(self, event: HookEvent) -> None:
+        """Queue the status write that `event` causes, as for a hook. Give
+        an event only for a change of the state of the session."""
+        ...
+
+    def end(self, session: LocalSession, note: str) -> None:
+        """The session ended in the harness: queue an automatic `done` with
+        `note`, if the session is not `done`."""
+        ...
+
+    def sync(self, session: LocalSession) -> None:
+        """The files of the session changed."""
+        ...
+
+
 class Hooks(Protocol):
     """The `hooks` part: the translation of the harness's hook payloads into
     events, and of the core's reply into the output that the harness
@@ -903,9 +926,10 @@ class Driver(Protocol):
         the heartbeat."""
         ...
 
-    def maintain(self, live: Mapping[str, Live], /) -> None:
+    def maintain(self, live: Mapping[str, Live], kit: TickKit, /) -> None:
         """The work of each tick that only this harness has, after the
-        heartbeat."""
+        heartbeat. A driver with no hooks gives the state of its sessions
+        with `kit`."""
         ...
 
     def idle_since(self, session_id: str, live: Live, /) -> float | None:
@@ -992,6 +1016,11 @@ class DriverPart(Protocol):
     # `launcher --close-job`: close a background job after its process
     # exits, if the harness has background jobs.
     close_job: Callable[[Context, str], None] | None
+    # Close a session in the harness after a `done` write of `hyperspace
+    # done` or `hyperspace status done` on this host, within the time limit
+    # in seconds. Return why the session is not closed, or None. It must be
+    # idempotent. See "Close after done" in the observed sessions spec.
+    close: Callable[[Context, str, float], str | None] | None
 
     def unavailable(self) -> str | None:
         """Why this host cannot run the harness now, or None."""
@@ -1069,6 +1098,9 @@ class Harness:
     sync: Callable[[HarnessContext], SyncSteps] | None = None
     backfill: Callable[[HarnessContext], Backfill] | None = None
     search: Callable[[HarnessContext], Search] | None = None
+    # Why the sessions of the harness cannot be restored, moved or forked,
+    # for a harness with no `restorer` part. "": the general refusal.
+    no_restore: str = ""
 
     @property
     def process_noun(self) -> str:
@@ -1079,8 +1111,10 @@ class MissingPart(Exception):
     """An operation needs a part that the plugin of the harness does not
     give."""
 
-    def __init__(self, harness: str, part: str) -> None:
-        super().__init__(f"the plugin of harness {harness} has no {part} part")
+    def __init__(self, harness: str, part: str, message: str = "") -> None:
+        super().__init__(
+            message or f"the plugin of harness {harness} has no {part} part"
+        )
         self.harness = harness
         self.part = part
 
@@ -1091,5 +1125,6 @@ def require[T](
     """`factory`, the part `name` of `harness`. Raise MissingPart if the
     plugin does not give it."""
     if factory is None:
-        raise MissingPart(harness.name, name)
+        message = harness.no_restore if name == "restorer" else ""
+        raise MissingPart(harness.name, name, message)
     return factory

@@ -89,6 +89,7 @@ class Driver:
         self.plugin: bool = hctx.settings["plugin"]
         self.config_dir = Agy(agy=self.agy).config_dir
         self.close_job: Callable[[Context, str], None] | None = None
+        self.close: Callable[[Context, str, float], str | None] | None = None
 
     def unavailable(self) -> str | None:
         return driver.unavailable(self.agy)

@@ -149,6 +149,13 @@ def _noun(harness: str) -> str:
     return found.process_noun if found is not None else harness
 
 
+def _no_restore(harness: str) -> str:
+    """Why the plugin says that the sessions of `harness` cannot move. ""
+    if the plugin gives no such text."""
+    found = registry.find(harness)
+    return found.no_restore if found is not None else ""
+
+
 @dataclass(frozen=True)
 class Row:
     summary: SessionSummary
@@ -469,6 +476,12 @@ class Actions:
         if _words(row.harness).moves:
             return None
         noun = _noun(row.harness)
+        why = _no_restore(row.harness)
+        if why and (
+            row.action in (RESTORE, BRING_HERE)
+            or (row.action == REMOTE and self.way(row) is None)
+        ):
+            return f"{sid[:8]}: {why}"
         if row.action in (RESTORE, BRING_HERE):
             return (
                 f"{sid[:8]}: this host has no copy of the {noun} conversation, "
@@ -940,6 +953,9 @@ class Actions:
             return "the session is not on a different host"
         sid = row.session_id
         if not _words(row.harness).moves:
+            why = _no_restore(row.harness)
+            if why:
+                return f"{sid[:8]}: {why}"
             noun = _noun(row.harness)
             return f"{sid[:8]}: {noun} sessions cannot move to another host"
         state = row.summary["state"]

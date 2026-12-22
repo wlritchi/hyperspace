@@ -46,6 +46,7 @@ from hyperspace_client.harness_api import (
     Harness,
     HarnessContext,
     LocalSession,
+    MissingPart,
     Restorer,
     Search,
     SyncSteps,
@@ -110,6 +111,9 @@ _HEARTBEAT_EVENTS = ("SessionStart", "SessionEnd")
 CREDENTIAL_ERRORS = frozenset({"unauthorized", "forbidden", "rate_limited"})
 # The longest wait for the sync lock of the current session.
 STATUS_LOCK_WAIT = 10.0
+# `close` of a driver part must return within this time, so that `done` does
+# not wait long for the harness.
+CLOSE_TIMEOUT = 30.0
 # `tail` reads the end of a transcript in windows that start at this size.
 TAIL_WINDOW = 512 * 1024
 # The order of `ls --open`: sessions that need the user first, and sessions
@@ -250,8 +254,10 @@ def _sync_one(
         log.info("%s: no conversation; not backed up", session.session_id)
         return
     result = Syncer(ctx, session, workspace).run()
-    # Each adapter of the client is a Restorer, so `after_sync` can move a
-    # copy aside.
+    # The adapter of a harness with a `restorer` part is its restorer, so
+    # `after_sync` can move a copy aside. A harness with no such part keeps
+    # its copy (see "The host of a mirror" in the observed sessions spec).
+    plugin = registry.find(session.harness)
     after_sync(
         ctx,
         cast(Restorer, ctx.adapter),
@@ -259,6 +265,7 @@ def _sync_one(
         [b["host"] for b in result.session.get("branches", [])]
         if result.session is not None
         else None,
+        can_move=plugin is None or plugin.restorer is not None,
     )
     steps = _sync_steps(cfg, session.harness)
     if steps is not None:
@@ -1017,9 +1024,30 @@ def _write_all(
                 print(f"{sid}: {_status_line(event)}")
             if event is not None and under:
                 _print_heir(ctx.api, harness, sid, under)
+            if event is not None and event["status"] == "done":
+                _close_done(cfg, ctx, harness, sid)
         return 1 if failed else 0
 
     return _with_context(cfg, run)
+
+
+def _close_done(cfg: Config, ctx: Context, harness: str, sid: str) -> None:
+    """After a `done` write, close the session in the harness if the driver
+    part of its plugin can (see "Close after done" in the observed sessions
+    spec). The exit code does not change, because the mark is written."""
+    plugin = registry.find(harness)
+    if plugin is None or plugin.driver is None:
+        return
+    try:
+        part = _driver(cfg, plugin)
+        if part.close is None or part.unavailable() is not None:
+            return
+        reason = part.close(_harness_context(cfg, ctx, plugin), sid, CLOSE_TIMEOUT)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("%s: close: %s: %s", sid, type(exc).__name__, exc)
+        reason = f"{type(exc).__name__}: {exc}"
+    if reason:
+        print(printable(f"{sid}: done; not closed: {reason}"), file=sys.stderr)
 
 
 def _under_count(api: Api, harness: str, sid: str) -> int:
@@ -2348,7 +2376,11 @@ def cmd_teleport(args: argparse.Namespace, cfg: Config) -> int:
                 ).find_transcripts(args.session):
                     harness = other.name
                     break
-        own = _harness_context(cfg, ctx, registry.get(harness))
+        plugin = registry.get(harness)
+        # Check for the restorer before the send, because the send moves the
+        # local copy aside with it.
+        require(plugin, "restorer", plugin.restorer)
+        own = _harness_context(cfg, ctx, plugin)
         print(send(own, cast(Restorer, own.adapter), args.session, args.to))
         return 0
 
@@ -2954,7 +2986,14 @@ def main(argv: list[str] | None = None) -> int:
         if exc.message:
             print(f"hyperspace: {exc.message}", file=sys.stderr)
         return exc.code
-    except (ConfigError, CredentialError, ApiError, httpx.HTTPError, OSError) as exc:
+    except (
+        ConfigError,
+        CredentialError,
+        ApiError,
+        httpx.HTTPError,
+        OSError,
+        MissingPart,
+    ) as exc:
         message = _error_message(exc)
         if quiet:
             log.warning("%s: %s", type(exc).__name__, message)

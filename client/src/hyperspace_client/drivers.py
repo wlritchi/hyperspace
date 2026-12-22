@@ -23,9 +23,15 @@ from typing import Protocol
 
 import httpx
 
-from hyperspace_client import registry
+from hyperspace_client import hook_core, registry, status
 from hyperspace_client.api import ApiError, NotFound
-from hyperspace_client.harness_api import Driver, Integration, Live
+from hyperspace_client.harness_api import (
+    Driver,
+    HookEvent,
+    Integration,
+    Live,
+    LocalSession,
+)
 from hyperspace_client.launch_common import (
     FOREIGN_LAUNCH,
     IDLE_STOP,
@@ -33,7 +39,9 @@ from hyperspace_client.launch_common import (
     RECHECK,
     RESTART,
     RESTORE_RETRY_MAX,
+    Detach,
     DirectLaunch,
+    detach,
     drop_inherited_locks,
     host_lock,
     installed_version,
@@ -43,6 +51,7 @@ from hyperspace_client.launch_common import (
     send_heartbeat,
     takeover_waits,
 )
+from hyperspace_client.state import State
 from hyperspace_client.teleport import restore_held
 from hyperspace_protocol import CAP_LAUNCH, CAP_WAKE, Launch, LaunchRequest
 
@@ -56,6 +65,52 @@ WORKSPACE_REASON = "workspace must be an absolute existing directory"
 
 def _workspace_ok(workspace: str) -> bool:
     return Path(workspace).is_absolute() and Path(workspace).is_dir()
+
+
+@dataclass
+class _Kit:
+    """The `TickKit` of one tick (see "The tick kit" in the observed
+    sessions spec). It queues the status writes at once, and keeps the
+    sessions that the tick syncs after `maintain`."""
+
+    state: State
+    harness: str
+    sessions: dict[str, LocalSession] = field(default_factory=dict[str, LocalSession])
+
+    def _take(self, session: LocalSession) -> bool:
+        if session.harness != self.harness:
+            log.warning(
+                "launcher: %s: the driver gave a session of harness %s",
+                self.harness,
+                session.harness,
+            )
+            return False
+        self.sessions[session.session_id] = session
+        return True
+
+    def status(self, event: HookEvent) -> None:
+        if not self._take(event.session):
+            return
+        try:
+            hook_core.queue_status(self.state, event)
+        except Exception as exc:  # noqa: BLE001
+            # As for a hook: the status must not stop the backup.
+            log.warning(
+                "launcher: %s: %s: status: %s: %s",
+                self.harness,
+                event.session.session_id,
+                type(exc).__name__,
+                exc,
+            )
+
+    def end(self, session: LocalSession, note: str) -> None:
+        if not self._take(session):
+            return
+        if status.end(self.state, session.harness, session.session_id, note):
+            log.info("%s: done; %s", session.session_id, note)
+
+    def sync(self, session: LocalSession) -> None:
+        self._take(session)
 
 
 @dataclass
@@ -83,6 +138,8 @@ class Ticker:
     _restore_at: float | None = float("-inf")
     _restore_wait: float = 0.0
     _plugin_checked: float | None = None
+    # Starts a detached `hyperspace` command, for the syncs of the kit.
+    start: Detach = detach
 
     @property
     def harness(self) -> str:
@@ -131,7 +188,7 @@ class Ticker:
                 wakes=wakes,
                 launches=launches,
             )
-            d.maintain(found)
+            self.maintain(found)
             self.check_plugin()
             self.stop_idle(found)
             if d.resume_held:
@@ -146,6 +203,24 @@ class Ticker:
             # The next tick tries again.
             self._warn("%s: %s", type(exc).__name__, exc)
         return live
+
+    def maintain(self, found: Mapping[str, Live]) -> None:
+        """Call `maintain` of the driver with a kit. Then start a checkpoint
+        for each session that the driver gave to the kit, also if `maintain`
+        raised an error. A status write that the kit queued goes to the
+        server after the appends of that checkpoint."""
+        d = self.driver
+        kit = _Kit(d.ctx.state, d.harness)
+        try:
+            d.maintain(found, kit)
+        finally:
+            for session in kit.sessions.values():
+                argv = ["--quiet", "sync", "--checkpoint"]
+                argv += ["--transcript", str(session.transcript)]
+                try:
+                    self.start(argv)
+                except OSError as exc:
+                    self._warn("%s: no checkpoint: %s", session.session_id, exc)
 
     def live(self) -> list[str]:
         """The live sessions of the driver."""

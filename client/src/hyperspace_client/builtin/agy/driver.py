@@ -37,6 +37,7 @@ from hyperspace_client.harness_api import (
     Restorer,
     Settled,
     Started,
+    TickKit,
     Tmux,
     TmuxError,
     locks_unavailable,
@@ -261,7 +262,7 @@ class AgyDriver:
     def unclosed(self) -> list[UnclosedSession]:
         return []
 
-    def maintain(self, live: Mapping[str, Live]) -> None:
+    def maintain(self, live: Mapping[str, Live], kit: TickKit, /) -> None:
         """Settle the tmux sessions, and sync the changed sessions. A process
         of the driver that exits can have written its last steps since the
         last tick."""

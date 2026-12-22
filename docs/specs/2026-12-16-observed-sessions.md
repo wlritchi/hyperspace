@@ -1,7 +1,7 @@
 # Hyperspace: drivers that observe their sessions
 
-Status: draft. Date: 2026-12-16. This spec changes the harness interface of
-the [harness plugins spec](2026-12-14-harness-plugins.md) to version 9. It
+Status: accepted. Date: 2026-12-16. This spec changes the harness interface of
+the [harness plugins spec](2026-12-14-harness-plugins.md) to version 10. It
 uses the terms of that spec, of the [main spec](2026-10-12-hyperspace.md) and
 of the [status spec](2026-10-15-session-status.md).
 
@@ -181,17 +181,17 @@ A driver whose sessions run elsewhere keeps a mirror of each session's log on
 this host. It only appends to the mirror, and it syncs it with the kit. Its
 primitives give these values:
 
-| Primitive                                      | Value                                                                                                                                                                                                              |
-| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `live()`                                       | The sessions whose run is in progress in the harness, with `managed` true and the harness's name of the run as `handle`. A session whose run is not in progress is not live; a wake then resumes it with `resume`. |
-| `processes()`                                  | 0. The process cap counts processes on this host, so it does not limit these sessions. A limit of the harness is a failure of `launch` (`Started.reason`) or of `resume` (False).                                  |
-| `idle_since()`                                 | None. No process on this host can stop.                                                                                                                                                                            |
-| `stop()`                                       | Nothing.                                                                                                                                                                                                           |
-| `resume(sid, prompt, home)`                    | Send `prompt` to the session in the harness. Return True if the harness accepted it.                                                                                                                               |
-| `launch(item, workspace, launch_id)`           | Start a session in the harness. Return its id.                                                                                                                                                                     |
-| `unclosed()`                                   | The `done` sessions that the harness did not close, with the reason.                                                                                                                                               |
-| `maintain(live, kit)`                          | Read the state of the sessions, append to the mirrors, give the kit calls, and close the `done` sessions.                                                                                                          |
-| `attach_argv()`, `resume_attach()`, `settle()` | As the harness permits, for example the harness's own client for a session.                                                                                                                                        |
+| Primitive                                      | Value                                                                                                                                                                                                                                                                                                                                      |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `live()`                                       | The sessions whose run is in progress in the harness, with `managed` true and the harness's name of the run as `handle`. A session whose run is not in progress is not live; a wake then resumes it with `resume`.                                                                                                                         |
+| `processes()`                                  | 0. The process cap counts processes on this host, so running sessions do not fill it. The tick still counts each start toward the cap for the rest of the tick: one tick starts at most `max_sessions` sessions, and the next tick starts more. A limit of the harness is a failure of `launch` (`Started.reason`) or of `resume` (False). |
+| `idle_since()`                                 | None. No process on this host can stop.                                                                                                                                                                                                                                                                                                    |
+| `stop()`                                       | Nothing.                                                                                                                                                                                                                                                                                                                                   |
+| `resume(sid, prompt, home)`                    | Send `prompt` to the session in the harness. Return True if the harness accepted it.                                                                                                                                                                                                                                                       |
+| `launch(item, workspace, launch_id)`           | Start a session in the harness. Return its id.                                                                                                                                                                                                                                                                                             |
+| `unclosed()`                                   | The `done` sessions that the harness did not close, with the reason.                                                                                                                                                                                                                                                                       |
+| `maintain(live, kit)`                          | Read the state of the sessions, append to the mirrors, give the kit calls, and close the `done` sessions.                                                                                                                                                                                                                                  |
+| `attach_argv()`, `resume_attach()`, `settle()` | As the harness permits, for example the harness's own client for a session.                                                                                                                                                                                                                                                                |
 
 The session must be in `live()` while its run is in progress. Otherwise
 `--resume-held` and a wake give the session a second run with `resume`.
@@ -206,7 +206,9 @@ does not change.
 of the harness cannot be restored, moved or forked. A harness with no
 `restorer` part can give it. Restore, teleport and fork print it in place of
 the general refusal (the plugin has no `restorer` part), and `attach` prints
-it in place of `<noun> sessions cannot move to another host`.
+it in place of `<noun> sessions cannot move to another host`. Teleport checks
+for the `restorer` part before the send, because the send moves the local copy
+aside with the operations of the restorer.
 
 ### The host of a mirror
 
@@ -219,19 +221,22 @@ today give this:
 - The first append of a new session gives this host its lease. The driver
   mirrors and syncs a session only while this host holds its lease, or for a
   session that this driver launched and that the server does not have yet.
-- A host that loses the lease stops the mirror of the session. It does not
-  move the mirror aside: the restore of a mirror is not possible (see
-  `no_restore`).
+- A host that loses the lease stops the mirror of the session. The sync does
+  not move the mirror aside for a harness with no `restorer` part, because the
+  restore of a mirror is not possible (see `no_restore`). It only adds the
+  notice of the lost lease (see "Loss" in the main spec).
 
-## Interface version 9
+## Interface version 10
 
-Version 9 changes these points of version 8:
+Version 9 added the `search` part (see the
+[transcript search spec](2026-12-21-transcript-search.md)). Version 10 changes
+these points of version 9:
 
 - `Driver.maintain(live, kit)` gets a `TickKit` (see "The tick kit").
 - The driver part has the optional `close` (see "Close after done").
 - `Harness` has the optional `no_restore` (see "Sessions that run elsewhere").
 
-The `claude-code`, `agy` and `codex` plugins give `api_version` 9, and their
+The `claude-code`, `agy` and `codex` plugins give `api_version` 10, and their
 `maintain` takes the kit and does not use it. Their behavior does not change.
 
 ## Proof of the boundary
@@ -240,28 +245,31 @@ The fake harness of the tests gets a second plugin, an observed harness. It
 has no `hooks` part. Its driver reads a state file that the test writes, in
 place of a service, appends to a mirror, and uses the kit. The tests show:
 
-- the process cap does not hold the launches and the resumes of the observed
-  harness;
+- the running sessions of the observed harness do not fill the process cap;
 - a change of state gives one status write, and the same state at the next
   tick gives none;
 - the status of a new session goes to the server after its first append, not
   before;
 - an automatic status from the kit does not write over an explicit `done`;
 - a prompt of the user, also in a turn between two ticks, reopens a `done`
-  session;
+  session, and a message or a prompt with the wake prefix does not;
 - `kit.end` writes an automatic `done` with its note;
 - `hyperspace done` calls `close` after the write. With a reason, the command
   prints it, the exit code is 0 and the status is `done`. With None, the
-  status is `done`. A refused write does not call `close`;
-- restore, teleport and fork print `no_restore`.
+  status is `done`. An error of `close` is a reason. `hyperspace reopen` does
+  not call `close`;
+- restore, teleport and fork print `no_restore`;
+- the tick starts one sync for each session of the kit calls, also after an
+  error of `maintain`, and ignores a session of a different harness.
 
 ## Compatibility
 
-- A plugin of version 8 does not load in a client of version 9 (see "The
+- A plugin of version 9 does not load in a client of version 10 (see "The
   interface version" in the harness plugins spec). A plugin outside this
   repository changes its `maintain` and its `api_version`.
 - The commands, their options and their output do not change for the harnesses
-  of today.
+  of today. A command that needs a part that a plugin does not give now prints
+  the refusal and exits with 1, in place of a traceback.
 
 ## Open questions
 

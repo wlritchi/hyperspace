@@ -41,6 +41,7 @@ from hyperspace_client.harness_api import (
     Restorer,
     Settled,
     Started,
+    TickKit,
     child_env,
 )
 from hyperspace_client.launch_common import (
@@ -583,7 +584,7 @@ class Launcher:
     def unclosed(self) -> list[UnclosedSession]:
         return unclosed_sessions(self.ctx.state, self.adapter)
 
-    def maintain(self, live: Mapping[str, Live]) -> None:
+    def maintain(self, live: Mapping[str, Live], kit: TickKit, /) -> None:
         """Remove the jobs of new sessions with no message, and close the
         stopped jobs of `done` sessions (see `sweep`). Forget the copy of a
         session that runs again, for example after a resume by hand."""
