@@ -52,6 +52,7 @@ from hyperspace_client.harness_api import (
     TickKit,
     Vocabulary,
     aside_path,
+    child_env,
 )
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer
@@ -434,7 +435,7 @@ class FakeDriver:
         subprocess.Popen(
             argv,
             cwd=cwd,
-            env={**os.environ, **env},
+            env=child_env(env),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

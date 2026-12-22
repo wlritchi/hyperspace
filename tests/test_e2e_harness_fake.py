@@ -301,7 +301,9 @@ def test_attach_new(laptop: Host) -> None:
     assert set(laptop.driver.local_copies()) == {sid}
 
 
-def test_restore_on_another_host(laptop: Host, server: Server, tmp_path: Path) -> None:
+def test_restore_on_another_host(
+    laptop: Host, server: Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     sid = launched(laptop)
     laptop.driver.stop(sid, laptop.driver.live()[sid])
     laptop.ticker.tick()
@@ -313,7 +315,9 @@ def test_restore_on_another_host(laptop: Host, server: Server, tmp_path: Path) -
         result = restore(agent.ctx, agent.files, sid, agent.workspace)
         assert result.session_id == sid
         assert agent.files.log_path(sid).read_bytes() == data
-        # The session resumes there, and its lease is on that host.
+        # The session resumes there, and its lease is on that host. The
+        # launch marker of the caller does not go to the resumed session.
+        monkeypatch.setenv("HYPERSPACE_LAUNCH", "l_caller")
         assert agent.driver.resume(sid, "go on", agent.workspace)
         agent.ticker.tick()
         lease = agent.ctx.api.state(NAME, sid)["lease"]
