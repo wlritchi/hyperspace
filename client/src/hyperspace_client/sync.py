@@ -284,8 +284,10 @@ class Syncer:
         self, f: LocalFile, st: os.stat_result, local_size: int
     ) -> Cursor:
         """The server already has this file, but the client has no cursor
-        (for example, its state was lost). Find how much of the server's
-        active branch the local file holds, and continue from there."""
+        (for example, its state was lost, or a different host made the
+        file first). Find how much of the server's active branch the local
+        file holds, and continue from there. A local file that is a prefix
+        of the branch continues the branch: it is behind the server."""
         found = self._active_log(f.rel_path)
         if found is None:
             raise ApiError(
@@ -294,8 +296,8 @@ class Syncer:
         active, length = found
         common = self._common_end(f, active, 0, min(length, local_size))
         cursor = self._new_cursor(f, active, st)
-        if common == length:
-            cursor.length = length
+        if common in (length, local_size):
+            cursor.length = common
         else:
             gen = self.ctx.api.create_generation(
                 self._h,
@@ -503,7 +505,7 @@ class Syncer:
         except AppendConflict as conflict:
             if conflict.session is not None:
                 self.result.session = conflict.session
-            if self._adopt_conflict(f, cursor, conflict.length):
+            if self._adopt_conflict(f, cursor, conflict.length, chunk):
                 return
             gen = api.create_generation(
                 self._h,
@@ -534,10 +536,16 @@ class Syncer:
         self.result.uploaded += len(chunk)
         self.result.session = response["session"]
 
-    def _adopt_conflict(self, f: LocalFile, cursor: Cursor, length: int) -> bool:
-        """After a 409: if the server's bytes from the cursor to `length` are
-        the same as the local bytes (an earlier append committed, but the
-        cursor did not save), move the cursor to `length` and return True."""
+    def _adopt_conflict(
+        self, f: LocalFile, cursor: Cursor, length: int, chunk: bytes
+    ) -> bool:
+        """After a 409 for the append of `chunk`: if the server already has
+        the local bytes after the cursor, move the cursor past them and
+        return True. Examples: an earlier append committed, but the cursor
+        did not save; or a different host appended the same bytes first.
+        `length` is the server's generation length. If the local file is
+        shorter, it is behind the server: the cursor moves only past
+        `chunk`, and the next append compares again."""
         if length <= cursor.length:
             return False
         src = self._src(f)
@@ -545,12 +553,11 @@ class Syncer:
             local_size = src.size(f.path.stat())
         except FileNotFoundError:
             return False
-        if length > local_size:
-            return False
+        stop = length if length <= local_size else cursor.length + len(chunk)
         offset = cursor.length
         digest = hashlib.sha256()
-        while offset < length:
-            end = min(offset + CHUNK, length)
+        while offset < stop:
+            end = min(offset + CHUNK, stop)
             remote = self.ctx.api.read_log(
                 self._h, self._sid, cursor.generation, offset, end
             )
@@ -560,9 +567,9 @@ class Syncer:
             digest.update(local)
             offset = end
         cursor.segments.append(
-            Segment(cursor.length, length - cursor.length, digest.hexdigest())
+            Segment(cursor.length, stop - cursor.length, digest.hexdigest())
         )
-        cursor.length = length
+        cursor.length = stop
         self.ctx.state.save_cursor(cursor)
         return True
 

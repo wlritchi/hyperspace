@@ -82,7 +82,10 @@ class Host:
 def server(tmp_path: Path) -> Iterator[Server]:
     s = make_server(
         tmp_path / "server",
-        hosts={"laptop": ("laptop", {"append", "read", "grant", "launch"}, "all")},
+        hosts={
+            name: (name, {"append", "read", "grant", "launch"}, "all")
+            for name in ("laptop", "desktop")
+        },
     )
     yield s
     s.close()
@@ -97,28 +100,37 @@ def observed_registered() -> Iterator[None]:
     registry.use(None)
 
 
-@pytest.fixture
-def laptop(server: Server, tmp_path: Path) -> Iterator[Host]:
-    home = tmp_path / "home"
+def make_host(server: Server, root: Path, name: str) -> Host:
+    home = root / "home"
     (home / "service").mkdir(parents=True)
-    workspace = tmp_path / "ws"
+    workspace = root / "ws"
     workspace.mkdir()
-    cfg = Config(
-        host="laptop", state_dir=tmp_path / "state", environ={HOME_VAR: str(home)}
-    )
+    cfg = Config(host=name, state_dir=root / "state", environ={HOME_VAR: str(home)})
     hctx = harness_context(cfg, HARNESS)
     files = HARNESS.files(hctx)
     assert isinstance(files, FakeFiles) and files.root == home
-    ctx = Context(server.api("laptop"), State(cfg.state_dir), files, "laptop")
+    ctx = Context(server.api(name), State(cfg.state_dir), files, name)
     register_host(ctx, force=True)
     part = require(HARNESS, "driver", HARNESS.driver)(hctx)
     driver = part.make(
         ctx, DriverOptions(workspace=str(workspace), launches=True, max_sessions=1)
     )
     assert isinstance(driver, ObservedDriver)
-    h = Host(cfg, ctx, files, driver, str(workspace))
+    return Host(cfg, ctx, files, driver, str(workspace))
+
+
+@pytest.fixture
+def laptop(server: Server, tmp_path: Path) -> Iterator[Host]:
+    h = make_host(server, tmp_path, "laptop")
     yield h
-    ctx.state.close()
+    h.ctx.state.close()
+
+
+@pytest.fixture
+def desktop(server: Server, tmp_path: Path) -> Iterator[Host]:
+    h = make_host(server, tmp_path / "desktop", "desktop")
+    yield h
+    h.ctx.state.close()
 
 
 def new_session(h: Host, sid: str, state: str = "running") -> None:
@@ -343,3 +355,48 @@ def test_the_tick_starts_the_syncs_also_after_an_error(
     assert laptop.started == [
         ["--quiet", "sync", "--checkpoint", "--transcript", str(path)]
     ]
+
+
+def test_one_host_mirrors_a_session_that_no_host_launched(
+    server: Server, laptop: Host, desktop: Host
+) -> None:
+    sid = "s-ui"
+
+    def on_service(*records: dict[str, Any]) -> None:
+        """A change on the service, that both hosts see."""
+        for h in (laptop, desktop):
+            if records:
+                add_records(h.files.root, sid, *records)
+            else:
+                start = {"type": "start", "cwd": "/srv/work"}
+                prompt = {"type": "prompt", "text": "hello"}
+                write_service(
+                    h.files.root, sid, state="running", records=[start, prompt]
+                )
+
+    on_service()
+    # Both hosts follow the session. The sync of the laptop comes late.
+    laptop.tick(sync=False)
+    on_service({"type": "reply", "text": "one"})
+    desktop.tick()
+    # The copy of the laptop is behind the server's, with the same bytes.
+    laptop.run_syncs()
+    on_service({"type": "reply", "text": "two"})
+    desktop.tick()
+    laptop.tick()
+    assert laptop.ctx.state.session(NAME, sid).lease_host == "desktop"
+    # The laptop no longer follows the session: it writes no mirror and no
+    # status, and the session is not live on the laptop.
+    on_service({"type": "reply", "text": "three"})
+    laptop.tick()
+    desktop.tick()
+    assert sid not in laptop.driver.live()
+    assert sid in desktop.driver.live()
+    assert "three" not in laptop.files.log_path(sid).read_text()
+    assert "three" in desktop.files.log_path(sid).read_text()
+
+    manifest = desktop.ctx.api.manifest(NAME, sid)
+    assert manifest["state"]["state"] == "normal"
+    assert manifest["state"]["lease"]["host"] == "desktop"
+    (entry,) = (f for f in manifest["files"] if f["kind"] == "log")
+    assert [g["cause"] for g in entry["generations"]] == ["root"]

@@ -295,8 +295,13 @@ generation contains the parent, the fork offset, and the cause (`rewrite` or
   This makes appends idempotent: the client can crash after the server commits
   and before the client saves its cursor.
 - Otherwise it returns `409 Conflict` with the current generation length. The
-  client then creates a new generation that forks at its base length, and
-  appends to that generation.
+  client then compares the server's bytes after its base length with its local
+  bytes: to the server's length, or, if the local file is shorter, to the end
+  of the refused append (the host is behind). If they are the same, the server
+  already has them, for example because a different host appended the same
+  bytes first. The client moves its cursor past them and continues. Otherwise
+  it creates a new generation that forks at its base length, and appends to
+  that generation.
 
 After success, the client advances its cursor by the number of bytes in the
 request, not to the length in the response. A retry can return a generation
@@ -327,6 +332,13 @@ with the server's active branch. If the file starts with all bytes of the
 active branch, the file continues that branch: the client moves the cursor to
 the end of the branch and makes no fork. A sync also forgets the cursors of
 the same file at other paths that have no file now.
+
+A client can have no cursor for a log that the server has, for example after
+it lost its state, or when a different host made the log first. It then
+compares the local file with the server's active branch. If the file has all
+bytes of the branch, or is a prefix of the branch, the file continues the
+branch. Otherwise the client forks a `diverge` generation at the end of the
+bytes that they share.
 
 ### Metadata
 

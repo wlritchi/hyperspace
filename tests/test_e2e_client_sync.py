@@ -393,6 +393,77 @@ def test_two_hosts_diverge(server: Server, fake: FakeClaude, tmp_path: Path) -> 
     assert manifest["state"]["state"] == "conflicted"
 
 
+def _agent_ahead(
+    server: Server, fake: FakeClaude, tmp_path: Path
+) -> tuple[Context, Path, Context, Path]:
+    """The laptop and agent-1 have the same copy of a session. The agent
+    then appends two prompts. The laptop does not have them yet."""
+    t = fake.transcript(WS)
+    fake.write(t, prompt("one"))
+    laptop = context(server.api("laptop"), tmp_path / "s1", fake, "laptop")
+    sync(laptop, t)
+    laptop.api.grant("claude-code", t.stem, "agent-1")
+    other = FakeClaude(tmp_path / "claude2")
+    t2 = other.transcript(WS, t.stem)
+    t2.write_bytes(t.read_bytes())
+    agent = context(server.api("agent"), tmp_path / "s2", other, "agent-1")
+    sync(agent, t2)
+    other.write(t2, prompt("two"), prompt("three"))
+    sync(agent, t2)
+    return laptop, t, agent, t2
+
+
+def test_a_host_behind_with_the_same_bytes_continues_the_branch(
+    server: Server, fake: FakeClaude, tmp_path: Path
+) -> None:
+    laptop, t, _, t2 = _agent_ahead(server, fake, tmp_path)
+    # The laptop gets the same "two" as the agent, but not "three" yet.
+    fake.write(t, prompt("two"))
+    r = sync(laptop, t)
+    assert not r.diverged
+    cursor = laptop.state.cursor(t, laptop.api.cache_identity)
+    assert cursor is not None and cursor.length == len(t.read_bytes())
+    fake.write(t, prompt("three"))
+    assert not sync(laptop, t).diverged
+    fake.write(t, prompt("four"))
+    assert not sync(laptop, t).diverged
+    t2.write_bytes(t.read_bytes())
+    entry, manifest = log_entry(server, t.stem)
+    assert [g["cause"] for g in entry["generations"]] == ["root"]
+    assert manifest["state"]["state"] == "normal"
+    assert active_bytes(server, t.stem) == t.read_bytes()
+
+
+def test_a_host_behind_with_other_bytes_diverges(
+    server: Server, fake: FakeClaude, tmp_path: Path
+) -> None:
+    laptop, t, _, _ = _agent_ahead(server, fake, tmp_path)
+    fake.write(t, prompt("x"))
+    r = sync(laptop, t)
+    assert r.diverged
+    entry, _ = log_entry(server, t.stem)
+    assert sorted(g["cause"] for g in entry["generations"]) == ["diverge", "root"]
+
+
+def test_a_new_cursor_behind_the_server_continues_the_branch(
+    server: Server, fake: FakeClaude, tmp_path: Path
+) -> None:
+    _, t, _, t2 = _agent_ahead(server, fake, tmp_path)
+    # A third host with no cursor has a copy that is a prefix of the server's.
+    third = FakeClaude(tmp_path / "claude3")
+    t3 = third.transcript(WS, t.stem)
+    t3.write_bytes(t2.read_bytes()[: len(t.read_bytes())])
+    host = context(server.api("laptop"), tmp_path / "s3", third, "laptop")
+    assert not sync(host, t3).diverged
+    cursor = host.state.cursor(t3, host.api.cache_identity)
+    assert cursor is not None and cursor.length == len(t3.read_bytes())
+    third.write(t3, prompt("two"), prompt("three"))
+    assert not sync(host, t3).diverged
+    entry, _ = log_entry(server, t.stem)
+    assert [g["cause"] for g in entry["generations"]] == ["root"]
+    assert active_bytes(server, t.stem) == t3.read_bytes()
+
+
 def test_a_record_larger_than_a_chunk_goes_up_whole(
     server: Server, fake: FakeClaude, tmp_path: Path
 ) -> None:

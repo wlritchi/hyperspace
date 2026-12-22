@@ -58,8 +58,11 @@ sessions that run elsewhere. A plugin must find them in the code of the core.
 - **A `remote` flag on `Harness`.** Primitives that give true values give the
   correct behavior (see "Sessions that run elsewhere"). A flag would change
   many behaviors of the core together, and each one already has a primitive.
-- **Restore, teleport and fork of such sessions.** A later spec can move the
-  mirror to a different host.
+- **Restore, teleport and fork of such sessions, and a move of a mirror to a
+  different host.** No use case needs a move now. A later spec can add it as a
+  transfer of the lease with no restore of the files: the new host makes its
+  mirror again from the harness, and its bytes continue the branch on the
+  server (see "The host of a mirror").
 - **Status from the harness without a tick,** for example a webhook of a
   service.
 
@@ -175,6 +178,27 @@ must keep that path.
 `close_job` of the Claude Code plugin stays as it is. A later change can make
 `close` the one close operation of the driver part.
 
+## The Claude Code driver and the kit
+
+The Claude Code driver gets its status from hooks, but it has two operations
+of its own that are similar to kit calls. They do not change, because the kit
+cannot give the same behavior:
+
+- After a resume, the launcher starts `sync --checkpoint` for the session if
+  the session is dirty. The launcher holds the session's sync lock during the
+  resume, so a checkpoint from a hook of the new process can fail to get the
+  lock, and then does not sync. The kit exists only in `maintain`, and the
+  tick calls `maintain` before the resumes. With `kit.sync`, the checkpoint
+  would come one tick later, and it would also start for a session that is not
+  dirty.
+- A session that continued in a background job gets an automatic `done` (see
+  "Transitions" in the status spec). The sync of the session or of the job
+  decides it, in a process that has no kit. The tick of the launcher also
+  decides it, and sends the write at once, while it holds the session's sync
+  lock. `kit.end` would only queue the write, and start a different process to
+  send it. The result is the same, but later, and the two deciders would use
+  different paths.
+
 ## Sessions that run elsewhere
 
 A driver whose sessions run elsewhere keeps a mirror of each session's log on
@@ -212,19 +236,61 @@ aside with the operations of the restorer.
 
 ### The host of a mirror
 
-Exactly one host keeps the mirror of a session, because two hosts that append
-make a branch (see "Branches and conflicts" in the main spec). The rules of
-today give this:
+One host keeps the mirror of a session, gives its status, and resumes it for a
+wake. At the start of a session, more than one host can mirror it and give its
+status for a short time (see below). More than one host can run a driver of
+the same harness, and each driver sees each session of the harness, also a
+session that the harness started without a driver, for example from its own
+interface.
 
-- The launcher holds the host lock of the driver's `config_dir`, so one driver
-  on each host follows the sessions of one harness directory.
-- The first append of a new session gives this host its lease. The driver
-  mirrors and syncs a session only while this host holds its lease, or for a
-  session that this driver launched and that the server does not have yet.
+The launcher holds the host lock of the driver's `config_dir`, so one driver
+on each host follows the sessions of one harness directory.
+
+A driver follows a session, unless the client knows that a different host
+holds the lease of the session. Each append response names the holder, and the
+sync records it in the local record of the session
+(`ctx.state.session(harness, sid).lease_host`). A driver that follows a
+session mirrors it, gives its kit calls, gives it in `live()`, and closes it
+after `done`. A driver that does not follow a session ignores it.
+
+Thus:
+
+- The first append of a new session gives the lease to the host whose sync
+  comes first. This can be a host that did not launch the session.
+- Each other host stops at its next append to the session, because the
+  response names the holder.
+- Until then, more than one host appends to the session and gives status
+  events for it. A status event of two hosts gives two writes, for example two
+  `TurnEnd` writes for one turn.
 - A host that loses the lease stops the mirror of the session. The sync does
   not move the mirror aside for a harness with no `restorer` part, because the
   restore of a mirror is not possible (see `no_restore`). It only adds the
   notice of the lost lease (see "Loss" in the main spec).
+
+The appends of more than one host make no branch if the mirrors have the same
+bytes. The server takes a second append of the same bytes at the same offset
+as a retry. After a `409`, the client compares the server's bytes with its
+own, and moves its cursor past the bytes that are the same, also when its copy
+is shorter than the server's copy, because the host is behind. A client with
+no cursor continues the branch if its copy has all bytes of the server's copy,
+or is a prefix of it (see "Append protocol" in the main spec).
+
+Thus the bytes of a mirror must depend only on the records of the session in
+the harness:
+
+- not on the host, the time of the read, or the order in which the driver
+  found the records;
+- a record goes into the mirror only when it is complete. A record that the
+  harness can still change, for example a reply that it streams, waits for a
+  later tick.
+
+If two mirrors have different bytes, for example because two versions of a
+plugin write a record differently, the late host makes a `diverge` branch. If
+both branches have activity, the session is conflicted (see "Branches and
+conflicts" in the main spec). The host that holds the lease continues its
+backup, and the other host stops. A fork is not available for such a session
+(see `no_restore`). The session needs no fork, because a restore of it is not
+possible.
 
 ## Interface version 10
 
@@ -260,7 +326,10 @@ place of a service, appends to a mirror, and uses the kit. The tests show:
   not call `close`;
 - restore, teleport and fork print `no_restore`;
 - the tick starts one sync for each session of the kit calls, also after an
-  error of `maintain`, and ignores a session of a different harness.
+  error of `maintain`, and ignores a session of a different harness;
+- two hosts follow a session that no driver launched. The host whose copy is
+  behind the server's makes no branch, the host without the lease stops, and
+  the session stays normal.
 
 ## Compatibility
 
@@ -270,14 +339,3 @@ place of a service, appends to a mirror, and uses the kit. The tests show:
 - The commands, their options and their output do not change for the harnesses
   of today. A command that needs a part that a plugin does not give now prints
   the refusal and exits with 1, in place of a traceback.
-
-## Open questions
-
-- Which host mirrors a session that the harness started without this driver,
-  for example from the harness's own interface, if more than one host runs the
-  driver?
-- Can a later spec move a mirror to a different host, with a lease transfer
-  and no restore of the files?
-- Can the Claude Code driver use `kit.sync` in place of its own start of
-  `sync --checkpoint`, and `kit.end` for a session that continued in a
-  background job?

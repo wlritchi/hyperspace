@@ -12,6 +12,9 @@ The "service" is a directory that the tests write, in the setting `home`
   `close` is what `close` gives: a reason, null, or `"raise"`.
 - `sessions/<id>.jsonl`: the mirror of the log, that the driver appends to.
 - `closes.jsonl`: one line for each call of `close`.
+
+A test with two hosts gives each host its own directory, and writes the
+same service state into each (see "The host of a mirror" in the spec).
 """
 
 from __future__ import annotations
@@ -112,8 +115,15 @@ class ObservedDriver:
         return self.ctx
 
     def _service(self) -> dict[str, dict[str, Any]]:
+        """The sessions on the service that this host follows: those
+        whose lease no other host holds, as far as this host knows (see
+        "The host of a mirror" in the observed sessions spec)."""
         found = sorted((self.files.root / "service").glob("*.json"))
-        return {p.stem: json.loads(p.read_text()) for p in found}
+        return {
+            p.stem: json.loads(p.read_text())
+            for p in found
+            if self.ctx.state.session(NAME, p.stem).lease_host in (None, self.ctx.host)
+        }
 
     def live(self) -> dict[str, Live]:
         return {
