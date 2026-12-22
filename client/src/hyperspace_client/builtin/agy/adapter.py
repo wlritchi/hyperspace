@@ -26,6 +26,7 @@ from hyperspace_client.builtin.agy import db as agy_db
 from hyperspace_client.builtin.agy.db import RowLog
 from hyperspace_client.harness_api import (
     Fork,
+    LivenessUnknown,
     LocalFile,
     LocalSession,
     RestoreRefused,
@@ -251,15 +252,18 @@ class Agy:
 
     def holders(self, pids: Collection[int] | None = None) -> dict[int, set[str]]:
         """The conversations whose presence lock each pid holds. With
-        `pids`, only these processes count."""
+        `pids`, only these processes count. Raise `LivenessUnknown` if the
+        locks cannot be read."""
         try:
             return holders(self.presence_dir, locks=self.locks, pids=pids)
         except OSError as exc:
-            log.warning("agy: %s: %s", self.locks, exc)
-            return {}
+            raise LivenessUnknown(
+                f"cannot tell if an agy process has a conversation open: {exc}"
+            ) from exc
 
     def is_running(self, session_id: str) -> bool:
-        """True if a process on this host has the conversation open."""
+        """True if a process on this host has the conversation open. Raise
+        `LivenessUnknown` if the locks cannot be read."""
         return any(session_id in sids for sids in self.holders().values())
 
     # --- Discovery -----------------------------------------------------------
@@ -767,10 +771,14 @@ class Agy:
         """Rename the database (with its WAL), `brain/<id>/` and the
         directory of the local row log (see "Move aside" in the agy restore
         spec). The database goes first: without it, agy cannot resume the
-        conversation. If a rename fails, undo the earlier renames."""
+        conversation. Refuse while a process has the conversation open, or
+        if `is_running` cannot tell. If a rename fails, undo the earlier
+        renames."""
         sid = transcript.parts[-4]
         if not _ID.fullmatch(sid) or transcript != self.log_path(sid):
             raise ValueError(f"not the log of an agy conversation: {transcript}")
+        if self.is_running(sid):
+            raise OSError(f"{sid} is open in an agy process")
         cursors = [transcript, self.rows_path(sid)]
         cursors += [f.path for f in self._side_files(sid)]
         db = self.db_path(sid)

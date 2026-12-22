@@ -42,6 +42,7 @@ from hyperspace_client.harness_api import (
     HarnessProcess,
     HookEvent,
     HookKit,
+    LivenessUnknown,
     LocalSession,
     Reply,
     ancestors,
@@ -112,7 +113,11 @@ def agy_process(adapter: Agy, session_id: str) -> int:
     CLI. It is the nearest ancestor that holds the presence lock of the
     conversation (G-4), as the driver sees it. Else the parent."""
     chain = ancestors(os.getpid())
-    held = adapter.holders(pids=chain)
+    try:
+        held = adapter.holders(pids=chain)
+    except LivenessUnknown as exc:
+        log.warning("agy hook: %s", exc)
+        held = {}
     return next((pid for pid in chain if session_id in held.get(pid, ())), os.getppid())
 
 

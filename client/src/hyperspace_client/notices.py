@@ -14,7 +14,12 @@ import httpx
 
 from hyperspace_client import status
 from hyperspace_client.api import ApiError
-from hyperspace_client.harness_api import Adapter, LocalSession, Restorer
+from hyperspace_client.harness_api import (
+    Adapter,
+    LivenessUnknown,
+    LocalSession,
+    Restorer,
+)
 from hyperspace_client.state import LEASE_FIELDS, SessionRecord, State
 from hyperspace_client.sync import Context, Source, _matching_prefix
 
@@ -162,39 +167,56 @@ def after_sync(
     is safe on the server.
 
     With `can_move` False (a harness with no `restorer` part), it only adds
-    the notice and does not move the copy.
+    the notice and does not move the copy. If the adapter cannot tell if a
+    process has the session loaded, or `move_aside` refuses, the copy stays
+    as for a running session, and the notice tells why.
     """
     record = ctx.state.session(session.harness, session.session_id)
     problem = _problem(record, ctx.host, branch_hosts)
     if problem is None:
         return
+
+    def keep(why: str | None = None) -> None:
+        ctx.state.add_notice(
+            session.harness,
+            session.session_id,
+            "lease",
+            problem if why is None else f"{problem} {why}",
+            key="conflicted" if record.state == "conflicted" else None,
+        )
+
     movable = (
         can_move
         and record.held_lease
         and record.state != "conflicted"
         and record.lease_state == "held"
         and not ctx.state.get(f"restore_pending:{session.harness}:{session.session_id}")
-        and not adapter.is_running(session.session_id)
-        and _fully_synced(ctx, adapter, session)
     )
-    dependents = local_dependents(ctx, adapter, session.session_id) if movable else []
+    if movable:
+        try:
+            movable = not adapter.is_running(session.session_id)
+        except LivenessUnknown as exc:
+            log.warning("%s: %s", session.session_id, exc)
+            keep(f"Its local copy stays: {exc}.")
+            return
+    if not movable or not _fully_synced(ctx, adapter, session):
+        keep()
+        return
+    dependents = local_dependents(ctx, adapter, session.session_id)
     if dependents:
         # The copy stays: the harness reads it to resume the dependents.
-        problem += (
-            " Its local copy stays, because these sessions on this host read "
+        keep(
+            "Its local copy stays, because these sessions on this host read "
             f"its files: {', '.join(dependents)}."
-        )
-    if not movable or dependents:
-        ctx.state.add_notice(
-            session.harness,
-            session.session_id,
-            "lease",
-            problem,
-            key="conflicted" if record.state == "conflicted" else None,
         )
         return
     if Path(session.transcript).exists():
-        moved = adapter.move_aside(session.transcript, ctx.state)[0][1]
+        try:
+            moved = adapter.move_aside(session.transcript, ctx.state)[0][1]
+        except OSError as exc:
+            log.warning("%s: local copy not moved aside: %s", session.session_id, exc)
+            keep(f"Its local copy stays: the move aside failed: {exc}.")
+            return
         record.held_lease = False
         record.transcript = None
         ctx.state.save_session(record)

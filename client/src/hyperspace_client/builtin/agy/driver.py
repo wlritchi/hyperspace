@@ -31,6 +31,7 @@ from hyperspace_client.drivers import Ticker
 from hyperspace_client.harness_api import (
     AttachCommand,
     Live,
+    LivenessUnknown,
     LocalSession,
     NewStart,
     Pane,
@@ -184,8 +185,14 @@ class AgyDriver:
     # --- Liveness ----------------------------------------------------------------
 
     def _held(self) -> dict[int, set[str]]:
-        """The conversations whose presence lock each pid holds."""
-        return self.adapter.holders()
+        """The conversations whose presence lock each pid holds. If the
+        locks cannot be read, none: see "Fail closed" in the agy sessions
+        spec."""
+        try:
+            return self.adapter.holders()
+        except LivenessUnknown as exc:
+            log.warning("agy: %s", exc)
+            return {}
 
     @staticmethod
     def tmux_name(sid: str) -> str:

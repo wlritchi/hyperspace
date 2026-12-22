@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,7 @@ from hyperspace_client.api import ApiError
 from hyperspace_client.builtin.agy import db as agy_db
 from hyperspace_client.builtin.agy.adapter import LOG, ROWS, Agy
 from hyperspace_client.builtin.agy.driver import AgyDriver
-from hyperspace_client.harness_api import SURRENDERED, Tmux
+from hyperspace_client.harness_api import SURRENDERED, LivenessUnknown, Tmux
 from hyperspace_client.notices import refresh_states
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
@@ -75,11 +76,18 @@ def make_host(server: Server, tmp_path: Path, name: str, host: str) -> Host:
     # to it, in `~/.gemini/config`.
     data = tmp_path / name / ".gemini" / "antigravity-cli"
     data.mkdir(parents=True)
+    # No process holds a lock. A file in the format of /proc/locks works on
+    # each host, also on a host with no /proc/locks.
+    locks = tmp_path / name / "locks"
+    locks.write_text("")
     ctx = Context(
         api=server.api(name),
         state=State(tmp_path / name / "state"),
         adapter=Agy(
-            data, agy="hyperspace-test-no-agy", state_dir=tmp_path / name / "state"
+            data,
+            agy="hyperspace-test-no-agy",
+            state_dir=tmp_path / name / "state",
+            locks=locks,
         ),
         host=host,
     )
@@ -441,6 +449,55 @@ def hold_lock(host: Host, tmp_path: Path, sid: str) -> None:
     host.agy.locks = locks
 
 
+def lose_locks(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Locks that cannot be read: the adapter cannot tell if a process has a
+    conversation open. Force the Linux lock source, so that a missing locks
+    file raises. On macOS, `holders` reads `lsof` instead."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    host.agy.locks = host.data / "no-locks"
+
+
+def test_the_move_aside_refuses_an_open_conversation(
+    backed_up: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agy, state = backed_up.agy, backed_up.ctx.state
+    hold_lock(backed_up, tmp_path, ROOT)
+    with pytest.raises(OSError, match=f"{ROOT} is open in an agy process"):
+        agy.move_aside(agy.log_path(ROOT), state)
+    lose_locks(backed_up, monkeypatch)
+    with pytest.raises(LivenessUnknown, match="cannot tell"):
+        agy.move_aside(agy.log_path(ROOT), state)
+    assert agy.has_conversation(ROOT)
+    assert not moved_aside(backed_up, ROOT)
+
+
+def test_teleport_refuses_if_the_locks_cannot_be_read(
+    backed_up: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lose_locks(backed_up, monkeypatch)
+    with pytest.raises(TeleportError, match="cannot tell"):
+        send(backed_up.ctx, backed_up.agy, ROOT, "runner-1")
+    for sid in (ROOT, CHILD):
+        assert backed_up.agy.has_conversation(sid)
+        assert lease(backed_up, sid) == ("held", "laptop")
+
+
+def test_restore_refuses_if_the_locks_cannot_be_read(
+    backed_up: Host, runner: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    restore(runner.ctx, runner.agy, ROOT, RUNNER_WS, steal=True)
+    # The pod restarts: the data directory is gone; the state is not.
+    shutil.rmtree(runner.data.parent.parent / ".gemini")
+    runner.data.mkdir(parents=True)
+    lose_locks(runner, monkeypatch)
+    with pytest.raises(TeleportError, match="cannot tell"):
+        restore(runner.ctx, runner.agy, ROOT, RUNNER_WS)
+    assert not runner.agy.has_conversation(ROOT)
+    # `restore --held` counts each refusal as a failed session.
+    result = restore_held(runner.ctx, runner.agy, RUNNER_WS)
+    assert (result.restored, sorted(result.failed)) == (0, sorted([ROOT, CHILD]))
+
+
 def test_teleport_sends_the_session_and_its_children(
     backed_up: Host, runner: Host
 ) -> None:
@@ -549,6 +606,42 @@ def test_lost_lease_moves_the_copies_aside(backed_up: Host, runner: Host) -> Non
     assert moved_aside(backed_up, ROOT)
     assert backed_up.agy.has_conversation(CHILD)
     assert backed_up.ctx.state.has_notice("agy", CHILD, "lease")
+
+
+def test_lost_lease_keeps_the_copy_if_the_locks_cannot_be_read(
+    backed_up: Host, runner: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    restore(runner.ctx, runner.agy, ROOT, RUNNER_WS, steal=True)
+    readable = backed_up.agy.locks
+    lose_locks(backed_up, monkeypatch)
+    refresh_states(backed_up.ctx, backed_up.agy)
+    assert backed_up.agy.has_conversation(ROOT)
+    assert not moved_aside(backed_up, ROOT)
+    [notice] = backed_up.ctx.state.take_notices("agy", ROOT)
+    assert "Its local copy stays: cannot tell if an agy process" in notice
+    # A later refresh that can read the locks moves the copy aside.
+    monkeypatch.undo()
+    backed_up.agy.locks = readable
+    refresh_states(backed_up.ctx, backed_up.agy)
+    assert moved_aside(backed_up, ROOT)
+
+
+def test_lost_lease_keeps_the_copy_if_the_move_aside_refuses(
+    backed_up: Host, runner: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process can open the conversation after the check of `after_sync`:
+    the refusal of the move aside keeps the copy, with a notice."""
+    restore(runner.ctx, runner.agy, ROOT, RUNNER_WS, steal=True)
+
+    def refuse(transcript: Path, state: State) -> list[tuple[Path, Path]]:
+        raise OSError(f"{ROOT} is open in an agy process")
+
+    monkeypatch.setattr(backed_up.agy, "move_aside", refuse)
+    refresh_states(backed_up.ctx, backed_up.agy)
+    assert backed_up.agy.has_conversation(ROOT)
+    [notice] = backed_up.ctx.state.take_notices("agy", ROOT)
+    assert "Its local copy stays: the move aside failed: " in notice
+    assert backed_up.ctx.state.session("agy", ROOT).held_lease
 
 
 def test_driver_sync_moves_a_lost_copy_aside(

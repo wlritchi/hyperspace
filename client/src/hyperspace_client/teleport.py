@@ -33,6 +33,7 @@ from hyperspace_client.harness_api import (
     STUB_MAX,
     Fork,
     HarnessRestore,
+    LivenessUnknown,
     LocalFile,
     LocalSession,
     Restorer,
@@ -97,6 +98,19 @@ def _atomic_write(path: Path, data: bytes) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _is_running(adapter: Restorer, session_id: str) -> bool:
+    """`adapter.is_running`. Raise `TeleportError` if the adapter cannot
+    tell: the client does not change the files of a session that a process
+    can have loaded."""
+    try:
+        return adapter.is_running(session_id)
+    except LivenessUnknown as exc:
+        raise TeleportError(
+            f"{exc}. Hyperspace does not change the files of a session while "
+            "it cannot tell if a process has it loaded."
+        ) from None
 
 
 def move_aside(transcript: Path, state: State) -> Path:
@@ -248,7 +262,7 @@ def _send(
 ) -> str:
     harness = adapter.harness
     for sid in (session_id, *children):
-        if adapter.is_running(sid):
+        if _is_running(adapter, sid):
             what = "session" if sid == session_id else "child session"
             raise TeleportError(f"{what} {sid} is running on this host. Stop it first.")
     # Act only on the children whose lease this host holds, or that the
@@ -276,7 +290,7 @@ def _send(
             )
     for sid, transcripts in local.items():
         back_up(ctx, adapter, sid, transcripts, "surrender")
-    if any(adapter.is_running(sid) for sid in local):
+    if any(_is_running(adapter, sid) for sid in local):
         raise TeleportError("session started during sync; stop it before surrender")
     moved = _surrender(ctx, adapter, session_id, local[session_id], to_host)
     done: list[str] = []
@@ -582,7 +596,7 @@ def _restore(
     harness = adapter.harness
     api = ctx.api
     api.require_capability(CAP_RESTORE_PRECONDITION)
-    if adapter.is_running(session_id):
+    if _is_running(adapter, session_id):
         raise TeleportError("session is running on this host; stop it before restore")
     # The id names local files, and can come from the server.
     validate_session_id(session_id)
@@ -707,13 +721,16 @@ def _restore(
     ctx.state.put(pending_key, json.dumps(pending))
     uncertain = replay
     try:
-        if adapter.is_running(session_id):
+        if _is_running(adapter, session_id):
             raise TeleportError("session started during restore")
         for path, local in originals.items():
             if (path.read_bytes() if path.exists() else None) != local:
                 raise TeleportError(f"{path} changed during restore")
         for other in others:
-            moved += adapter.move_aside(other, ctx.state)
+            try:
+                moved += adapter.move_aside(other, ctx.state)
+            except OSError as exc:
+                raise TeleportError(f"cannot move {other} aside: {exc}") from None
         for entry, path, data in prepared:
             local = originals[path]
             # The move of a different copy can also move this file.

@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 12 of the interface (`API_VERSION`). The `hooks` part
+This is version 13 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -82,7 +82,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 12
+API_VERSION = 13
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -208,6 +208,13 @@ class RestoreRefused(Exception):
     tells the user what to do."""
 
 
+class LivenessUnknown(OSError):
+    """`is_running` cannot tell if a process on this host has the session
+    loaded, for example because the locks of the host cannot be read. A
+    caller that changes the files of the session acts as for a running
+    session: it does not change them."""
+
+
 class HarnessRestore(Protocol):
     """The part of a restore that only the adapter knows, for example a
     file that it makes from the restored files. The restore calls `commit`
@@ -246,7 +253,10 @@ class Restorer(Adapter, Protocol):
     # session id probably is, and where its conversation probably is.
     stub_reason: str
 
-    def is_running(self, session_id: str) -> bool: ...
+    def is_running(self, session_id: str) -> bool:
+        """True if a process on this host has the session loaded. Raise
+        `LivenessUnknown` if the adapter cannot tell."""
+        ...
 
     def find_transcripts(self, session_id: str) -> list[Path]:
         """The resumable local copies of the main log."""
@@ -356,7 +366,9 @@ class Restorer(Adapter, Protocol):
     def move_aside(self, transcript: Path, state: State) -> list[tuple[Path, Path]]:
         """Rename the local copy whose main log is `transcript`, so that the
         harness cannot resume it, and forget its cursors. Return each old and
-        new path; the first pair is the copy to show to the user."""
+        new path; the first pair is the copy to show to the user. The adapter
+        can refuse with OSError, for example if a process has the session
+        loaded, or `LivenessUnknown` if it cannot tell."""
         ...
 
 

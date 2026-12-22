@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,7 @@ from codex_rollouts import (
 from hyperspace_client.harness_api import (
     SURRENDERED,
     Fork,
+    LivenessUnknown,
     LocalSession,
     RestoreRefused,
     locks_unavailable,
@@ -182,7 +184,11 @@ def test_the_move_aside_renames_each_rollout(tmp_path: Path) -> None:
     first = write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"), compressed=True)
     second = write(tmp_path, name(ROOT, LATER, REVERT), meta(ROOT))
     other = write(tmp_path, name(FORK), fork_meta(FORK, ROOT))
-    restorer = CodexRestorer(tmp_path)
+    # No process holds a lock. The file works also on a host with no
+    # /proc/locks.
+    locks = tmp_path / "locks"
+    locks.write_text("")
+    restorer = CodexRestorer(tmp_path, locks=locks)
     state = State(tmp_path / "state")
     try:
         moved = restorer.move_aside(restorer.find_transcripts(ROOT)[0], state)
@@ -218,6 +224,29 @@ def test_the_move_aside_refuses_a_thread_whose_lock_is_held(tmp_path: Path) -> N
     finally:
         state.close()
     assert restorer.logs(ROOT) == []
+
+
+def test_the_move_aside_refuses_a_thread_whose_locks_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no locks file, `is_running` raises `LivenessUnknown`, and
+    `move_aside` refuses."""
+    write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))
+    (tmp_path / LOCK_DIR).mkdir()
+    (tmp_path / LOCK_DIR / f"{ROOT}.lock").touch()
+    # Force the Linux lock source. On macOS, `holders` reads `lsof` if the
+    # file is missing.
+    monkeypatch.setattr(sys, "platform", "linux")
+    restorer = CodexRestorer(tmp_path, locks=tmp_path / "no-locks")
+    with pytest.raises(LivenessUnknown, match=f"{ROOT} loaded: no .*no-locks"):
+        restorer.is_running(ROOT)
+    state = State(tmp_path / "state")
+    try:
+        with pytest.raises(LivenessUnknown):
+            restorer.move_aside(restorer.find_transcripts(ROOT)[0], state)
+    finally:
+        state.close()
+    assert restorer.logs(ROOT)
 
 
 # The restorer must see a real flock. The host must tell which process holds

@@ -21,6 +21,7 @@ import pytest
 
 from hyperspace_client.builtin.agy import hooks as agy_hooks
 from hyperspace_client.builtin.agy.adapter import Agy
+from hyperspace_client.harness_api import LivenessUnknown
 from hyperspace_client.kits import locks as locks_kit
 from hyperspace_client.kits import process as process_kit
 from hyperspace_harness_codex.driver import procargs_environ
@@ -121,9 +122,39 @@ def test_darwin_holders_lsof_fails(tmp_path: Path) -> None:
 
     with pytest.raises(OSError):
         locks_kit.darwin_holders(directory, run=fail, probe=lambda _: -1)
-    # The adapter logs the error: no conversation is live.
+    # The adapter cannot tell if a conversation is live.
     agy = Agy(tmp_path, locks=tmp_path / "no-locks")
-    assert agy.holders() == {}
+    with pytest.raises(LivenessUnknown, match="no-locks"):
+        agy.holders()
+
+
+def test_darwin_holders_probe_fails(tmp_path: Path) -> None:
+    """A lock file whose check fails can have a holder: `darwin_holders`
+    raises, and does not skip the file."""
+    directory, _ = _lock_dir(tmp_path, A)
+
+    def fail(path: Path) -> int | None:
+        raise OSError("F_GETLK failed")
+
+    def lsof(args: list[str]) -> str:
+        raise AssertionError("lsof must not run")
+
+    with pytest.raises(OSError, match="F_GETLK"):
+        locks_kit.darwin_holders(directory, run=lsof, probe=fail)
+
+
+def test_holders_of_a_directory_that_cannot_be_read(tmp_path: Path) -> None:
+    """A lock directory that does not exist has no locks. A path that cannot
+    be read as a directory is an error: its lock files can have holders."""
+    table = tmp_path / "locks"
+    table.write_text("")
+    assert locks_kit.holders(tmp_path / "missing", locks=table) == {}
+    not_a_directory = tmp_path / "presence"
+    not_a_directory.write_text("")
+    with pytest.raises(OSError):
+        locks_kit.holders(not_a_directory, locks=table)
+    with pytest.raises(OSError):
+        locks_kit.darwin_holders(not_a_directory, probe=lambda _: None)
 
 
 def test_holders_selects_the_source(
@@ -215,8 +246,14 @@ def test_lock_owner_real(tmp_path: Path) -> None:
         assert locks_kit.lock_owner(path) == pid
     with _holder(path, "flock"):
         assert locks_kit.lock_owner(path) is None
+    # A file that went away has no lock. A check that fails is an error.
     assert locks_kit.lock_owner(tmp_path / "missing") is None
-    assert locks_kit.lock_owner(path, platform="sunos5") is None
+    link = tmp_path / "link.lock"
+    link.symlink_to(path)
+    with pytest.raises(OSError):
+        locks_kit.lock_owner(link)
+    with pytest.raises(OSError, match="sunos5"):
+        locks_kit.lock_owner(path, platform="sunos5")
     # The probe took no lock.
     with open(path, "r+") as f:
         fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -307,6 +344,10 @@ def test_agy_process_is_the_nearest_holding_ancestor(
     assert agy_hooks.agy_process(agy, A) == chain[1]
     assert seen == [chain]
     assert agy_hooks.agy_process(agy, B) == os.getppid()
+    # With locks that cannot be read, the hook takes its parent.
+    agy.locks = tmp_path / "no-locks"
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert agy_hooks.agy_process(agy, A) == os.getppid()
 
 
 def test_procargs_environ() -> None:

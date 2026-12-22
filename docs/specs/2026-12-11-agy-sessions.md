@@ -358,9 +358,13 @@ its lock (subspace agy plugin spec), so a second agy process does not count. A
 process that inherits the open file from the holder counts as a holder too.
 
 **Fail closed.** If `lsof` fails, `holders` raises `OSError`, as when
-`/proc/locks` cannot be read: the driver logs it and sees no live
-conversation. `lsof` exit status 1 is not a failure: `lsof` gives it when a
-file that it was asked about is not open.
+`/proc/locks` cannot be read. It also raises if `F_GETLK` fails for a lock
+file, because that file can have a lock. A lock file that does not exist has
+no lock. The driver logs the error and sees no live conversation. The
+`is_running` and `move_aside` of the adapter raise `LivenessUnknown` (see
+"Changes to the restorer" in the harness plugins spec). `lsof` exit status 1
+is not a failure: `lsof` gives it when a file that it was asked about is not
+open.
 
 **Cost.** `lsof` reads the open files of all processes. The driver runs it
 only when a lock file has a lock, once for each `holders` call. A hook gives

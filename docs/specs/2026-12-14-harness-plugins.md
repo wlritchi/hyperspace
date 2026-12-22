@@ -303,7 +303,7 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 12
+### Interface version 13
 
 Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
@@ -324,9 +324,10 @@ driver part and `no_restore` (see the
 [observed sessions spec](2026-12-16-observed-sessions.md)). Version 11 adds
 `find_session` to `NewStart`, so that a new Codex thread gets its project
 while the user is attached. Version 12 adds the function `follows` (see
-"Drivers"). The other parts wrap the code of the built-in harnesses, so that
-the phases change no behavior. Version 12 is different from the sections below
-in these points:
+"Drivers"). Version 13 adds `LivenessUnknown` (see "Changes to the restorer").
+The other parts wrap the code of the built-in harnesses, so that the phases
+change no behavior. Version 13 is different from the sections below in these
+points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -385,11 +386,14 @@ in these points:
   must not get (the session variables of all plugins, and the launch marker).
 - The lock and process kits work on Linux and macOS.
   `holders(directory, suffix, locks, pids)` gives the files whose lock each
-  pid holds; with `pids`, only these processes count.
-  `locks_unavailable(locks)` gives why `holders` cannot work on this host, or
-  None. `ancestors(pid)` gives the parent pids of a process, nearest first.
-  `process_start` and `started_at` read `ps` on macOS. See "macOS" in the agy
-  sessions spec.
+  pid holds; with `pids`, only these processes count. It raises `OSError` if
+  it cannot read the locks: no `/proc/locks` file (on macOS, a failure of
+  `lsof`), a lock directory that exists and cannot be read, or on macOS a lock
+  check (`F_GETLK`) that fails. A lock directory or a lock file that does not
+  exist has no lock. `locks_unavailable(locks)` gives why `holders` cannot
+  work on this host, or None. `ancestors(pid)` gives the parent pids of a
+  process, nearest first. `process_start` and `started_at` read `ps` on macOS.
+  See "macOS" in the agy sessions spec.
 - `start_new` can give a `NewStart` with a `live` that has no pid and no
   session, if the attach command itself starts the process (Codex). Then
   `NewStart.find_session(state)` gives the new session when the process has
@@ -498,6 +502,18 @@ for each command.
   `fork_log` gets the same `Fork`.
 - The text of a stub refusal (today "Claude Code background job") comes from
   the plugin.
+- `is_running(session_id)` raises `LivenessUnknown`, a subclass of `OSError`,
+  if the adapter cannot tell if a process on this host has the session loaded.
+  For example, the lock kit cannot read the locks (see the kit `holders`). The
+  core then does as for a running session: a teleport (send) and a restore
+  refuse with the message, `restore --held` counts the session as failed, and
+  after a lost lease the copy stays, with a notice that tells why. The
+  `move_aside` of Codex and of agy refuses a loaded session with `OSError`,
+  and refuses with `LivenessUnknown` if it cannot tell. After a lost lease, a
+  refusal of `move_aside` also keeps the copy, with a notice. The Claude Code
+  adapter does not use the lock kit. Where it cannot compare the start time of
+  a process, it counts the process as live. The drivers of agy and Codex log
+  the error and see no live session. The user selected this on 2026-12-22.
 
 ## Hook events
 
@@ -827,7 +843,8 @@ aside after a lost lease.
   it refuses, and with `--force` it moves the compressed copy aside.
 - `find_transcripts` gives the main log by its plain name, also if only the
   compressed copy exists, because the restore writes the plain file there.
-- `is_running`: a process holds the writer lock of the thread (X-11).
+- `is_running`: a process holds the writer lock of the thread (X-11). If the
+  locks cannot be read, it raises `LivenessUnknown`.
 - A local copy of the thread in a different place, for example in
   `archived_sessions/` (X-34), makes the restore refuse, as for Claude Code.
   With `--force`, the core moves the copy aside with `move_aside`, so that all
@@ -872,7 +889,7 @@ aside after a lost lease.
 - `move_aside` renames each log of the thread and its compressed copy with the
   surrendered suffix, so that Codex does not find them (X-29). A thread that a
   process has loaded is running: the plugin refuses the move until the thread
-  unloads.
+  unloads. It also refuses the move if `is_running` cannot tell.
 - `restores_children` is false. A subagent thread is a session of its own.
 
 ### Hooks
@@ -977,7 +994,7 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   there is none, the TUI got no message: Codex wrote no rollout, and the
   daemon unloads the thread (X-12). `find_session` of the `NewStart` uses the
   same rule, so that the new thread gets its project soon after its first
-  message (see "Interface version 12"). The settle alone is too late: a TUI
+  message (see "Interface version 13"). The settle alone is too late: a TUI
   can stay attached for days.
 - `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
   `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the

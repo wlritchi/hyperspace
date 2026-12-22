@@ -293,10 +293,12 @@ settings. The conversations come back from the server.
 `brain/<id>/` to `brain/<id>.hyperspace-surrendered-<time>/`. It also renames
 the directory of the local `db.jsonl` (with its row hashes), with the same
 suffix. Then agy cannot load the conversation. Discovery skips the directory.
-A later restore on this host starts with no old row log. A later
-`agy --conversation <id>` on this host starts a new conversation (R-6); the
-driver of part 1 sees the different id and reports a failure. The loss of a
-lease uses the same move.
+The adapter refuses the move while a process has the conversation open (G-4),
+and also if it cannot read the locks (see "Changes to the restorer" in the
+harness plugins spec). A later restore on this host starts with no old row
+log. A later `agy --conversation <id>` on this host starts a new conversation
+(R-6); the driver of part 1 sees the different id and reports a failure. The
+loss of a lease uses the same move.
 
 ## Fork
 

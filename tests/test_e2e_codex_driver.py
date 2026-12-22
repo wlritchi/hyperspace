@@ -42,6 +42,7 @@ from hyperspace_client.harness_api import (
     DriverOptions,
     Live,
     Restorer,
+    locks_unavailable,
     require,
 )
 from hyperspace_client.launch_common import RESUME_WAKE
@@ -62,7 +63,7 @@ from hyperspace_harness_codex.files import CodexFiles
 FAKE_CODEX = Path(__file__).resolve().parent / "fake_codex.py"
 
 pytestmark = pytest.mark.skipif(
-    not Path("/proc/locks").exists(), reason="needs /proc/locks"
+    locks_unavailable() is not None, reason="cannot read locks"
 )
 
 

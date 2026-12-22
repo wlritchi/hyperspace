@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from hyperspace_client.harness_api import (
     Fork,
+    LivenessUnknown,
     LocalSession,
     RestoreRefused,
     aside_path,
@@ -115,11 +116,14 @@ class CodexRestorer(codex_files.CodexFiles):
     # --- Local copies ----------------------------------------------------------
 
     def is_running(self, session_id: str) -> bool:
-        """True while a process holds the writer lock of the thread (X-11)."""
+        """True while a process holds the writer lock of the thread (X-11).
+        Raise `LivenessUnknown` if the locks cannot be read."""
         try:
             held = holders(self.home / driver.LOCK_DIR, locks=self.locks)
-        except OSError:
-            return False
+        except OSError as exc:
+            raise LivenessUnknown(
+                f"cannot tell if a Codex process has {session_id} loaded: {exc}"
+            ) from exc
         return any(session_id in threads for threads in held.values())
 
     def transcript_index(self) -> dict[str, list[Path]]:
@@ -333,8 +337,9 @@ class CodexRestorer(codex_files.CodexFiles):
     def move_aside(self, transcript: Path, state: State) -> list[tuple[Path, Path]]:
         """Rename each rollout of the thread, also a compressed copy, so
         that Codex does not find it: a name with a suffix after `.jsonl` or
-        `.zst` is not a rollout for Codex (X-29). If a rename fails, undo the
-        earlier renames."""
+        `.zst` is not a rollout for Codex (X-29). Refuse while a process has
+        the thread loaded, or if `is_running` cannot tell. If a rename fails,
+        undo the earlier renames."""
         parsed = rollout.parse_name(transcript.name)
         if parsed is None:
             raise ValueError(f"not a Codex rollout: {transcript}")

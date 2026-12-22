@@ -580,7 +580,11 @@ def test_move_aside(tmp_path: Path) -> None:
     out = data / "brain" / SID / ".system_generated" / "steps" / "1" / "output.txt"
     out.parent.mkdir(parents=True)
     out.write_text("tool output")
-    agy = Agy(data, state_dir=tmp_path / "state")
+    # No process holds a lock. The file works also on a host with no
+    # /proc/locks.
+    locks = tmp_path / "locks"
+    locks.write_text("")
+    agy = Agy(data, state_dir=tmp_path / "state", locks=locks)
     session = agy.discover()[0]
     agy.files(session, {})
     # A read leaves a WAL and its index (R-10).

@@ -42,7 +42,8 @@ _LSOF_FALLBACK = "/usr/sbin/lsof"
 # Gives the output of a command. Raises OSError if the command fails.
 Runner = Callable[[list[str]], str]
 # Gives the pid that holds a lock on a file, -1 for a lock whose owner the
-# system does not give, or None for no lock.
+# system does not give, or None for no lock. Raises OSError if the check
+# fails.
 LockProbe = Callable[[Path], "int | None"]
 
 
@@ -83,10 +84,13 @@ def holders(
 ) -> dict[int, set[str]]:
     """The names of the files in `directory` whose lock each pid holds,
     without `suffix`. With `pids`, only these processes count. Raise OSError
-    if the locks cannot be read. A directory that cannot be read has no
-    locks."""
-    if not locks.is_file() and sys.platform == "darwin":
-        return darwin_holders(directory, suffix, pids)
+    if the locks cannot be read, also if `directory` exists and cannot be
+    read. A directory that does not exist has no locks."""
+    if not locks.is_file():
+        if sys.platform == "darwin":
+            return darwin_holders(directory, suffix, pids)
+        # For example a /dev/null bind mount: it reads as no locks.
+        raise OSError(f"no {locks}")
     by_inode = parse_locks(locks.read_text())
     held: dict[int, set[str]] = {}
     for inode, name in _lock_files(directory, suffix):
@@ -98,33 +102,37 @@ def holders(
 
 def _lock_files(directory: Path, suffix: str) -> list[tuple[int, str]]:
     """The inode and the name without `suffix` of each file in `directory`
-    with the suffix."""
+    with the suffix. Raise OSError if the directory exists and cannot be
+    read: a lock file that the scan does not see can have a holder."""
     try:
         entries = list(os.scandir(directory))
-    except OSError:
+    except FileNotFoundError:
         return []
     out: list[tuple[int, str]] = []
     for entry in entries:
         if not entry.name.endswith(suffix):
             continue
         try:
-            out.append((entry.inode(), entry.name.removesuffix(suffix)))
-        except OSError:
+            inode = entry.inode()
+        except FileNotFoundError:
+            # A process that released its lock removed the file.
             continue
+        out.append((inode, entry.name.removesuffix(suffix)))
     return out
 
 
 def lock_owner(path: Path, platform: str = sys.platform) -> int | None:
     """The owner of a lock on `path` that stops a write lock: a pid, or -1 if
-    the system does not give it. None if the file has no lock, or if the
-    check fails.
+    the system does not give it. None if the file has no lock or does not
+    exist: a process that releases its lock can remove the file. Raise
+    OSError if the check fails, because then the file can have a lock.
 
     `fcntl(F_GETLK)` only asks: it takes no lock, so it cannot stop a harness
     from taking one. On macOS it also finds an `flock`, with -1 as the owner.
     On Linux it finds only POSIX locks."""
     layout = _FLOCK_LAYOUTS.get(platform)
     if layout is None:
-        return None
+        raise OSError(f"no lock check on {platform}")
     layout_format, names = layout
     request = {
         "l_type": fcntl.F_WRLCK,
@@ -136,12 +144,10 @@ def lock_owner(path: Path, platform: str = sys.platform) -> int | None:
     packed = struct.pack(layout_format, *(request[name] for name in names))
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    except FileNotFoundError:
         return None
     try:
         reply = fcntl.fcntl(fd, fcntl.F_GETLK, packed)
-    except OSError:
-        return None
     finally:
         # This process holds no lock on the file, so the close releases none.
         os.close(fd)
@@ -199,7 +205,8 @@ def darwin_holders(
     """`holders` with no `/proc/locks` (macOS). A lock with a known owner
     belongs to that pid. For a lock with no known owner (an `flock`), each
     process that has the file open holds it. With `pids`, `lsof` reads only
-    the files of these processes, which is faster."""
+    the files of these processes, which is faster. Raise OSError if the
+    check of a lock or `lsof` fails."""
     held: dict[int, set[str]] = {}
     unknown: dict[int, set[str]] = {}
     paths: list[str] = []
