@@ -46,6 +46,9 @@ CAP_HEARTBEAT_HARNESSES = "heartbeat-harnesses"
 # `project=` and `root` for `GET /sessions`, and `project` in a launch (see
 # the projects spec).
 CAP_PROJECTS = "projects"
+# `GET /search`, the text routes of a session, and `text=` for `GET
+# /sessions` (see the transcript search spec).
+CAP_SEARCH = "search"
 CAPABILITIES = [
     CAP_WORKSPACE_UTF8,
     CAP_RESTORE_PRECONDITION,
@@ -58,6 +61,7 @@ CAPABILITIES = [
     CAP_SESSION_ORIGIN,
     CAP_HEARTBEAT_HARNESSES,
     CAP_PROJECTS,
+    CAP_SEARCH,
 ]
 
 # The project that means "the root session of the account". Session ids are
@@ -78,6 +82,17 @@ MAX_FILE_PATH_SEGMENTS = 32
 MAX_WORKSPACE_LENGTH = 4096
 # Status notes are one line of characters; excerpts can have more lines.
 MAX_STATUS_NOTE = 300
+# The most UTF-8 bytes of the text of one passage. The plugin cuts longer
+# text.
+MAX_PASSAGE = 16 * 1024
+MAX_EXTRACTOR_LENGTH = 64
+# The most passages of one text upload.
+MAX_PASSAGES = 20000
+MAX_SEARCH_QUERY = 500
+MAX_SEARCH_LIMIT = 200
+# The marks around the match in a snippet of a text match.
+SNIPPET_START = "\x02"
+SNIPPET_END = "\x03"
 MAX_STATUS_EXCERPT = 1000
 MAX_HEARTBEAT_SESSIONS = 1000
 # A heartbeat names at most this many harnesses.
@@ -120,6 +135,10 @@ LivenessState = Literal["live", "stopped", "unknown"]
 WakeVerdict = Literal["live", "waking", "queued"]
 LaunchState = Literal["pending", "claimed", "started", "failed", "cancelled"]
 LaunchVerdict = Literal["starting", "queued"]
+PassageRole = Literal["user", "agent", "tool"]
+SearchMode = Literal["text", "hybrid"]
+# Why a session is in the search results, in the order of the results.
+SearchMatch = Literal["title", "note", "text", "semantic"]
 
 FILE_KINDS: tuple[FileKind, ...] = ("log", "blob")
 HOST_KINDS: tuple[HostKind, ...] = ("workstation", "runner")
@@ -132,6 +151,8 @@ WAKE_KINDS: tuple[WakeKind, ...] = ("local", "message")
 STATUS_SOURCE_KINDS: tuple[StatusSourceKind, ...] = ("user", "agent", "hook")
 PROJECT_SOURCE_KINDS: tuple[ProjectSourceKind, ...] = ("user", "agent")
 LIVENESS_STATES: tuple[LivenessState, ...] = ("live", "stopped", "unknown")
+PASSAGE_ROLES: tuple[PassageRole, ...] = ("user", "agent", "tool")
+SEARCH_MODES: tuple[SearchMode, ...] = ("text", "hybrid")
 LAUNCH_STATES: tuple[LaunchState, ...] = (
     "pending",
     "claimed",
@@ -1131,3 +1152,109 @@ class LaunchList(TypedDict):
     """The body of `GET /launch/{harness}?state=pending`, oldest first."""
 
     launches: list[Launch]
+
+
+class Passage(TypedDict):
+    """A part of the text of a log, for search (see the transcript search
+    spec). `start` and `end` are the byte range of its record in the
+    generation."""
+
+    start: int
+    end: int
+    role: PassageRole
+    text: str
+
+
+class TextUpload(TypedDict):
+    """The body of `PUT /sessions/{harness}/{sid}/generations/{gen}/text`:
+    the passages of the bytes `[start, end)` of the generation."""
+
+    extractor: str
+    start: int
+    end: int
+    passages: list[Passage]
+
+
+class TextCoverage(TypedDict):
+    """How far the passages of a generation go, and the extractor that made
+    them."""
+
+    extractor: str
+    end: int
+
+
+class TextCoverageList(TypedDict):
+    """The body of `GET /sessions/{harness}/{sid}/text`: only the
+    generations that have coverage."""
+
+    generations: dict[str, TextCoverage]
+
+
+class Snippet(TypedDict):
+    role: PassageRole
+    # A text match has the match between `SNIPPET_START` and `SNIPPET_END`.
+    text: str
+
+
+class SearchResult(TypedDict):
+    session: SessionSummary
+    match: SearchMatch
+    snippets: list[Snippet]
+
+
+class SearchResponse(TypedDict):
+    """The body of `GET /search`, the best results first."""
+
+    results: list[SearchResult]
+    # True if vectors ranked the results.
+    semantic: bool
+
+
+def validate_text_upload(value: dict[str, Any]) -> TextUpload:
+    """Check a text upload, and return it with only the known fields."""
+    extractor = value.get("extractor")
+    if (
+        not isinstance(extractor, str)
+        or not 1 <= len(extractor) <= MAX_EXTRACTOR_LENGTH
+        or any(_is_control(c) for c in extractor)
+    ):
+        raise ValidationError(
+            f"extractor must be a string of 1 to {MAX_EXTRACTOR_LENGTH} characters"
+        )
+    start = _nonnegative_int(value.get("start"), "start")
+    end = _nonnegative_int(value.get("end"), "end")
+    if end < start:
+        raise ValidationError("end must not be less than start")
+    raw = value.get("passages")
+    if not isinstance(raw, list):
+        raise ValidationError("passages must be a list")
+    items = cast(list[Any], raw)
+    if len(items) > MAX_PASSAGES:
+        raise ValidationError(f"at most {MAX_PASSAGES} passages")
+    passages: list[Passage] = []
+    last = start
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValidationError("each passage must be an object")
+        fields = cast(dict[str, Any], item)
+        p_start = _nonnegative_int(fields.get("start"), "passage start")
+        p_end = _nonnegative_int(fields.get("end"), "passage end")
+        if not last <= p_start < p_end <= end:
+            raise ValidationError(
+                "passages must be in [start, end), in the order of start"
+            )
+        last = p_start
+        role = fields.get("role")
+        if role not in PASSAGE_ROLES:
+            raise ValidationError(f"role must be one of {list(PASSAGE_ROLES)}")
+        text = fields.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValidationError("passage text must be a string that is not empty")
+        try:
+            size = len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise ValidationError("passage text must be valid Unicode") from None
+        if size > MAX_PASSAGE:
+            raise ValidationError(f"passage text is longer than {MAX_PASSAGE} bytes")
+        passages.append({"start": p_start, "end": p_end, "role": role, "text": text})
+    return {"extractor": extractor, "start": start, "end": end, "passages": passages}

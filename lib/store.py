@@ -23,7 +23,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -80,6 +80,7 @@ from hyperspace_protocol import (
 )
 from objects import ObjectStore
 from projects import Graph, Node
+from search import SEARCH_FILE, SearchIndex
 
 # One activity record after the branch point makes a branch meaningful.
 MEANINGFUL_ACTIVITY = 1
@@ -866,6 +867,14 @@ def _harnesses(heartbeat: sqlite3.Row) -> list[str]:
     return json.loads(heartbeat["harnesses"])
 
 
+def _has_text(metadata: SessionMetadata, state: SessionStateBody, needle: str) -> bool:
+    """True if the title or the status note has `needle`, which is lower
+    case."""
+    status = state.get("status")
+    note = status.get("note", "") if status is not None else ""
+    return needle in (metadata.get("title") or "").lower() or needle in note.lower()
+
+
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_urlsafe(12)}"
 
@@ -992,6 +1001,9 @@ class Store:
         self._migrate()
         self._repair_copies()
         self._readers = _ReadPool(path, read_connections, read_cache_bytes)
+        # Opened on first use (see `search_index`).
+        self._search: SearchIndex | None = None
+        self._search_lock = threading.Lock()
         # Recovery (see `recover`) is not done here: only the server calls it,
         # at startup. An admin script that runs beside the server must not cut
         # a frame that the server is writing.
@@ -3464,6 +3476,83 @@ class Store:
                 ),
             )
 
+    def audit_reads(self, keys: Sequence[SessionKey], host: str, what: str) -> None:
+        """`audit_read` for each session of `keys`, in one transaction."""
+        with self._tx():
+            for key in keys:
+                self.audit_read(key, host, what)
+
+    # --- Search -----------------------------------------------------------
+
+    def search_index(self) -> SearchIndex:
+        """The search data (see the transcript search spec), opened on first
+        use."""
+        with self._search_lock:
+            if self._search is None:
+                self._search = SearchIndex(self.data_dir / SEARCH_FILE)
+            return self._search
+
+    def text_target(self, key: SessionKey, generation: str) -> tuple[int, int]:
+        """The fork offset and the length of a generation of the session.
+        Use it in an authorized read."""
+        gen = self._gen_in_session(key, generation)
+        return gen.fork_offset, gen.length
+
+    def log_generations(self, key: SessionKey) -> list[str]:
+        """The ids of the generations of the logs of the session. Use it in
+        an authorized read."""
+        session = self._require_session(key)
+        rows = self._db.execute(
+            "SELECT g.id FROM generations g JOIN files f ON g.file = f.id "
+            "WHERE f.session = ?",
+            (session["id"],),
+        ).fetchall()
+        return [r["id"] for r in rows]
+
+    @_reading
+    def generation_owners(
+        self, account: str, generations: Sequence[str]
+    ) -> dict[str, tuple[str, str]]:
+        """The session (harness, session id) of each generation of
+        `generations` that exists in `account`."""
+        rows = self._db.execute(
+            "SELECT g.id, s.harness, s.session_id FROM generations g "
+            "JOIN files f ON g.file = f.id JOIN sessions s ON f.session = s.id "
+            "WHERE s.account = ? AND g.id IN (SELECT value FROM json_each(?))",
+            (account, json.dumps(list(generations))),
+        ).fetchall()
+        return {r["id"]: (r["harness"], r["session_id"]) for r in rows}
+
+    def sweep_search(self) -> int:
+        """Delete the search data of generations that are not in the index:
+        a stop between the commit of a purge and the deletion of its search
+        data can leave them. Return the number of generations."""
+        if self._search is None and not (self.data_dir / SEARCH_FILE).exists():
+            return 0
+        index = self.search_index()
+        known = index.generations()
+        with self._read():
+            rows = self._db.execute(
+                "SELECT id FROM generations WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(sorted(known)),),
+            ).fetchall()
+        gone = sorted(known - {r["id"] for r in rows})
+        index.delete_generations(gone)
+        return len(gone)
+
+    def _delete_search(self, generations: list[str]) -> None:
+        """Delete the search data of purged generations. The search results
+        go through the index, so a failure here shows no purged text; the
+        next `sweep_search` deletes it."""
+        if not generations:
+            return
+        if self._search is None and not (self.data_dir / SEARCH_FILE).exists():
+            return
+        try:
+            self.search_index().delete_generations(generations)
+        except sqlite3.Error:
+            log.exception("could not delete the search data of purged generations")
+
     # --- Purge (admin) -----------------------------------------------------
 
     def _descendants(self, generation: str) -> list[str]:
@@ -3518,6 +3607,7 @@ class Store:
         # reader that gets here finds no row first.
         for gid in generations:
             self._framelog(gid).path.unlink(missing_ok=True)
+        self._delete_search(generations)
         # Another process can add a reference after the purge commits.
         # Recheck under a database writer lock, and keep it through unlink.
         with self._tx():
@@ -3770,6 +3860,8 @@ class Store:
         wake_pending: bool = False,
         project: str | None = None,
         projects: bool = False,
+        text: str | None = None,
+        sessions: Sequence[tuple[str, str]] | None = None,
     ) -> list[SessionSummary]:
         """List readable sessions, newest first. See `list_sessions_page`."""
         return self.list_sessions_page(
@@ -3793,6 +3885,8 @@ class Store:
             wake_pending=wake_pending,
             project=project,
             projects=projects,
+            text=text,
+            sessions=sessions,
         )[0]
 
     @_reading
@@ -3818,6 +3912,8 @@ class Store:
         wake_pending: bool = False,
         project: str | None = None,
         projects: bool = False,
+        text: str | None = None,
+        sessions: Sequence[tuple[str, str]] | None = None,
     ) -> tuple[list[SessionSummary], ListPosition | None]:
         """List readable sessions, newest first, after the position `before`.
 
@@ -3836,9 +3932,12 @@ class Store:
         `wake_pending` keeps the sessions with a pending wake request.
         `project` keeps the sessions with that stored project (a session id
         or `root`), and `projects` adds the project fields to each state.
+        `text` keeps the sessions whose title or status note has it, without
+        regard to case. `sessions` keeps the sessions with these keys
+        (harness, session id).
 
-        SQL applies all filters except `title` and `liveness`, and sorts with
-        the index `sessions_recent`. Without these two filters, SQL also
+        SQL applies all filters except `title`, `text` and `liveness`, and
+        sorts with the index `sessions_recent`. Without these filters, SQL also
         applies the limit. With them, the store reads the rows in batches
         until it has `limit` sessions. Only the sessions that the list
         returns get the queries for their state, metadata, and placement.
@@ -3857,6 +3956,12 @@ class Store:
         if harness is not None:
             where.append("s.harness = :harness")
             params["harness"] = harness
+        if sessions is not None:
+            where.append(
+                "(s.harness, s.session_id) IN (SELECT json_extract(value, '$[0]'), "
+                "json_extract(value, '$[1]') FROM json_each(:session_keys))"
+            )
+            params["session_keys"] = json.dumps([list(k) for k in sessions])
         if top_level:
             where.append("s.top_level = 1")
         if parent is not None:
@@ -3916,7 +4021,8 @@ class Store:
             f"SELECT s.*, {_SORT_KEY} AS sort_key FROM sessions s "
             f"WHERE {' AND '.join(where)} ORDER BY {_RECENT}"
         )
-        in_python = title is not None or liveness is not None
+        in_python = title is not None or liveness is not None or text is not None
+        needle = text.lower() if text is not None else None
         if not in_python:
             # One more row than the limit tells if the list has more rows.
             sql += " LIMIT :limit + 1"
@@ -3941,6 +4047,8 @@ class Store:
                 ):
                     continue
                 state, excerpt = self._session_state_and_excerpt(row)
+                if needle is not None and not _has_text(metadata, state, needle):
+                    continue
                 live = state.get("liveness")
                 live_name = live["state"] if live is not None else "none"
                 if liveness is not None and live_name not in liveness:

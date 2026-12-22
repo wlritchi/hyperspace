@@ -38,6 +38,8 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from accounts import AccountSources, Principal, parse_token
+from embedding import DEFAULT_EMBEDDER
+from finder import Finder
 from hyperspace_protocol import (
     API_PREFIX,
     CAPABILITIES,
@@ -50,6 +52,9 @@ from hyperspace_protocol import (
     MAX_BODY,
     MAX_HEARTBEAT_HARNESSES,
     MAX_REACH_ENTRIES,
+    MAX_SEARCH_LIMIT,
+    MAX_SEARCH_QUERY,
+    SEARCH_MODES,
     STATUSES,
     Launch,
     LaunchList,
@@ -57,6 +62,7 @@ from hyperspace_protocol import (
     SessionList,
     SessionSummary,
     StatusResponse,
+    TextCoverageList,
     ValidationError,
     WakeResponse,
     decode_workspace,
@@ -74,10 +80,12 @@ from hyperspace_protocol import (
     validate_session_id,
     validate_sha256,
     validate_status_request,
+    validate_text_upload,
     validate_wake_request,
     validate_workspace,
 )
 from metrics import UNMATCHED_ROUTE, Metrics
+from search import BadRange, Owner, TextGap
 from store import (
     READ_CACHE_BYTES,
     READ_CONNECTIONS,
@@ -123,6 +131,7 @@ _STATUS = {
     "lease_free": 409,
     "launch_state": 409,
     "request_used": 409,
+    "text_gap": 409,
     "bad_request": 400,
     "bad_range": 400,
     "bad_digest": 400,
@@ -162,6 +171,11 @@ class Settings:
     # The time between two reads of the index files (see `IndexWarmer`). 0:
     # no reads.
     index_warm_seconds: float = 30.0
+    # The embedding provider of the semantic search (see `make_embedder`),
+    # the directory of its model files, and the threads of a local model.
+    embedder: str = DEFAULT_EMBEDDER
+    model_dir: Path | None = None
+    embed_threads: int = 2
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -205,6 +219,9 @@ class Settings:
             else None,
             metrics_host=env.get("HYPERSPACE_METRICS_HOST", "127.0.0.1"),
             index_warm_seconds=float(env.get("HYPERSPACE_INDEX_WARM_SECONDS", "30")),
+            embedder=env.get("HYPERSPACE_EMBEDDER") or DEFAULT_EMBEDDER,
+            model_dir=Path(env.get("HYPERSPACE_MODEL_DIR") or data_dir / "models"),
+            embed_threads=int(env.get("HYPERSPACE_EMBED_THREADS", "2")),
         )
 
 
@@ -603,10 +620,13 @@ def create_app(
     accounts: AccountSources,
     settings: Settings,
     metrics: Metrics | None = None,
+    finder: Finder | None = None,
 ) -> Starlette:
     limiter = _Limiter(settings)
     if metrics is None:
         metrics = Metrics()
+    if finder is None:
+        finder = Finder(store, store.search_index())
 
     def now() -> datetime:
         return datetime.now(UTC)
@@ -882,6 +902,7 @@ def create_app(
                 workspace=q.get("workspace"),
                 since=q.get("since"),
                 title=q.get("title"),
+                text=q.get("text") or None,
                 statuses=statuses,
                 open_only=open_only,
                 lease_host=lease_host,
@@ -1187,6 +1208,88 @@ def create_app(
         )
         return Response(data, media_type="application/octet-stream")
 
+    @authed("read")
+    async def get_text(request: Request, principal: Principal) -> Response:
+        key = session_key(request, principal)
+        generations = await run_in_threadpool(
+            store.read_authorized,
+            key,
+            principal.host,
+            principal.read,
+            lambda: store.log_generations(key),
+        )
+        coverage = await run_in_threadpool(store.search_index().coverage, generations)
+        body: TextCoverageList = {"generations": coverage}
+        return JSONResponse(body)
+
+    @authed("append", "read")
+    async def put_text(request: Request, principal: Principal) -> Response:
+        key = session_key(request, principal)
+        generation = validate_id(request.path_params["gen"])
+        data = await read_data(request)
+        try:
+            raw = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise ApiError("bad_request", f"invalid JSON: {exc}") from None
+        if not isinstance(raw, dict):
+            raise ApiError("bad_request", "the body must be a JSON object")
+        upload = validate_text_upload(cast(dict[str, Any], raw))
+        if not limiter.add_bytes(principal.credential, len(data)):
+            raise ApiError("rate_limited", "daily byte quota is used up")
+        fork_offset, length = await run_in_threadpool(
+            store.read_authorized,
+            key,
+            principal.host,
+            principal.read,
+            lambda: store.text_target(key, generation),
+        )
+        owner = Owner(key.account, key.harness, key.session_id)
+        try:
+            coverage = await run_in_threadpool(
+                store.search_index().put_text,
+                owner,
+                generation,
+                fork_offset,
+                length,
+                upload,
+            )
+        except TextGap as exc:
+            return error(
+                "text_gap",
+                str(exc),
+                {"coverage": {"extractor": upload["extractor"], "end": exc.end}},
+            )
+        except BadRange as exc:
+            raise ApiError("bad_request", str(exc)) from None
+        return JSONResponse(coverage)
+
+    @authed("read")
+    async def get_search(request: Request, principal: Principal) -> Response:
+        q = request.query_params
+        query = q.get("q", "")
+        if not 1 <= len(query) <= MAX_SEARCH_QUERY:
+            raise ApiError(
+                "bad_request", f"q must have 1 to {MAX_SEARCH_QUERY} characters"
+            )
+        mode = q.get("mode", "text")
+        if mode not in SEARCH_MODES:
+            raise ApiError("bad_request", f"mode must be one of {list(SEARCH_MODES)}")
+        limit = min(int_param(request, "limit", 50) or 50, MAX_SEARCH_LIMIT)
+        harness = q.get("harness")
+        if harness is not None:
+            validate_harness(harness)
+        body = await run_in_threadpool(
+            finder.search,
+            principal.account,
+            principal.host,
+            principal.read,  # type: ignore[arg-type]
+            query,
+            mode,  # type: ignore[arg-type]
+            limit,
+            harness,
+        )
+        return JSONResponse(body)
+
     @authed("append")
     async def put_blob(request: Request, principal: Principal) -> Response:
         key = session_key(request, principal)
@@ -1402,6 +1505,7 @@ def create_app(
         Route(f"{API_PREFIX}/hosts", get_hosts, methods=["GET"]),
         Route(f"{API_PREFIX}/workspaces", get_workspaces, methods=["GET"]),
         Route(f"{API_PREFIX}/sessions", list_sessions, methods=["GET"]),
+        Route(f"{API_PREFIX}/search", get_search, methods=["GET"]),
         Route(f"{API_PREFIX}/root", get_root, methods=["GET"]),
         Route(f"{API_PREFIX}/root", put_root, methods=["PUT"]),
         Route(f"{API_PREFIX}/wake/{{harness}}", post_wake, methods=["POST"]),
@@ -1424,6 +1528,8 @@ def create_app(
         Route(f"{s}/generations", post_generation, methods=["POST"]),
         Route(f"{s}/generations/{{gen}}/append", post_append, methods=["POST"]),
         Route(f"{s}/generations/{{gen}}", get_generation, methods=["GET"]),
+        Route(f"{s}/generations/{{gen}}/text", put_text, methods=["PUT"]),
+        Route(f"{s}/text", get_text, methods=["GET"]),
         Route(f"{s}/blobs/{{path:path}}", put_blob, methods=["PUT"]),
         Route(f"{s}/blobs/{{path:path}}", get_blob, methods=["GET"]),
     ]

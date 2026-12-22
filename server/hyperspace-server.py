@@ -14,6 +14,8 @@ Configuration is in environment variables; see "Configuration" in the spec.
 #     "uvicorn>=0.35",
 #     "zstandard>=0.23",
 #     "prometheus-client>=0.21",
+#     "numpy>=2",
+#     "fastembed>=0.10",
 #     "hyperspace-protocol",
 # ]
 #
@@ -32,8 +34,11 @@ import uvicorn
 
 from accounts import AccountSources
 from app import Settings, create_app
+from embedding import EmbedWorker, make_embedder
+from finder import Finder
 from metrics import Metrics
 from store import Store
+from vectors import MemoryVectorIndex
 from warm import IndexWarmer
 
 
@@ -59,7 +64,31 @@ def main() -> None:
     accounts = AccountSources(
         settings.data_dir / "accounts.toml", settings.accounts_dir
     )
-    app = create_app(store, accounts, settings, metrics)
+    swept = store.sweep_search()
+    if swept:
+        logging.getLogger("hyperspace").warning(
+            "deleted the search data of %d purged generations", swept
+        )
+    index = store.search_index()
+    assert settings.model_dir is not None
+    embedder = make_embedder(
+        settings.embedder, settings.model_dir, settings.embed_threads
+    )
+    finder = Finder(store, index)
+    if embedder is not None:
+        # The process never stops the worker: it is a daemon thread.
+        worker = EmbedWorker(index, embedder)
+        worker.start()
+        model = embedder.model
+        finder = Finder(
+            store,
+            index,
+            embedder,
+            MemoryVectorIndex(index, model),
+            # Vectors of an earlier run can rank before the first pass.
+            lambda: worker.ready.is_set() or index.has_vectors(model),
+        )
+    app = create_app(store, accounts, settings, metrics, finder)
     if settings.index_warm_seconds > 0:
         # The process never closes the warmer: see `IndexWarmer`.
         IndexWarmer(

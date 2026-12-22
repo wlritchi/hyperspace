@@ -144,6 +144,7 @@ def test_auth(env: Env) -> None:
             "session-origin",
             "heartbeat-harnesses",
             "projects",
+            "search",
         ],
     }
 

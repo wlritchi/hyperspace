@@ -16,6 +16,7 @@ loopback.
 #     "pytest>=8",
 #     "zstandard",
 #     "prometheus-client",
+#     "numpy",
 #     "starlette>=0.47",
 #     "httpx",
 #     "socksio",
