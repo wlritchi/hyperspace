@@ -1,10 +1,9 @@
 """Embedding providers and the embed worker (see "Embedding provider" and
 "Embed worker" in the transcript search spec).
 
-A provider gives vectors of length 1 as float32 numpy arrays. The setting
-`HYPERSPACE_EMBEDDER` selects one (`make_embedder`). A later provider, for
-example a remote Ollama server or an API of a third party, is one more class
-and one more prefix of the setting.
+A provider gives unit-norm float32 numpy vectors, so that a dot product is
+the cosine similarity. The setting `HYPERSPACE_EMBEDDER` selects one
+(`make_embedder`).
 """
 
 from __future__ import annotations
