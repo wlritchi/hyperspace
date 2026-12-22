@@ -1296,7 +1296,12 @@ The client looks for the token in this order:
    `$XDG_CONFIG_HOME/hyperspace/token`.
 3. The token cache: on Linux, a key in the kernel's user keyring. It is in
    memory only, and goes away at reboot or after `token_cache_ttl` seconds
-   with no read. Each read restarts the time.
+   with no read. Each read restarts the time. A process whose session keyring
+   is revoked (for example, a daemon that continues after its login session)
+   cannot set the permissions or the timeout of a key that it adds. There, the
+   cache is read-only: the client removes the new key, writes one line to the
+   log, and adds no more keys in that process. It can still read the keys that
+   other processes added.
 4. The system keyring (the `keyring` package, with the user's default
    backend), with the server's host and port as the user name. A read fills
    the cache.

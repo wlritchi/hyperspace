@@ -2,6 +2,8 @@
 """Where the client finds its token: the environment, a file, the token cache,
 and the keyring (see "Credentials" in the spec)."""
 
+import ctypes
+import errno
 import io
 import logging
 import sys
@@ -15,7 +17,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from _hs import MemoryCache, MemoryKeyring, Server, make_server
-from hyperspace_client import cli, credentials
+from hyperspace_client import cli, credentials, keycache
 from hyperspace_client.api import Api
 from hyperspace_client.builtin.claude_code.adapter import ClaudeCode
 from hyperspace_client.config import Config, ConfigError, load
@@ -345,6 +347,11 @@ def test_the_kernel_cache() -> None:
     name = f"test:{uuid.uuid4().hex}"
     assert cache.get(name, 60) is None
     cache.put(name, "value", 60)
+    if cache.read_only:
+        pytest.skip(
+            "this process cannot set the permissions of its keys (is the "
+            "session keyring revoked?)"
+        )
     try:
         assert cache.get(name, 60) == "value"
         cache.put(name, "x" * 10000, 60)
@@ -353,3 +360,82 @@ def test_the_kernel_cache() -> None:
         assert cache.delete(name)
     assert cache.get(name, 60) is None
     assert not cache.delete(name)
+
+
+ADD_KEY = keycache._SYSCALLS["x86_64"][0]
+
+
+class Unpossessed:
+    """The system calls of `KernelCache` in a process that does not possess
+    the user keyring. A key that this process adds has the default
+    permissions, so the process cannot change or find it. It can use the keys
+    of other processes, which have the permissions that `put` sets."""
+
+    def __init__(self) -> None:
+        # Key ID: (description, data, added by this process)
+        self.keys: dict[int, tuple[bytes, bytes, bool]] = {}
+
+    def add(self, description: bytes, data: bytes, mine: bool) -> int:
+        key = 100 + len(self.keys)
+        self.keys[key] = (description, data, mine)
+        return key
+
+    def call(self, nr: int, *args: Any) -> int:
+        if nr == ADD_KEY:
+            return self.add(args[1], args[2], mine=True)
+        op = args[0]
+        if op == keycache._KEYCTL_GET_KEYRING_ID:
+            return 1
+        if op == keycache._KEYCTL_SEARCH:
+            for key, (description, _, mine) in self.keys.items():
+                if description == args[3]:
+                    if mine:
+                        raise OSError(errno.EACCES, "Permission denied")
+                    return key
+            raise OSError(errno.ENOKEY, "Required key not available")
+        _, data, mine = self.keys[args[1]]
+        if op == keycache._KEYCTL_UNLINK or (
+            op == keycache._KEYCTL_INVALIDATE and not mine
+        ):
+            del self.keys[args[1]]
+        elif mine:
+            raise OSError(errno.EACCES, "Permission denied")
+        elif op == keycache._KEYCTL_READ:
+            ctypes.memmove(args[2], data, min(len(data), args[3].value))
+            return len(data)
+        return 0
+
+
+@pytest.fixture
+def unpossessed(monkeypatch: pytest.MonkeyPatch) -> Unpossessed:
+    fake = Unpossessed()
+    monkeypatch.setattr(keycache.sys, "platform", "linux")
+    monkeypatch.setattr(keycache.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(KernelCache, "_call", fake.call)
+    return fake
+
+
+def test_a_kernel_cache_that_cannot_set_permissions_is_read_only(
+    unpossessed: Unpossessed, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="hyperspace")
+    unpossessed.add(b"hyperspace:token:other", b"from-terminal", mine=False)
+    cache = KernelCache()
+    cache.put("token:new", "value", 60)
+    # The key that `put` added is gone, and the log tells why.
+    assert unpossessed.keys == {
+        100: (b"hyperspace:token:other", b"from-terminal", False)
+    }
+    assert cache.read_only
+    assert "The cache is read-only in this process" in caplog.text
+    assert "session keyring is revoked" in caplog.text
+    assert cache.get("token:new", 60) is None
+    # The keys of other processes are still available.
+    assert cache.get("token:other", 60) == "from-terminal"
+    assert cache.delete("token:other")
+    assert unpossessed.keys == {}
+    # Later puts add no key and do not log again.
+    caplog.clear()
+    cache.put("token:new", "value", 60)
+    assert unpossessed.keys == {}
+    assert caplog.text == ""
