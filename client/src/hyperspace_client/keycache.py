@@ -5,6 +5,12 @@ The cache keeps the token in kernel memory, never on disk. All processes of
 the user can read it. A key goes away at reboot, or after `ttl` seconds with
 no read. On other systems and CPU architectures, and in containers that block
 the kernel keyring, the cache is always empty.
+
+A process whose session keyring is revoked does not possess the user keyring.
+This occurs in a daemon that continues after the login session that started
+it. Such a process can read the keys that other processes added, but it cannot
+set the permissions or the timeout of a key that it adds. In that process, the
+cache is read-only.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ _SYSCALLS = {"x86_64": (248, 250), "aarch64": (217, 219)}
 _KEY_SPEC_USER_KEYRING = -4
 _KEYCTL_GET_KEYRING_ID = 0
 _KEYCTL_SETPERM = 5
+_KEYCTL_UNLINK = 9
 _KEYCTL_SEARCH = 10
 _KEYCTL_READ = 11
 _KEYCTL_SET_TIMEOUT = 15
@@ -54,7 +61,11 @@ class TokenCache(Protocol):
 
 
 class KernelCache:
-    """Keys of type "user" in the user keyring, named `hyperspace:<name>`."""
+    """Keys of type "user" in the user keyring, named `hyperspace:<name>`.
+
+    `read_only` becomes True when the process cannot set the permissions or
+    the timeout of a key that it adds. After that, `put` does nothing.
+    """
 
     def __init__(self) -> None:
         numbers = _SYSCALLS.get(platform.machine())
@@ -63,6 +74,7 @@ class KernelCache:
         self._add_key, self._keyctl = numbers
         self._libc = ctypes.CDLL(None, use_errno=True)
         self._libc.syscall.restype = ctypes.c_long
+        self.read_only = False
         # The default seccomp profile of container runtimes blocks these
         # system calls.
         self._call(self._keyctl, _KEYCTL_GET_KEYRING_ID, _KEY_SPEC_USER_KEYRING, 1)
@@ -104,6 +116,8 @@ class KernelCache:
         return buf.raw[:length].decode()
 
     def put(self, name: str, value: str, ttl: int) -> None:
+        if self.read_only:
+            return
         data = value.encode()
         try:
             key = self._call(
@@ -114,10 +128,32 @@ class KernelCache:
                 ctypes.c_size_t(len(data)),
                 _KEY_SPEC_USER_KEYRING,
             )
+        except OSError as exc:
+            log.info("token cache: %s", exc)
+            return
+        try:
             self._call(self._keyctl, _KEYCTL_SETPERM, key, ctypes.c_ulong(_PERM))
             self._call(self._keyctl, _KEYCTL_SET_TIMEOUT, key, ctypes.c_uint(ttl))
         except OSError as exc:
-            log.info("token cache: %s", exc)
+            # A key with no timeout stays until reboot, and with the default
+            # permissions no later search finds it. Thus remove it. The unlink
+            # needs only write permission on the user keyring.
+            self.read_only = True
+            log.info(
+                "token cache: cannot set the permissions and timeout of a new "
+                "key (%s), possibly because the session keyring is revoked. "
+                "The cache is read-only in this process",
+                exc,
+            )
+            try:
+                self._call(self._keyctl, _KEYCTL_UNLINK, key, _KEY_SPEC_USER_KEYRING)
+            except OSError as unlink_exc:
+                log.info(
+                    "token cache: cannot remove key %d (hyperspace:%s): %s",
+                    key,
+                    name,
+                    unlink_exc,
+                )
 
     def delete(self, name: str) -> bool:
         try:
