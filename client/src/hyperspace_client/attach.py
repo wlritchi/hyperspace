@@ -16,6 +16,7 @@ import re
 import select
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import termios
@@ -2402,8 +2403,24 @@ def load_rows(
 ) -> list[Row]:
     """The rows of `sessions`, with the local state of each driver. `state`
     is the state of this thread."""
-    local = {h: (d.local(state), d.local_copies()) for h, d in drivers.items()}
+    local = {h: (_local(d, state), d.local_copies()) for h, d in drivers.items()}
     return rows(sessions(), local, host, remotes() if remotes is not None else None)
+
+
+def _local(driver: Driver, state: State) -> dict[str, Live]:
+    """`driver.local(state)`. A plugin can easily use `ctx.state` in
+    `local`, for example through `live`, and SQLite then gives an error
+    that does not name the plugin."""
+    try:
+        return driver.local(state)
+    except sqlite3.ProgrammingError as exc:
+        if state is driver.context().state:
+            raise
+        raise RuntimeError(
+            f"{driver.harness}: the driver's local() failed in a thread that "
+            "cannot use ctx.state; use its state argument (see Driver.local "
+            f"in harness_api): {exc}"
+        ) from exc
 
 
 @dataclass

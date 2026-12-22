@@ -303,7 +303,7 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 11
+### Interface version 12
 
 Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
@@ -323,9 +323,10 @@ driver with no hooks a kit in `maintain`, and adds the optional `close` of the
 driver part and `no_restore` (see the
 [observed sessions spec](2026-12-16-observed-sessions.md)). Version 11 adds
 `find_session` to `NewStart`, so that a new Codex thread gets its project
-while the user is attached. The other parts wrap the code of the built-in
-harnesses, so that the phases change no behavior. Version 11 is different from
-the sections below in these points:
+while the user is attached. Version 12 adds the function `follows` (see
+"Drivers"). The other parts wrap the code of the built-in harnesses, so that
+the phases change no behavior. Version 12 is different from the sections below
+in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -636,22 +637,32 @@ start a driver when it becomes available.
 
 The primitives of a driver:
 
-| Primitive                                         | What it does                                                                                          |
-| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `live() -> dict[str, Live]`                       | The live sessions: the pid, `managed` (the driver started it), the `handle` (a job or a tmux session) |
-| `processes() -> int`                              | The number of processes of the harness on this host, for the cap                                      |
-| `unclosed()`                                      | The sessions that the driver did not close, with the reason, for the heartbeat                        |
-| `maintain(live, kit)`                             | Other work of each tick that only this harness has, for example the job records of Claude Code        |
-| `idle_since(sid, live) -> float \| None`          | The time at which the process became idle, or None. The core applies the stop rule                    |
-| `stop(sid, live)`                                 | Stop the process of a session and keep the session                                                    |
-| `resume(sid, prompt, home) -> bool`               | Give the session a process, with an optional first prompt                                             |
-| `launch(item, workspace, launch_id) -> Started`   | Start a new session with the launch's prompt. Return the new session id                               |
-| `started(sid)`                                    | The work after the core saved the links of a new session                                              |
-| `local(state)`, `local_copies()`                  | For attach: the local processes, with stopped jobs, and the sessions with a local copy                |
-| `resume_attach(sid, home) -> Live \| str \| None` | For attach: resume with no prompt, and give the process or the reason                                 |
-| `attach_argv(sid, live) -> AttachCommand`         | The command that connects this terminal to a live session, its label, and its directory               |
-| `start_new(workspace) -> NewStart`                | Start a new session with no prompt, for `attach --new`                                                |
-| `settle(live, sid, new) -> Settled`               | The cleanup after an attach, for example of a new session that got no message                         |
+| Primitive                                         | What it does                                                                                                    |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `live() -> dict[str, Live]`                       | The live sessions: the pid, `managed` (the driver started it), the `handle` (a job or a tmux session)           |
+| `processes() -> int`                              | The number of processes of the harness on this host, for the cap                                                |
+| `unclosed()`                                      | The sessions that the driver did not close, with the reason, for the heartbeat                                  |
+| `maintain(live, kit)`                             | Other work of each tick that only this harness has, for example the job records of Claude Code                  |
+| `idle_since(sid, live) -> float \| None`          | The time at which the process became idle, or None. The core applies the stop rule                              |
+| `stop(sid, live)`                                 | Stop the process of a session and keep the session                                                              |
+| `resume(sid, prompt, home) -> bool`               | Give the session a process, with an optional first prompt                                                       |
+| `launch(item, workspace, launch_id) -> Started`   | Start a new session with the launch's prompt. Return the new session id                                         |
+| `started(sid)`                                    | The work after the core saved the links of a new session                                                        |
+| `local(state)`, `local_copies()`                  | For attach, in a thread (see below): the local processes, with stopped jobs, and the sessions with a local copy |
+| `resume_attach(sid, home) -> Live \| str \| None` | For attach: resume with no prompt, and give the process or the reason                                           |
+| `attach_argv(sid, live) -> AttachCommand`         | The command that connects this terminal to a live session, its label, and its directory                         |
+| `start_new(workspace) -> NewStart`                | Start a new session with no prompt, for `attach --new`                                                          |
+| `settle(live, sid, new) -> Settled`               | The cleanup after an attach, for example of a new session that got no message                                   |
+
+`attach` reads the list in a thread, and calls `local` there. A SQLite
+connection works only in the thread that opened it, so `local` uses its
+`state` argument, not `ctx.state`. This is also true for the code that `local`
+shares with `live`: if `live` reads the client state, put that code in a
+function that takes the state as an argument, and give it `ctx.state` in
+`live` and `state` in `local`. If `local` uses `ctx.state`, attach stops with
+an error that names the harness. `follows(state, harness, sid, host)` gives
+the lease check of a driver whose sessions run elsewhere (see the
+[observed sessions spec](2026-12-16-observed-sessions.md)).
 
 A driver also has the options of the command as attributes: `idle_stop` (0: no
 idle stop), `stay`, `resume_held`, `launches`, `max_sessions`, `workspace`,
@@ -966,7 +977,7 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   there is none, the TUI got no message: Codex wrote no rollout, and the
   daemon unloads the thread (X-12). `find_session` of the `NewStart` uses the
   same rule, so that the new thread gets its project soon after its first
-  message (see "Interface version 11"). The settle alone is too late: a TUI
+  message (see "Interface version 12"). The settle alone is too late: a TUI
   can stay attached for days.
 - `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
   `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the
