@@ -1596,7 +1596,8 @@ The chart contains:
 - A restricted security context: uid and gid 10001, `fsGroup` 10001, a
   read-only root file system, no added capabilities, and no privilege
   escalation.
-- Liveness and readiness probes on `GET /healthz`.
+- Startup, liveness and readiness probes on `GET /healthz`. The startup probe
+  lets the server start for 5 minutes before the liveness probe starts.
 - Values for the server configuration (`trustedProxies`, `maxBody`, quotas and
   rates) and `extraEnv`.
 - Optional metrics (`metrics.enabled`, default off), with an optional

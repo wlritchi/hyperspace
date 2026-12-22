@@ -96,6 +96,15 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          # Before it listens, the server checks the generation files on the
+          # volume. On a new node or on slow storage, this can take minutes.
+          # The other probes start after this probe succeeds.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /healthz
@@ -105,7 +114,6 @@ spec:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 10
             periodSeconds: 30
           volumeMounts:
             - name: data
