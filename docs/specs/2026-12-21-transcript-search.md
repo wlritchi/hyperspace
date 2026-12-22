@@ -177,7 +177,10 @@ class Embedder(Protocol):
 - `fastembed:<model>`: a local ONNX model through `fastembed`. The server
   downloads the model on first use into `HYPERSPACE_MODEL_DIR` (default
   `$HYPERSPACE_DATA_DIR/models`). The default value of the setting is
-  `fastembed:ibm-granite/granite-embedding-small-english-r2`.
+  `fastembed:ibm-granite/granite-embedding-small-english-r2`. If `HF_HOME` is
+  not set, the server sets it to `<model dir>/huggingface` at startup: the
+  download also writes logs and staging files there, and the container of the
+  chart has a read-only root file system.
 - `hash[:<dimensions>]`: a deterministic bag-of-words vector, for tests. It
   needs no model.
 - `none`: no embeddings; no semantic search.

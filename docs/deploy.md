@@ -71,12 +71,14 @@ Transcript search (see the
 [transcript search spec](specs/2026-12-21-transcript-search.md)) keeps its
 data in `search.sqlite3` on the PVC. For semantic search, the server downloads
 the model of `server.embedder` from Hugging Face into `models/` on the PVC on
-first use, so the pod needs egress to it. Set `server.embedder` to `none` to
-use text search only. The model uses a few hundred MiB of memory, and the
-vectors about 1.6 KiB for each chunk of 2000 characters. `server.embedThreads`
-(default 2) limits the CPU of the model. After an upgrade to a server with
-search, run `hyperspace backfill-search` once on a workstation to send the
-text of the sessions that the server has already.
+first use, so the pod needs egress to it. The Hugging Face libraries keep
+their other files in `models/huggingface`, unless `extraEnv` sets `HF_HOME`.
+Set `server.embedder` to `none` to use text search only. The model uses a few
+hundred MiB of memory, and the vectors about 1.6 KiB for each chunk of 2000
+characters. `server.embedThreads` (default 2) limits the CPU of the model.
+After an upgrade to a server with search, run `hyperspace backfill-search`
+once on a workstation to send the text of the sessions that the server has
+already.
 
 ### Metrics
 

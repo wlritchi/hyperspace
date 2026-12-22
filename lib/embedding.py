@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import threading
 import time
@@ -62,8 +63,22 @@ def make_embedder(spec: str, model_dir: Path, threads: int) -> Embedder | None:
     if kind == "hash":
         return HashEmbedder(int(arg) if arg else 256)
     if kind == "fastembed" and arg:
+        default_hf_home(model_dir)
         return FastEmbedEmbedder(arg, model_dir, threads)
     raise EmbedderError(f"unknown embedder {spec!r}")
+
+
+def default_hf_home(model_dir: Path) -> None:
+    """Put the files of `huggingface_hub` and `hf_xet` in `model_dir`,
+    unless `HF_HOME` is set.
+
+    `cache_dir` moves only the models. A Xet download also writes logs and
+    staging files in `HF_HOME` (default `~/.cache/huggingface`), and the
+    chart makes the root file system of the server read-only. Call this
+    before the server starts threads: a change to the environment is not
+    thread-safe.
+    """
+    os.environ.setdefault("HF_HOME", str(model_dir / "huggingface"))
 
 
 def _normalize(vectors: Vectors) -> Vectors:
@@ -99,7 +114,8 @@ class HashEmbedder:
 
 class FastEmbedEmbedder:
     """A local ONNX model through `fastembed`. The first use downloads the
-    model into `model_dir`."""
+    model into `model_dir`. Make it with `make_embedder`, which also sets
+    `HF_HOME`."""
 
     def __init__(self, name: str, model_dir: Path, threads: int) -> None:
         self.name = name
