@@ -44,6 +44,7 @@ from hyperspace_client.harness_api import (
     Settled,
     Started,
     TickKit,
+    follows,
 )
 from hyperspace_client.state import State
 from hyperspace_client.sync import Context
@@ -114,23 +115,25 @@ class ObservedDriver:
     def context(self) -> Context:
         return self.ctx
 
-    def _service(self) -> dict[str, dict[str, Any]]:
-        """The sessions on the service that this host follows: those
-        whose lease no other host holds, as far as this host knows (see
-        "The host of a mirror" in the observed sessions spec)."""
+    def _service(self, state: State) -> dict[str, dict[str, Any]]:
+        """The sessions on the service that this host follows. `state` is
+        the state of the current thread."""
         found = sorted((self.files.root / "service").glob("*.json"))
         return {
             p.stem: json.loads(p.read_text())
             for p in found
-            if self.ctx.state.session(NAME, p.stem).lease_host in (None, self.ctx.host)
+            if follows(state, NAME, p.stem, self.ctx.host)
+        }
+
+    def _live(self, state: State) -> dict[str, Live]:
+        return {
+            sid: Live(None, True, sid)
+            for sid, s in self._service(state).items()
+            if s["state"] in _RUNNING
         }
 
     def live(self) -> dict[str, Live]:
-        return {
-            sid: Live(None, True, sid)
-            for sid, s in self._service().items()
-            if s["state"] in _RUNNING
-        }
+        return self._live(self.ctx.state)
 
     def processes(self) -> int:
         return 0
@@ -151,7 +154,7 @@ class ObservedDriver:
         return new
 
     def maintain(self, live: Mapping[str, Live], kit: TickKit, /) -> None:
-        for sid, service in self._service().items():
+        for sid, service in self._service(self.ctx.state).items():
             session = LocalSession(NAME, sid, self.files.log_path(sid))
             new = self._mirror(sid, service["records"])
             if new:
@@ -217,7 +220,7 @@ class ObservedDriver:
         pass
 
     def local(self, state: State, /) -> dict[str, Live]:
-        return self.live()
+        return self._live(state)
 
     def local_copies(self) -> set[str]:
         return set()

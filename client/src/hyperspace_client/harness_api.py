@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 11 of the interface (`API_VERSION`). The `hooks` part
+This is version 12 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -82,7 +82,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 11
+API_VERSION = 12
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -918,7 +918,8 @@ class Driver(Protocol):
 
     def live(self) -> dict[str, Live]:
         """The sessions that a live process on this host can write, for the
-        heartbeat."""
+        heartbeat. The tick calls it in the thread of `ctx.state`, so it can
+        use `ctx.state`; `local` cannot."""
         ...
 
     def processes(self) -> int:
@@ -967,8 +968,10 @@ class Driver(Protocol):
 
     def local(self, state: State, /) -> dict[str, Live]:
         """For `attach`: the sessions of `live`, and the sessions of the
-        driver with no live process. `state` is the state of this
-        thread."""
+        driver with no live process. Attach calls it in a different thread,
+        and a SQLite connection works only in the thread that opened it. Use
+        `state`, not `ctx.state`, also in the code that `local` shares with
+        `live`: give that code the state as an argument (see `follows`)."""
         ...
 
     def local_copies(self) -> set[str]:
@@ -999,6 +1002,14 @@ class Driver(Protocol):
         got no message. With None, settle the old processes of `start_new`
         that an attach did not settle."""
         ...
+
+
+def follows(state: State, harness: str, session_id: str, host: str) -> bool:
+    """True if `host` follows the session: the client does not know of a
+    different host that holds its lease (see "The host of a mirror" in the
+    observed sessions spec). Give the `state` of the current thread: in
+    `local`, its argument."""
+    return state.session(harness, session_id).lease_host in (None, host)
 
 
 def start_refusal(driver: Driver, workspace: str, prompt: str | None) -> str | None:

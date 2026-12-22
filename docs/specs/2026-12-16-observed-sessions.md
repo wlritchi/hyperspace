@@ -215,6 +215,7 @@ primitives give these values:
 | `launch(item, workspace, launch_id)`           | Start a session in the harness. Return its id.                                                                                                                                                                                                                                                                                             |
 | `unclosed()`                                   | The `done` sessions that the harness did not close, with the reason.                                                                                                                                                                                                                                                                       |
 | `maintain(live, kit)`                          | Read the state of the sessions, append to the mirrors, give the kit calls, and close the `done` sessions.                                                                                                                                                                                                                                  |
+| `local(state)`                                 | The sessions of `live`, from the same code. Attach calls it in a thread: give that code `state`, not `ctx.state` (see "Drivers" in the harness plugins spec).                                                                                                                                                                              |
 | `attach_argv()`, `resume_attach()`, `settle()` | As the harness permits, for example the harness's own client for a session.                                                                                                                                                                                                                                                                |
 
 The session must be in `live()` while its run is in progress. Otherwise
@@ -248,10 +249,11 @@ on each host follows the sessions of one harness directory.
 
 A driver follows a session, unless the client knows that a different host
 holds the lease of the session. Each append response names the holder, and the
-sync records it in the local record of the session
-(`ctx.state.session(harness, sid).lease_host`). A driver that follows a
-session mirrors it, gives its kit calls, gives it in `live()`, and closes it
-after `done`. A driver that does not follow a session ignores it.
+sync records it in the local record of the session. The function
+`follows(state, harness, sid, host)` of `harness_api` reads it. In `local`,
+give it the `state` argument, not `ctx.state`. A driver that follows a session
+mirrors it, gives its kit calls, gives it in `live()` and `local(state)`, and
+closes it after `done`. A driver that does not follow a session ignores it.
 
 Thus:
 

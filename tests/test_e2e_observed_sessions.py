@@ -7,7 +7,9 @@ write. The syncs that the tick starts run in this process."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,8 +27,8 @@ from harness_fake.observed import (
     closes,
     write_service,
 )
+from hyperspace_client import attach, registry, status
 from hyperspace_client import cli as cli_mod
-from hyperspace_client import registry, status
 from hyperspace_client.config import Config, harness_context
 from hyperspace_client.drivers import Ticker
 from hyperspace_client.harness_api import (
@@ -400,3 +402,63 @@ def test_one_host_mirrors_a_session_that_no_host_launched(
     assert manifest["state"]["lease"]["host"] == "desktop"
     (entry,) = (f for f in manifest["files"] if f["kind"] == "log")
     assert [g["cause"] for g in entry["generations"]] == ["root"]
+
+
+def in_thread[T](work: Callable[[State], T], state_dir: Path) -> T:
+    """`work` with a state of its own, in a different thread, as `attach`
+    reads the list."""
+    out: list[T | BaseException] = []
+
+    def run() -> None:
+        try:
+            with closing(State(state_dir)) as own:
+                out.append(work(own))
+        except BaseException as exc:  # noqa: BLE001 - the caller raises it again
+            out.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    (result,) = out
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def follow_elsewhere(h: Host, sid: str, holder: str) -> None:
+    """The client of `h` knows that `holder` holds the lease of `sid`."""
+    record = h.ctx.state.session(NAME, sid)
+    record.lease_host = holder
+    h.ctx.state.save_session(record)
+
+
+def test_local_uses_the_state_of_its_thread(laptop: Host) -> None:
+    new_session(laptop, "s-mine")
+    new_session(laptop, "s-desktop")
+    follow_elsewhere(laptop, "s-desktop", "desktop")
+
+    found = in_thread(laptop.driver.local, laptop.cfg.state_dir)
+
+    assert set(found) == {"s-mine"}
+    assert set(laptop.driver.live()) == {"s-mine"}
+
+
+@dataclass
+class SharedLocal(ObservedDriver):
+    """A driver whose `local` uses `ctx.state` through `live`."""
+
+    def local(self, state: State, /) -> dict[str, Live]:
+        return self.live()
+
+
+def test_attach_names_a_local_that_uses_ctx_state(laptop: Host) -> None:
+    new_session(laptop, "s-mine")
+    driver = SharedLocal(laptop.ctx, laptop.files, laptop.workspace)
+
+    def load(own: State) -> list[attach.Row]:
+        return attach.load_rows(own, {NAME: driver}, "laptop", list)
+
+    with pytest.raises(RuntimeError, match=rf"^{NAME}: .* use its state argument"):
+        in_thread(load, laptop.cfg.state_dir)
+    # In the thread of `ctx.state`, the same driver works.
+    assert attach.load_rows(laptop.ctx.state, {NAME: driver}, "laptop", list) == []
