@@ -195,8 +195,33 @@ def test_the_move_aside_renames_each_rollout(tmp_path: Path) -> None:
     assert other.exists()
 
 
-# The host must tell which process holds a flock: Linux needs `/proc/locks`,
-# macOS needs `lsof`.
+def test_the_move_aside_refuses_a_thread_whose_lock_is_held(tmp_path: Path) -> None:
+    """The refusal on each host: a locks file in the format of `/proc/locks`
+    gives a holder of the lock of the thread."""
+    write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))
+    (tmp_path / LOCK_DIR).mkdir()
+    lock = tmp_path / LOCK_DIR / f"{ROOT}.lock"
+    lock.touch()
+    locks = tmp_path / "locks"
+    inode = lock.stat().st_ino
+    locks.write_text(f"1: FLOCK  ADVISORY  WRITE {os.getpid()} 00:2a:{inode} 0 EOF\n")
+    restorer = CodexRestorer(tmp_path, locks=locks)
+    assert restorer.is_running(ROOT)
+    state = State(tmp_path / "state")
+    try:
+        with pytest.raises(OSError, match="loaded"):
+            restorer.move_aside(restorer.find_transcripts(ROOT)[0], state)
+        assert restorer.logs(ROOT)
+        locks.write_text("")
+        assert not restorer.is_running(ROOT)
+        restorer.move_aside(restorer.find_transcripts(ROOT)[0], state)
+    finally:
+        state.close()
+    assert restorer.logs(ROOT) == []
+
+
+# The restorer must see a real flock. The host must tell which process holds
+# it: Linux needs `/proc/locks`, macOS needs `lsof`.
 @pytest.mark.skipif(locks_unavailable() is not None, reason="cannot read locks")
 def test_the_move_aside_refuses_a_loaded_thread(tmp_path: Path) -> None:
     write(tmp_path, name(ROOT), meta(ROOT) + turn("a", "b"))

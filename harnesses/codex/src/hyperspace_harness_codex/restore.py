@@ -101,18 +101,23 @@ class CodexRestorer(codex_files.CodexFiles):
     branch_logs: tuple[str, ...] = ()
 
     def __init__(
-        self, home: Path, bin: str = "codex", args: Sequence[str] = ()
+        self,
+        home: Path,
+        bin: str = "codex",
+        args: Sequence[str] = (),
+        locks: Path = driver.LOCKS,
     ) -> None:
         super().__init__(home)
         self.bin = bin
         self.args = list(args)
+        self.locks = locks
 
     # --- Local copies ----------------------------------------------------------
 
     def is_running(self, session_id: str) -> bool:
         """True while a process holds the writer lock of the thread (X-11)."""
         try:
-            held = holders(self.home / driver.LOCK_DIR)
+            held = holders(self.home / driver.LOCK_DIR, locks=self.locks)
         except OSError:
             return False
         return any(session_id in threads for threads in held.values())
