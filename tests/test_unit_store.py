@@ -156,6 +156,67 @@ def test_recovery_cuts_uncommitted_frames(tmp_path: Path) -> None:
     s.close()
 
 
+def test_the_migration_fills_the_frame_ends(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    s = Store(data, clock=Clock())
+    g = root(s)
+    put(s, g, 0, b"one\n")
+    put(s, g, 4, b"two\n")
+    s.close()
+    log = data / "logs" / f"{g}.zst"
+    size = log.stat().st_size
+    # The index as the server before the migration left it.
+    with closing(sqlite3.connect(data / "index.sqlite3", isolation_level=None)) as db:
+        db.execute("DROP TRIGGER segments_frame_end_insert")
+        db.execute("DROP TRIGGER segments_frame_end_update")
+        db.execute("ALTER TABLE generations DROP COLUMN frame_end")
+        db.execute("UPDATE schema_version SET version = ?", (len(_MIGRATIONS) - 1,))
+    with open(log, "ab") as f:
+        f.write(b"garbage from a write that did not commit")
+    s = Store(data, clock=Clock())
+    assert s.recover() == [g]
+    assert log.stat().st_size == size
+    assert s.read_log(KEY, g, 0, None) == b"one\ntwo\n"
+    s.close()
+
+
+def test_recovery_keeps_the_frames_of_an_older_server(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    s = Store(data, clock=Clock())
+    g = root(s)
+    put(s, g, 0, b"one\n")
+    s.close()
+    # An older server, after a rollback, appends a frame. It does not know
+    # the frame ends; the triggers keep them.
+    log = data / "logs" / f"{g}.zst"
+    start = log.stat().st_size
+    with open(log, "ab") as f:
+        f.write(b"a committed frame")
+    with closing(sqlite3.connect(data / "index.sqlite3", isolation_level=None)) as db:
+        db.execute(
+            "INSERT INTO segments (generation, offset, length, sha256, activity, "
+            "frame_offset, frame_length, host, workspace, received) "
+            "VALUES (?, 4, 4, 'x', 0, ?, 17, 'laptop', 'w', 'now')",
+            (g, start),
+        )
+    s = Store(data, clock=Clock())
+    assert s.recover() == []
+    assert log.stat().st_size == start + 17
+    s.close()
+
+
+def test_migration_statements_keep_trigger_bodies() -> None:
+    script = """
+    CREATE TABLE t (a INTEGER);
+    CREATE TRIGGER t_insert AFTER INSERT ON t BEGIN
+        UPDATE t SET a = a + 1 WHERE rowid = NEW.rowid;
+    END;
+    """
+    statements = store_module._statements(script)
+    assert len(statements) == 2
+    assert "END;" in statements[1]
+
+
 def test_blob_versions_deduplicate(store: Store) -> None:
     def blob(data: bytes) -> int:
         sha = hashlib.sha256(data).hexdigest()

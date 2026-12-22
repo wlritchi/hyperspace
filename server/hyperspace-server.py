@@ -37,6 +37,7 @@ from app import Settings, create_app
 from embedding import EmbedWorker, make_embedder
 from finder import Finder
 from metrics import Metrics
+from startup import StartupLog, start_search_sweep
 from store import Store
 from vectors import MemoryVectorIndex
 from warm import IndexWarmer
@@ -48,32 +49,32 @@ def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    log = logging.getLogger("hyperspace")
+    startup = StartupLog(log)
     settings = Settings.from_env()
     metrics = Metrics()
-    store = Store(
-        settings.data_dir,
-        read_connections=settings.read_connections,
-        read_cache_bytes=settings.read_cache_bytes,
-        on_writer_hold=metrics.writer_hold_seconds.observe,
-    )
-    cut = store.recover()
+    with startup.step("open the index"):
+        store = Store(
+            settings.data_dir,
+            read_connections=settings.read_connections,
+            read_cache_bytes=settings.read_cache_bytes,
+            on_writer_hold=metrics.writer_hold_seconds.observe,
+        )
+    with startup.step("recover the generation files"):
+        cut = store.recover()
     if cut:
-        logging.getLogger("hyperspace").warning(
-            "cut uncommitted frames from %d generation files", len(cut)
+        log.warning("cut uncommitted frames from %d generation files", len(cut))
+    with startup.step("read the accounts"):
+        accounts = AccountSources(
+            settings.data_dir / "accounts.toml", settings.accounts_dir
         )
-    accounts = AccountSources(
-        settings.data_dir / "accounts.toml", settings.accounts_dir
-    )
-    swept = store.sweep_search()
-    if swept:
-        logging.getLogger("hyperspace").warning(
-            "deleted the search data of %d purged generations", swept
-        )
-    index = store.search_index()
+    with startup.step("open the search data"):
+        index = store.search_index()
     assert settings.model_dir is not None
-    embedder = make_embedder(
-        settings.embedder, settings.model_dir, settings.embed_threads
-    )
+    with startup.step("make the embedder"):
+        embedder = make_embedder(
+            settings.embedder, settings.model_dir, settings.embed_threads
+        )
     finder = Finder(store, index)
     if embedder is not None:
         # The process never stops the worker: it is a daemon thread.
@@ -88,7 +89,8 @@ def main() -> None:
             # Vectors of an earlier run can rank before the first pass.
             lambda: worker.ready.is_set() or index.has_vectors(model),
         )
-    app = create_app(store, accounts, settings, metrics, finder)
+    with startup.step("make the app"):
+        app = create_app(store, accounts, settings, metrics, finder)
     if settings.index_warm_seconds > 0:
         # The process never closes the warmer: see `IndexWarmer`.
         IndexWarmer(
@@ -99,6 +101,9 @@ def main() -> None:
         ).start()
     if settings.metrics_port is not None:
         metrics.serve(settings.metrics_host, settings.metrics_port)
+    startup.done()
+    # It does not delay the listen: see `start_search_sweep`.
+    start_search_sweep(store, log)
     uvicorn.run(
         app,
         host=settings.listen_host,

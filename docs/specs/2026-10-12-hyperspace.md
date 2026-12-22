@@ -845,6 +845,11 @@ $HYPERSPACE_DATA_DIR/
 - Write order: append the frame, `fsync`, then commit the index row. At
   startup, the server truncates each generation file to the end of its last
   committed frame. This removes only bytes that no index row refers to.
+- Each generation row keeps the end of its last committed frame (`frame_end`).
+  Triggers on `segments` set it in the transaction of each segment write, also
+  for the writes of an older server after a rollback. A trigger only makes the
+  end larger, so a wrong end can keep bytes but cannot cut a committed frame.
+  Thus the truncation at startup reads the generation rows, not all segments.
 - A new file name must be durable before an index row refers to it. For the
   first frame of a generation, the server also does an `fsync` of `logs/` and
   of the data directory. For a blob object, the server writes a temporary
@@ -856,6 +861,26 @@ $HYPERSPACE_DATA_DIR/
 - The data directory only grows, so backups of it are cheap and incremental.
 - The data is readable on the server (compressed, not encrypted). Protection
   at rest comes from the volume and from access control on the cluster.
+
+### Startup
+
+Before it listens, the server opens the index (with its migrations and the
+repair of the copies), truncates the generation files, and opens the search
+data. On network storage with a cold page cache, the bytes that these steps
+read set the time until the server listens. Thus the server logs each step,
+with its time and the bytes that it read from storage:
+`startup: <step>: <seconds>s, read <bytes> bytes from storage`. A last line
+gives the total from the start of the process.
+
+Work that does not have to be done before the server accepts writes starts
+after these steps, in background threads: the sweep of the search data (see
+the [transcript search spec](2026-12-21-transcript-search.md)), the embed
+worker, and the index warmer.
+
+The first open of a SQLite database after a stop reads its WAL frames back.
+Thus, at a graceful stop, after the last request, the server does a
+`wal_checkpoint(TRUNCATE)` of the index and of the search data. After a crash,
+the next start reads the WAL frames back, as SQLite requires.
 
 ### HTTP API (v1)
 
@@ -1597,7 +1622,8 @@ The chart contains:
   read-only root file system, no added capabilities, and no privilege
   escalation.
 - Startup, liveness and readiness probes on `GET /healthz`. The startup probe
-  lets the server start for 5 minutes before the liveness probe starts.
+  lets the server start for 5 minutes before the liveness probe starts. The
+  values `startupProbe`, `readinessProbe` and `livenessProbe` change them.
 - Values for the server configuration (`trustedProxies`, `maxBody`, quotas and
   rates) and `extraEnv`.
 - Optional metrics (`metrics.enabled`, default off), with an optional

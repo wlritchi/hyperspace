@@ -492,6 +492,28 @@ _MIGRATIONS: list[str] = [
         continued_in
     );
     """,
+    # The end of the last committed frame of each generation. `Store.recover`
+    # reads it at startup. The triggers update it on each segment write,
+    # including the writes of an older server.
+    """
+    ALTER TABLE generations ADD COLUMN frame_end INTEGER NOT NULL DEFAULT 0;
+    UPDATE generations SET frame_end = COALESCE(
+        (SELECT MAX(s.frame_offset + s.frame_length) FROM segments s
+         WHERE s.generation = generations.id), 0);
+    CREATE TRIGGER segments_frame_end_insert AFTER INSERT ON segments
+    BEGIN
+        UPDATE generations
+        SET frame_end = MAX(frame_end, NEW.frame_offset + NEW.frame_length)
+        WHERE id = NEW.generation;
+    END;
+    CREATE TRIGGER segments_frame_end_update
+    AFTER UPDATE OF generation, frame_offset, frame_length ON segments
+    BEGIN
+        UPDATE generations
+        SET frame_end = MAX(frame_end, NEW.frame_offset + NEW.frame_length)
+        WHERE id = NEW.generation;
+    END;
+    """,
 ]
 
 # `recheck_conflict` compares two branches in pieces of this size.
@@ -875,6 +897,22 @@ def _has_text(metadata: SessionMetadata, state: SessionStateBody, needle: str) -
     return needle in (metadata.get("title") or "").lower() or needle in note.lower()
 
 
+def _statements(script: str) -> list[str]:
+    """The SQL statements of `script`. The body of a trigger contains `;`, so
+    a statement ends only at a `;` where it is complete."""
+    out: list[str] = []
+    current = ""
+    for piece in script.split(";"):
+        current += piece + ";"
+        if sqlite3.complete_statement(current):
+            if current.replace(";", " ").strip():
+                out.append(current)
+            current = ""
+    if current.replace(";", " ").strip():
+        out.append(current)
+    return out
+
+
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_urlsafe(12)}"
 
@@ -1017,6 +1055,20 @@ class Store:
         db: sqlite3.Connection | None = getattr(self._local, "db", None)
         return self._writer if db is None else db
 
+    def checkpoint(self) -> bool:
+        """Empty the WAL files of the index, and of the search data if it is
+        open. Return True if all of them are empty.
+
+        The first open of a database reads its WAL frames. On network storage
+        with a cold page cache, a checkpoint at shutdown makes the next start
+        faster."""
+        with self._lock:
+            row = self._writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        done = row[0] == 0
+        if self._search is not None:
+            done = self._search.checkpoint() and done
+        return done
+
     def close(self) -> None:
         self._readers.close()
         self._writer.close()
@@ -1036,9 +1088,8 @@ class Store:
             for index in range(version, len(_MIGRATIONS)):
                 self._db.execute("BEGIN IMMEDIATE")
                 try:
-                    for statement in _MIGRATIONS[index].split(";"):
-                        if statement.strip():
-                            self._db.execute(statement)
+                    for statement in _statements(_MIGRATIONS[index]):
+                        self._db.execute(statement)
                     self._db.execute(
                         "UPDATE schema_version SET version = ?", (index + 1,)
                     )
@@ -1072,9 +1123,16 @@ class Store:
             "AND e.harness = s.harness AND e.session_id = s.session_id "
             "ORDER BY e.seq DESC LIMIT 1)"
         )
+        # Only a session with a project copy or with project events can have
+        # a wrong copy. Check only these sessions, so that startup does not
+        # scan the whole sessions table.
         self._db.execute(
             f"UPDATE sessions AS s SET project = {latest} "
-            f"WHERE s.project IS NOT {latest}"
+            "WHERE s.id IN (SELECT id FROM sessions WHERE project IS NOT NULL "
+            "UNION SELECT x.id FROM project_events e JOIN sessions x "
+            "ON x.account = e.account AND x.harness = e.harness "
+            "AND x.session_id = e.session_id) "
+            f"AND s.project IS NOT {latest}"
         )
 
     def _advance_copies(self, table: str, written: int | None = None) -> None:
@@ -1168,13 +1226,11 @@ class Store:
         """
         cut: list[str] = []
         with self._lock:
+            # This reads only the generations, not all segments. On network
+            # storage with a cold page cache, the bytes that startup reads
+            # set the time until the server listens.
             rows = self._db.execute(
-                """
-                SELECT g.id AS id,
-                       COALESCE(MAX(s.frame_offset + s.frame_length), 0) AS end_
-                FROM generations g LEFT JOIN segments s ON s.generation = g.id
-                GROUP BY g.id
-                """
+                "SELECT id, frame_end AS end_ FROM generations"
             ).fetchall()
             for row in rows:
                 if self._framelog(row["id"]).truncate(row["end_"]):

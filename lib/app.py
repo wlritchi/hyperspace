@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 from collections import OrderedDict, deque
@@ -1554,6 +1555,19 @@ def create_app(
                 log.exception("the sweep of expired launch claims failed")
             await asyncio.sleep(settings.launch_sweep_seconds)
 
+    def checkpoint() -> None:
+        start = time.monotonic()
+        try:
+            done = store.checkpoint()
+        except sqlite3.Error:
+            log.exception("the checkpoint at shutdown failed")
+            return
+        log.info(
+            "checkpoint at shutdown: %.3fs%s",
+            time.monotonic() - start,
+            "" if done else " (not complete: a reader or a writer was busy)",
+        )
+
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         task = asyncio.create_task(sweep_launches())
@@ -1563,6 +1577,10 @@ def create_app(
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+            # The server handles no more requests here. Empty the WAL files,
+            # so that the next start does not read them (see
+            # `Store.checkpoint`).
+            await run_in_threadpool(checkpoint)
 
     return Starlette(
         routes=routes,
