@@ -17,10 +17,12 @@ from hyperspace_client.api import Api, ApiError, NotFound, ProjectConflict
 from hyperspace_client.config import Config, ConfigError
 from hyperspace_client.state import State
 from hyperspace_protocol import (
+    ProjectEvent,
     ProjectRef,
     ProjectRequest,
     SessionStateBody,
     SessionSummary,
+    validate_project_request,
 )
 
 log = logging.getLogger("hyperspace")
@@ -129,6 +131,31 @@ def send_project(api: Api, state: State, harness: str, sid: str) -> None:
             raise
         log.error("%s: project %s: %s", sid, request["project"], exc)
     state.delete(key)
+
+
+def move(
+    api: Api,
+    harness: str,
+    sid: str,
+    project: str,
+    source_kind: str,
+    note: str | None = None,
+    source_session: str | None = None,
+) -> ProjectEvent:
+    """Write `project` (a session id or `root`) as the project of a session,
+    on the latest project event of the server. Raise `ValidationError` for a
+    bad request, and the errors of `Api.add_project`."""
+    base = api.state(harness, sid).get("project", {}).get("seq", 0)
+    body: dict[str, Any] = {
+        "project": project,
+        "source_kind": source_kind,
+        "base_seq": base,
+    }
+    if note is not None:
+        body["note"] = note
+    if source_session and source_session != sid:
+        body["source_session"] = source_session
+    return api.add_project(harness, sid, validate_project_request(body))
 
 
 def shown_under(summary: SessionSummary) -> str | None:
