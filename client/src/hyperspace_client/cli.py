@@ -61,6 +61,7 @@ from hyperspace_client.status import (
     queue,
     seq,
     write,
+    write_outside,
 )
 from hyperspace_client.sync import CHUNK, Context, Syncer, register_host
 from hyperspace_client.teleport import (
@@ -91,7 +92,6 @@ from hyperspace_protocol import (
     SessionSummary,
     StatusEvent,
     ValidationError,
-    validate_project_request,
     validate_root_request,
     validate_session_id,
     validate_status_request,
@@ -950,20 +950,7 @@ def set_status(
     or None if the write was dropped or queued."""
     state = ctx.state
     if sid != _current(state) or harness != current_harness():
-        base = seq(ctx.api.state(harness, sid).get("status"))
-        # A session with a copy on this host keeps its saved status current,
-        # so that its hooks base their writes on this event. A later sync
-        # does not see the event as new, so the notice is added here.
-        local = state.session(harness, sid)
-        return write(
-            ctx,
-            harness,
-            sid,
-            request,
-            base,
-            local if local.transcript else None,
-            notify=True,
-        )
+        return write_outside(ctx, harness, sid, request)
     with state.lock(harness, sid, STATUS_LOCK_WAIT) as locked:
         # A sync that holds the lock can send the queued write now. Read the
         # queue before the record, as a hook does (see `status.on_hook`).
@@ -1514,23 +1501,12 @@ def _move(
     code."""
     failed = 0
     for harness, sid in targets:
-        base = api.state(harness, sid).get("project", {}).get("seq", 0)
-        body: dict[str, Any] = {
-            "project": project,
-            "source_kind": _source(by_user),
-            "base_seq": base,
-        }
-        cleaned = clean_note(note)
-        if cleaned is not None:
-            body["note"] = cleaned
-        if current and current != sid:
-            body["source_session"] = current
         try:
-            request = validate_project_request(body)
+            projects.move(
+                api, harness, sid, project, _source(by_user), clean_note(note), current
+            )
         except ValidationError as exc:
             raise Exit(2, str(exc)) from None
-        try:
-            api.add_project(harness, sid, request)
         except ProjectConflict:
             print(f"{sid}: not moved: another writer moved it first", file=sys.stderr)
             failed += 1

@@ -9,6 +9,7 @@ import curses
 import fcntl
 import json
 import logging
+import math
 import os
 import pty
 import re
@@ -25,26 +26,31 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
 from hyperspace_client import projects, registry, typeahead
-from hyperspace_client.api import ApiError
+from hyperspace_client.api import ApiError, ProjectConflict, StatusConflict
 from hyperspace_client.harness_api import AttachWords, Driver, Live, process_start
 from hyperspace_client.reach import Remote, Way, argv, new_argv, pin, workspace_ok
 from hyperspace_client.state import State
-from hyperspace_client.status import printable
+from hyperspace_client.status import observe, printable, seq, write_outside
 from hyperspace_client.sync import Context
 from hyperspace_client.teleport import TeleportError, restore
 from hyperspace_client.typeahead import Choice, Question, directories
 from hyperspace_protocol import (
+    CAP_SESSION_STATUS,
     ROOT,
     SNIPPET_END,
     SNIPPET_START,
+    ProjectRef,
     SearchMode,
     SearchResponse,
     SessionSummary,
+    StatusEvent,
+    StatusRequest,
+    ValidationError,
 )
 
 log = logging.getLogger("hyperspace")
@@ -131,6 +137,16 @@ EXPANDED = "attach_expanded:{}"
 # The statuses that a collapsed row counts in its summary: those whose
 # colour tells the user to act.
 ACT_COLORS = ("yellow", "red")
+# The seconds from `d` to the write of the `done` mark, in which `u` undoes
+# the mark with no write (see "Mark done" in the attach done and move spec).
+DONE_DELAY = 5.0
+# The target of a picked-up session that puts it at the top level, if the
+# account has no root session. A session id is a UUID, so it cannot be this
+# value.
+PICK_TOP = "top level"
+# The wait for a key while a mark waits, in milliseconds, so that the
+# countdown and the write are on time.
+MARK_TICK = 250
 
 
 def harness_names() -> dict[str, str]:
@@ -1009,6 +1025,75 @@ class Actions:
         self.tell(f"restored {result.files} files into {result.transcript.parent}")
         return self._resume_and_attach(row, workspace)
 
+    def mark_done(self, row: Row) -> StatusEvent | str:
+        """Write an explicit `done` from the user for the row's session, as
+        `hyperspace done --by-user` does, but with no close (see "Mark done"
+        in the attach done and move spec). Return the event, or a message for
+        the list."""
+        short = row.session_id[:8]
+        request: dict[str, Any] = {
+            "status": "done",
+            "source_kind": "user",
+            "explicit": True,
+        }
+        try:
+            if not self.ctx.api.has_capability(CAP_SESSION_STATUS):
+                return "the server has no session status"
+            event = write_outside(self.ctx, row.harness, row.session_id, request)
+        except (ApiError, httpx.HTTPError, OSError) as exc:
+            return f"{short}: not marked done: {exc}"
+        if event is None:
+            return f"{short}: not marked done: the status changed during the write"
+        return event
+
+    def reopen(self, row: Row, done: StatusEvent) -> StatusEvent | str:
+        """Undo the `done` mark `done`: write `ready`, reason `idle`, from the
+        user, as `hyperspace reopen --by-user` does. The base is the mark, so
+        that the write does not replace a status that came after it. Return
+        the event, or a message for the list."""
+        short = row.session_id[:8]
+        request = cast(
+            StatusRequest,
+            {
+                "status": "ready",
+                "reason": "idle",
+                "source_kind": "user",
+                "explicit": True,
+                "base_seq": seq(done),
+            },
+        )
+        try:
+            event = self.ctx.api.add_status(row.harness, row.session_id, request)
+        except StatusConflict:
+            return f"{short}: not reopened: the status changed after the mark"
+        except (ApiError, httpx.HTTPError, OSError) as exc:
+            return f"{short}: not reopened: {exc}"
+        local = self.ctx.state.session(row.harness, row.session_id)
+        if local.transcript:
+            observe(self.ctx.state, local, event, self.ctx.host)
+        return event
+
+    def move(self, row: Row, project: str) -> str | None:
+        """Write `project` (a session id or `root`) as the project of the
+        row's session, from the user, as `hyperspace project --by-user`
+        does. Return None, or a message for the list."""
+        short = row.session_id[:8]
+        try:
+            projects.move(self.ctx.api, row.harness, row.session_id, project, "user")
+        except ProjectConflict:
+            return f"{short}: not moved: another writer moved it first"
+        except ApiError as exc:
+            if exc.code == "not_found":
+                why = "the project is not a session that this host can read"
+            elif exc.code in ("cycle", "root"):
+                why = exc.detail or exc.code
+            else:
+                why = str(exc)
+            return f"{short}: not moved: {why}"
+        except (httpx.HTTPError, OSError, ValidationError) as exc:
+            return f"{short}: not moved: {exc}"
+        return None
+
     def teleport_steps(self, row: Row) -> str | None:
         """The steps that bring a session of a different host here."""
         if row.action != REMOTE:
@@ -1073,16 +1158,34 @@ def _stderr_level(level: int) -> Iterator[None]:
 
 
 FOOTER = (
-    "↑↓ pgup pgdn move · enter attach · n new · t tail · T teleport · v via"
-    " · / filter · s sort · r refresh · q quit"
+    "↑↓ pgup pgdn move · enter attach · n new · d done · u undo · t tail"
+    " · T teleport · v via · / filter · s sort · r refresh · q quit"
     " · in a session, ctrl+z comes back here"
 )
 EDIT_FOOTER = "type to filter · ↑↓ move · enter done · esc clear"
 TREE_FOOTER = (
-    "↑↓ move · → ← expand · e all · enter attach · n new · t tail · T teleport"
-    " · v via · / filter · s sort · r refresh · q quit"
-    " · in a session, ctrl+z comes back here"
+    "↑↓ move · → ← expand · e all · enter attach · n new · d done · m move"
+    " · u undo · t tail · T teleport · v via · / filter · s sort · r refresh"
+    " · q quit · in a session, ctrl+z comes back here"
 )
+PICK_FOOTER = "↑↓ choose project · → ← expand · enter put here · esc cancel"
+
+
+@dataclass
+class _Mark:
+    """A `done` mark or a move of this run of the list, for `u`."""
+
+    row: Row
+    # A mark: the time of its write while it waits, and its event after
+    # the write.
+    due: float | None = None
+    event: StatusEvent | None = None
+    # A move: the stored project before the move.
+    before: str | None = None
+
+    @property
+    def waits(self) -> bool:
+        return self.due is not None and self.event is None
 
 
 def _in_thread(work: Callable[[], None]) -> None:
@@ -1159,17 +1262,30 @@ class Picker:
     _loading: bool = False
     _again: bool = False
     _result: list[Row] | Exception | None = None
+    # The `done` marks and the moves of this run, the newest last (see the
+    # attach done and move spec).
+    marks: list[_Mark] = field(default_factory=list[_Mark])
+    # The session that `m` picked up. While it is set, `selected` is the
+    # target: a session id, or `PICK_TOP`.
+    picked: str | None = None
 
     def run(self) -> int:
         # Curses has a SIGTSTP handler only if the signal has none at the
         # start. Its handler shows the list again after `fg`, also while an
         # action has the terminal.
         previous = signal.signal(signal.SIGTSTP, self.on_suspend)
+        failed: list[str] = []
         try:
             with _stderr_level(logging.CRITICAL + 1):
-                return curses.wrapper(self._main)
+                code = curses.wrapper(self._main)
         finally:
             signal.signal(signal.SIGTSTP, previous)
+            # The end of the command writes the marks that wait. The list is
+            # closed, so the errors go to stderr.
+            _, failed = self._write_marks(due_only=False)
+            for message in failed:
+                print(printable(message), file=sys.stderr)
+        return 1 if failed else code
 
     def on_suspend(self, signum: int, frame: object) -> None:
         """Ctrl+Z. In an action, cancel the action. In the list, stop this
@@ -1223,8 +1339,15 @@ class Picker:
             [r.summary for r in open_rows],
             root.summary if root is not None else None,
             self._key,
-            None if self.by_time else lambda s: self.cells(s)[0],
+            None if self.by_time else self._rank,
         )
+        if self.picked is not None:
+            placed = self._picking_rows(self.tree, open_rows)
+            if placed is not None:
+                self.depth = {s["session_id"]: d for d, s in placed}
+                return [by_id[s["session_id"]] for _, s in placed]
+            self.status = f"{self.picked[:8]} is not an open session now; not moved"
+            self.selected, self.picked = self.picked, None
         if text:
             # A flat list of the rows that match, in the order of the tree.
             matched = {r.session_id for r in found}
@@ -1237,6 +1360,66 @@ class Picker:
 
     def _open_rows(self) -> list[Row]:
         return [r for r in self.found if not recently_done(r.summary)]
+
+    def _rank(self, s: SessionSummary) -> int:
+        return self.cells(s)[0]
+
+    def _picking_rows(
+        self, tree: projects.Tree, open_rows: list[Row]
+    ) -> list[tuple[int, SessionSummary]] | None:
+        """The rows of the tree while a session is picked up (see "Move" in
+        the attach done and move spec). The other rows keep the order of
+        `tree`, and the picked-up session is under the target, collapsed.
+        None if the picked-up session is not an open row."""
+        picked = self.picked
+        moving = next((r.summary for r in open_rows if r.session_id == picked), None)
+        if picked is None or moving is None:
+            return None
+        expanded = self._expanded() - {picked}
+        out = [
+            (d, s)
+            for d, s in tree.rows(lambda sid: sid in expanded)
+            if s["session_id"] != picked
+        ]
+        ids = [s["session_id"] for _, s in out]
+        root = tree.root["session_id"] if tree.root is not None else None
+        target = self.selected
+        under = None if target in (PICK_TOP, root) else target
+        if under is not None and under not in ids:
+            # The target is not in the list now. `_current` selects a
+            # different one.
+            return out
+        # A tree with the session under the target gives its place among
+        # the sessions under the target.
+        state = {**moving["state"]}
+        state.pop("via", None)
+        others = [r.summary for r in open_rows if r.session_id != picked]
+        state["shown_under"] = next(
+            (_ref(s) for s in others if s["session_id"] == under), None
+        )
+        moved = cast(SessionSummary, {**moving, "state": state})
+        rank = None if self.by_time else self._rank
+        placed = projects.build([*others, moved], tree.root, self._key, rank)
+        level = placed.children(under) if under is not None else placed.top
+        after = [s["session_id"] for s in level]
+        after = after[after.index(picked) + 1 :] if picked in after else []
+        if under is not None and under not in expanded:
+            at = ids.index(under) + 1
+            depth = out[at - 1][0] + 1
+        else:
+            following = next((sid for sid in after if sid in ids), None)
+            if following is not None:
+                at = ids.index(following)
+                depth = out[at][0]
+            elif under is None:
+                at, depth = len(out), 0
+            else:
+                at = ids.index(under) + 1
+                depth = out[at - 1][0] + 1
+                while at < len(out) and out[at][0] >= depth:
+                    at += 1
+        out.insert(at, (depth, moving))
+        return out
 
     def _key(self, s: SessionSummary) -> tuple[float, ...]:
         rank, when, _ = self.cells(s)
@@ -1394,6 +1577,11 @@ class Picker:
             if not self.loading() and self.clock() - self.loaded_at >= REFRESH:
                 self.refresh()
             self._search_tick()
+            wrote, failed = self._write_marks(due_only=True)
+            if failed:
+                self.status = failed[-1]
+            if wrote:
+                self.refresh(stale=True)
             shown = self.visible()
             current = self._current(shown)
             self._draw(scr, shown, current)
@@ -1407,11 +1595,16 @@ class Picker:
                 self._edit(wide, shown, current)
                 continue
             busy = self.loading() or self._search_busy()
-            scr.timeout(LOADING_TICK if busy else TICK)
+            tick = LOADING_TICK if busy else TICK
+            if any(m.waits for m in self.marks):
+                tick = min(tick, MARK_TICK)
+            scr.timeout(tick)
             key = scr.getch()
             if key == -1:
                 continue
-            if key == 27 and self.text:
+            if self.picked is not None:
+                self._pick_key(scr, key, shown, current)
+            elif key == 27 and self.text:
                 self.text = ""
             elif key in (ord("q"), 27):
                 return 0
@@ -1449,6 +1642,12 @@ class Picker:
                 self._toggle(current, key)
             elif self.tree_mode and key == ord("e"):
                 self._expand_all()
+            elif key == ord("d"):
+                self._mark(current)
+            elif key == ord("u"):
+                self._undo()
+            elif key == ord("m"):
+                self._pick(current)
             elif key == ord("s"):
                 self.by_time = not self.by_time
             elif key == ord("r"):
@@ -1560,7 +1759,235 @@ class Picker:
             out.append(replace(row, snippet=first))
         self.results = (text, mode, out)
 
+    # --- Marks and moves (see the attach done and move spec) -----------------
+
+    def _mark(self, current: Row | None) -> None:
+        """`d`: mark the row's session `done` after `DONE_DELAY`."""
+        if current is None:
+            return
+        sid = current.session_id
+        status = current.summary["state"].get("status")
+        if status is not None and status["status"] == "done":
+            self.status = f"{sid[:8]} is done already"
+        elif any(m.waits and m.row.session_id == sid for m in self.marks):
+            self.status = f"{sid[:8]} is marked already · u undo"
+        else:
+            self.marks.append(_Mark(current, due=self.clock() + DONE_DELAY))
+            self.status = ""
+
+    def _write_marks(self, due_only: bool) -> tuple[bool, list[str]]:
+        """Write the marks that wait: with `due_only`, only those whose time
+        came. Return whether a mark was written, and the errors."""
+        now = self.clock()
+        wrote = False
+        failed: list[str] = []
+        for m in list(self.marks):
+            if not m.waits or (due_only and m.due is not None and m.due > now):
+                continue
+            result = self.actions.mark_done(m.row)
+            if isinstance(result, str):
+                self.marks.remove(m)
+                failed.append(result)
+                continue
+            m.event = result
+            wrote = True
+            self._update(m.row.session_id, {"status": result})
+        return wrote, failed
+
+    def _leave(self) -> bool:
+        """Write the marks that wait, before an action that leaves the list.
+        False if a write failed: the list then shows the error, and does not
+        do the action."""
+        wrote, failed = self._write_marks(due_only=False)
+        if wrote:
+            self.refresh(stale=True)
+        if failed:
+            self.status = failed[-1]
+        return not failed
+
+    def _update(
+        self, sid: str, changes: Mapping[str, object], drop: Collection[str] = ()
+    ) -> None:
+        """Change the state of a session's row after a write, until a read of
+        the list gives the new state."""
+        out: list[Row] = []
+        for r in self.found:
+            if r.session_id == sid:
+                state = {k: v for k, v in r.summary["state"].items() if k not in drop}
+                state.update(changes)
+                summary = cast(SessionSummary, {**r.summary, "state": state})
+                r = replace(r, summary=summary)
+            out.append(r)
+        self.found = out
+
+    def _undo(self) -> None:
+        """`u`: undo the last mark or move of this run."""
+        if not self.marks:
+            self.status = "nothing to undo"
+            return
+        m = self.marks.pop()
+        sid = m.row.session_id
+        if m.before is not None:
+            failed = self.actions.move(m.row, m.before)
+            if failed is not None:
+                self.status = failed
+                return
+            old = m.row.summary["state"]
+            changes: dict[str, object] = {"shown_under": old.get("shown_under")}
+            if "project" in old:
+                changes["project"] = old["project"]
+            if "via" in old:
+                changes["via"] = old["via"]
+            self._update(sid, changes, drop=("via",))
+            where = projects.ref_label(old.get("shown_under"))
+            self.status = f"{sid[:8]} is back under {_clean(where)}"
+        elif m.event is None:
+            self.status = f"{sid[:8]} stays open: the mark is undone"
+        else:
+            result = self.actions.reopen(m.row, m.event)
+            if isinstance(result, str):
+                self.status = result
+                return
+            self._update(sid, {"status": result})
+            self.status = f"{sid[:8]} is open again"
+        self.selected = sid
+        self.refresh(stale=True)
+
+    def _pick(self, current: Row | None) -> None:
+        """`m`: pick up the row's session. The cursor goes to the row of its
+        project, which is the first target."""
+        if current is None:
+            return
+        sid = current.session_id
+        if not self.tree_mode:
+            self.status = "moves need a server with projects"
+            return
+        if projects.is_root(current.summary["state"]):
+            self.status = "the root session has no project, so it cannot move"
+            return
+        if recently_done(current.summary):
+            self.status = f"{sid[:8]} is done, so it is not in the tree"
+            return
+        if all(r.session_id != sid for r in self._open_rows()):
+            self.status = f"{sid[:8]} is not in the tree"
+            return
+        if any(m.waits and m.row.session_id == sid for m in self.marks):
+            self.status = f"{sid[:8]} is marked done · u undo, then move it"
+            return
+        self.text = ""
+        self.editing = False
+        self._filtered()
+        tree = self.tree
+        assert tree is not None
+        parent = tree.parent(sid)
+        # The rows above the target must be expanded, so that it shows.
+        above: list[str] = []
+        up = tree.parent(parent) if parent is not None else None
+        while up is not None and up not in above:
+            above.append(up)
+            up = tree.parent(up)
+        if not set(above) <= self._expanded():
+            self._set_expanded(self._expanded() | set(above))
+        if parent is None:
+            parent = tree.root["session_id"] if tree.root is not None else PICK_TOP
+        self.picked = sid
+        self.selected = parent
+        self.status = ""
+
+    def _targets(self, shown: list[Row]) -> list[str]:
+        """The targets of the picked-up session, in the sequence of the
+        list."""
+        top = [PICK_TOP] if self.tree is not None and self.tree.root is None else []
+        return top + [r.session_id for r in shown if r.session_id != self.picked]
+
+    def _pick_key(
+        self, scr: Any, key: int, shown: list[Row], current: Row | None
+    ) -> None:
+        """A key while a session is picked up."""
+        picked = self.picked
+        assert picked is not None
+        targets = self._targets(shown)
+        at = targets.index(self.selected) if self.selected in targets else 0
+        page = max(1, scr.getmaxyx()[0] - 4)
+        steps = {
+            curses.KEY_UP: -1,
+            ord("k"): -1,
+            curses.KEY_DOWN: 1,
+            ord("j"): 1,
+            curses.KEY_PPAGE: -page,
+            curses.KEY_NPAGE: page,
+            curses.KEY_HOME: -len(targets),
+            ord("g"): -len(targets),
+            curses.KEY_END: len(targets),
+            ord("G"): len(targets),
+        }
+        if key in (27, ord("q")):
+            self.status = f"{picked[:8]}: not moved"
+            self.selected, self.picked = picked, None
+        elif key in steps and targets:
+            self.selected = targets[min(max(at + steps[key], 0), len(targets) - 1)]
+        elif key in (curses.KEY_RIGHT, curses.KEY_LEFT, ord("l"), ord("h")):
+            self._toggle(current, key)
+        elif key in (10, 13, curses.KEY_ENTER):
+            self._place(current)
+
+    def _target_label(self, current: Row | None) -> str:
+        """The target of the picked-up session, for the user."""
+        if current is None:
+            return "the top level"
+        root = self.tree.root if self.tree is not None else None
+        if root is not None and current.session_id == root["session_id"]:
+            return "the root session"
+        return _clean(current.title) or current.session_id[:8]
+
+    def _place(self, current: Row | None) -> None:
+        """Enter while a session is picked up: move it under the target."""
+        picked = self.picked
+        self.picked = None
+        row = next((r for r in self.found if r.session_id == picked), None)
+        if picked is None or row is None:
+            return
+        self.selected = picked
+        tree = self.tree
+        root = tree.root if tree is not None else None
+        label = self._target_label(current)
+        under: SessionSummary | None
+        if current is None or (
+            root is not None and current.session_id == root["session_id"]
+        ):
+            project, under = ROOT, root
+        else:
+            project, under = current.session_id, current.summary
+        info = row.summary["state"].get("project")
+        before = info["project"] if info is not None else ROOT
+        if project == before:
+            self.status = f"{picked[:8]}: not moved: it is under {label} already"
+            return
+        failed = self.actions.move(row, project)
+        if failed is not None:
+            self.status = failed
+            return
+        self.marks.append(_Mark(row, before=before))
+        changes: dict[str, object] = {
+            "project": {
+                "project": project,
+                "rule": "event",
+                "seq": (info["seq"] if info is not None else 0) + 1,
+            },
+            "shown_under": _ref(under) if under is not None else None,
+        }
+        self._update(picked, changes, drop=("via",))
+        if under is not None and under is not root:
+            self._set_expanded(self._expanded() | {under["session_id"]})
+        self.status = f"{picked[:8]} moved under {label} · u undo"
+        self.refresh(stale=True)
+
     def _current(self, shown: list[Row]) -> Row | None:
+        if self.picked is not None:
+            targets = self._targets(shown)
+            if self.selected not in targets:
+                self.selected = targets[0] if targets else PICK_TOP
+            return next((r for r in shown if r.session_id == self.selected), None)
         for r in shown:
             if r.session_id == self.selected:
                 return r
@@ -1593,6 +2020,8 @@ class Picker:
     def _enter(self, scr: Any, row: Row) -> None:
         shown = self.actions.message(row)
         if shown is None:
+            if not self._leave():
+                return
             with self._outside(scr):
                 shown = self.actions.do(row)
             self.refresh(stale=True)
@@ -1601,6 +2030,8 @@ class Picker:
     def _outside_action(
         self, scr: Any, row: Row, action: Callable[[Row], str | None]
     ) -> None:
+        if not self._leave():
+            return
         with self._outside(scr):
             try:
                 shown = action(row)
@@ -1611,6 +2042,8 @@ class Picker:
 
     def _new(self, scr: Any, current: Row | None = None) -> None:
         """Start a new session, attach to it, and then select its row."""
+        if not self._leave():
+            return
         choices = self._project_choices(current)
         with self._outside(scr):
             shown, sid = self.actions.new(lambda: self.found, project_choices=choices)
@@ -1639,6 +2072,8 @@ class Picker:
         """Show the last turns in the normal terminal until the user presses
         Enter. Not a pager: a pager can stop at once for a short text (for
         example `less -F`), and the list then covers the text."""
+        if not self._leave():
+            return
         with self._outside(scr):
             try:
                 self.actions.tell(self.tail(row.session_id))
@@ -1665,7 +2100,12 @@ class Picker:
             ),
         )
         # With no open row, the recently done rows follow this line.
-        if not shown or not (self.text or self._open_rows()):
+        picking = self.picked is not None
+        if picking and PICK_TOP in self._targets(shown):
+            # The target of the top level, if the account has no root session.
+            mark = curses.A_REVERSE if self.selected == PICK_TOP else 0
+            lines.append(([(f"  {PICK_TOP}", 0)], mark, None))
+        elif not shown or not (self.text or self._open_rows()):
             empty = "no open sessions" if not self.text else "no match"
             lines.append(([(empty, 0)], 0, None))
         for r in shown:
@@ -1673,9 +2113,13 @@ class Picker:
             if title is not None and title != heading:
                 heading = title
                 lines.append(([(title, 0)], curses.A_BOLD, None))
-            lines.append((self._line(r, status_width, width), 0, r))
+            bold = curses.A_BOLD if r.session_id == self.picked else 0
+            lines.append((self._line(r, status_width, width), bold, r))
         body = max(1, height - 3)
-        at = next((i for i, (_, _, r) in enumerate(lines) if r is current), 0)
+        at = next(
+            (i for i, (_, _, r) in enumerate(lines) if r is not None and r is current),
+            0,
+        )
         top = max(0, at - body + 1)
         head = f"hyperspace attach · {len(self._open_rows())} open sessions"
         head += " · by last message" if self.by_time else " · by status"
@@ -1690,6 +2134,16 @@ class Picker:
                 _put(scr, y, x, text, attr | color, width)
                 x += len(text)
         note = self.status
+        if picking:
+            moving = self._title_of(self.picked or "")
+            where = self._target_label(current)
+            note = _clean(f"moving {moving}: enter puts it under {where}")
+        waiting = [m for m in self.marks if m.waits]
+        if waiting and not picking:
+            last = waiting[-1]
+            sid = last.row.session_id
+            count = f"{sid[:8]} is done in {self._left(last)}s · u undo"
+            note = f"{note} · {count}" if note else count
         if self._refreshing():
             note = f"{note} · {REFRESHING}" if note else REFRESHING
         with self._lock:
@@ -1703,8 +2157,15 @@ class Picker:
             _put(scr, height - 1, used, f"   {EDIT_FOOTER}", curses.A_DIM, width)
         else:
             footer = TREE_FOOTER if self.tree_mode else FOOTER
+            if picking:
+                footer = PICK_FOOTER
             _put(scr, height - 1, 0, footer, curses.A_DIM, width)
         scr.refresh()
+
+    def _left(self, mark: _Mark) -> int:
+        """The seconds until the write of a mark that waits, rounded up."""
+        due = mark.due if mark.due is not None else 0.0
+        return max(0, math.ceil(due - self.clock()))
 
     def _heading(self, r: Row) -> str | None:
         """The heading of the part of the list that has the row, or None for
@@ -1736,11 +2197,19 @@ class Picker:
         )
         grey = self._color("grey")
         label = _clean(cells[1])[:status_width]
+        color = self._color(status_color(label))
+        mark = next(
+            (m for m in self.marks if m.waits and m.row.session_id == r.session_id),
+            None,
+        )
+        if mark is not None:
+            label = f"done in {self._left(mark)}s"[:status_width]
+            color = grey
         left = [
-            ("  ", 0),
+            ("» " if r.session_id == self.picked else "  ", 0),
             (cells[0][:8], grey if no_job or done_root else 0),
             ("  ", 0),
-            (label, self._color(status_color(label))),
+            (label, color),
             (" " * (status_width - len(label) + 2), 0),
         ]
         right: list[tuple[str, int]] = []
@@ -1794,7 +2263,8 @@ class Picker:
         indent = "  " * self.depth.get(sid, 0)
         if not under:
             return [(indent + "  ", 0)], [], []
-        expanded = sid in self._expanded()
+        # The sessions under a picked-up session move with it, collapsed.
+        expanded = sid in self._expanded() and sid != self.picked
         left = [(indent + ("▾ " if expanded else "▸ "), 0)]
         if expanded:
             return left, [], []
@@ -1826,6 +2296,7 @@ class Picker:
             and via is not None
             and not self.text
             and not recently_done(r.summary)
+            and r.session_id != self.picked
         ):
             tags.append((f"via {projects.ref_label(via)[:24]}", "grey"))
         if r.harness != registry.DEFAULT:
@@ -1841,6 +2312,15 @@ class Picker:
             reachable = self.actions.way(r) is not None
             tags.append((r.holder, None if reachable else "grey"))
         return tags
+
+
+def _ref(summary: SessionSummary) -> ProjectRef:
+    """The `ProjectRef` of a session, with its title if it has one."""
+    ref = ProjectRef(harness=summary["harness"], session_id=summary["session_id"])
+    title = summary["metadata"].get("title")
+    if title:
+        ref["title"] = title
+    return ref
 
 
 def status_color(label: str) -> str | None:

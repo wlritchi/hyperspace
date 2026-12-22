@@ -502,6 +502,19 @@ def write(
     return None
 
 
+def write_outside(
+    ctx: Context, harness: str, session_id: str, request: dict[str, Any]
+) -> StatusEvent | None:
+    """Write a status from outside the session, on the latest event of the
+    server. A session with a copy on this host keeps its saved status
+    current, so that its hooks base their writes on this event. A later
+    sync does not see the event as new, so the notice is added here."""
+    base = seq(ctx.api.state(harness, session_id).get("status"))
+    local = ctx.state.session(harness, session_id)
+    record = local if local.transcript else None
+    return write(ctx, harness, session_id, request, base, record, notify=True)
+
+
 def supported(ctx: Context) -> bool:
     """True if the server stores status. Without it, writes stay queued; the
     log says so at most once a day."""
