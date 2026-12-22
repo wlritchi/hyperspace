@@ -2161,7 +2161,7 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
     if launch_common.off():
         return 0
     # Before the wait for the server, which can be long.
-    version = launch_common.installed_version()
+    at_start = launch_common.installation()
     state = State(cfg.state_dir)
     try:
         if args.close_job:
@@ -2185,7 +2185,7 @@ def cmd_launcher(args: argparse.Namespace, cfg: Config) -> int:
             if not args.if_absent:
                 raise Exit(1, "the configuration permits no harness of --harness")
             return 0
-        return _run_drivers(args, cfg, state, names, stay, version)
+        return _run_drivers(args, cfg, state, names, stay, at_start)
     finally:
         state.close()
 
@@ -2239,7 +2239,7 @@ def _run_drivers(
     state: State,
     names: list[str],
     stay: bool,
-    version: str | None,
+    at_start: launch_common.Installation | None,
 ) -> int:
     """Run a launcher with the drivers of `names` (see "Harness drivers in
     the launcher" in the agy sessions spec). It takes the host locks before
@@ -2286,7 +2286,7 @@ def _run_drivers(
         stays=stay,
         max_sessions=cfg.launcher_max_sessions,
         before_tick=lambda: _refresh_token(cfg, ctx),
-        version=version,
+        at_start=at_start,
     )
     try:
         group.check()

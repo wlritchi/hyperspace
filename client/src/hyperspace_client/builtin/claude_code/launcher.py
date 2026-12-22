@@ -52,9 +52,10 @@ from hyperspace_client.launch_common import (
     RESUME_WINDOW,
     Detach,
     DirectLaunch,
+    Installation,
     RunResult,
     detach,
-    installed_version,
+    installation,
     queued_reopen,
     source_id,
     without_option,
@@ -497,10 +498,11 @@ class Launcher:
     idle_stop: float = IDLE_STOP_OPEN
     # The workspace for a held session that has no workspace of its own.
     workspace: str = ""
-    # The installed version of the client, read at each tick. None: unknown.
-    installed: Callable[[], str | None] = installed_version
-    # The version that this process runs. None: no restart for a new version.
-    version: str | None = None
+    # The installation, read at each tick. None: unknown.
+    installed: Callable[[], Installation | None] = installation
+    # The installation at the start of this process. None: no restart for
+    # a change of the installation.
+    at_start: Installation | None = None
     run_claude: BgRunner = run_bg
     # Starts a CLI command in the background, for a trailing checkpoint.
     start: Detach = detach
@@ -1256,7 +1258,7 @@ class Launcher:
             self.takeover,
             self.before_tick,
             self.installed,
-            self.version,
+            self.at_start,
         )
         return group.run(max_ticks)
 

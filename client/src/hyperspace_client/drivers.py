@@ -41,10 +41,12 @@ from hyperspace_client.launch_common import (
     RESTORE_RETRY_MAX,
     Detach,
     DirectLaunch,
+    Installation,
+    changes,
     detach,
     drop_inherited_locks,
     host_lock,
-    installed_version,
+    installation,
     needs_process,
     queued_reopen,
     save_launch_links,
@@ -553,14 +555,15 @@ class Group:
     # launcher. This launcher then stops, so that the waiting launcher gets
     # the lock. None: check the host lock of each driver.
     takeover: Callable[[], bool] | None = None
-    installed: Callable[[], str | None] = installed_version
-    # The version that this process runs. None: no restart for a new version.
-    version: str | None = None
+    installed: Callable[[], Installation | None] = installation
+    # The installation at the start of this process. None: no restart for
+    # a change of the installation.
+    at_start: Installation | None = None
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     _stack: ExitStack = field(default_factory=ExitStack)
     _checked: float | None = None
-    _upgrade: str | None = None
+    _upgrade: Installation | None = None
 
     @property
     def locks(self) -> list[int]:
@@ -620,7 +623,7 @@ class Group:
 
     def run(self, max_ticks: int | None = None) -> int:
         """Run the drivers. Return 0 when the launcher stops, `RESTART` for a
-        new client version, or 1 if no driver started."""
+        changed installation, or 1 if no driver started."""
         if self._checked is None:
             self.check()
         if not self.running():
@@ -671,18 +674,18 @@ class Group:
         return 0
 
     def upgraded(self) -> bool:
-        """True if the installed version is not the version that this
-        process runs, and the tick before found the same installed version.
-        Thus an install that is not complete does not cause a restart."""
+        """True if the installation is not the installation that this
+        process runs, and the tick before found the same installation. Thus
+        an install that is not complete does not cause a restart."""
         found = self.installed()
-        if self.version is None or found is None or found == self.version:
+        if self.at_start is None or found is None or found == self.at_start:
             self._upgrade = None
             return False
         if found != self._upgrade:
             self._upgrade = found
-            log.info("launcher: client %s is installed", found)
+            log.info("launcher: installed: %s", changes(self.at_start, found))
             return False
-        log.info("launcher: restart from client %s to %s", self.version, found)
+        log.info("launcher: restart for: %s", changes(self.at_start, found))
         return True
 
 
@@ -691,8 +694,8 @@ def alone(
     idle_exit: float | None,
     takeover: Callable[[], bool] | None = None,
     before_tick: Callable[[], None] | None = None,
-    installed: Callable[[], str | None] = installed_version,
-    version: str | None = None,
+    installed: Callable[[], Installation | None] = installation,
+    at_start: Installation | None = None,
 ) -> Group:
     """A group with only `ticker`, which runs already and holds no lock of
     the group."""
@@ -707,7 +710,7 @@ def alone(
         before_tick=before_tick,
         takeover=takeover or (lambda: False),
         installed=installed,
-        version=version,
+        at_start=at_start,
         sleep=d.sleep,
         clock=d.clock,
     )

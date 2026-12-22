@@ -790,14 +790,22 @@ options, and that option would take the message as a value.
 
 A launcher can run for days, and an upgrade of the client does not change the
 code that a running process uses. Thus the launcher, in all modes, replaces
-its process with the new version. After each tick, it reads the installed
-version of `hyperspace-client` from the package metadata. If that version is
-not the version at the start of the process, and the tick before found the
-same installed version, the launcher replaces its process with a new start of
-the same command (`exec`). The check of two ticks prevents a restart during an
-install that is not complete. The new version starts at most two tick
-intervals after the install. If the launcher cannot read the installed version
-at its start, it never restarts for a new version.
+its process with the new version. After each tick, it reads the installation
+from the package metadata: the name and version of each distribution on the
+import path of the process. If the installation is not the installation at the
+start of the process, and the tick before found the same installation, the
+launcher replaces its process with a new start of the same command (`exec`).
+Thus a harness plugin or a dependency that is installed, upgraded or removed
+with no new version of `hyperspace-client` also causes a restart, and the new
+process loads it. The check of two ticks prevents a restart during an install
+that is not complete. The new installation starts at most two tick intervals
+after the install. If the launcher cannot read the installation at its start,
+or the installation does not include `hyperspace-client`, it never restarts
+for a new installation.
+
+In an environment that the client shares with other programs, for example a
+system Python, an install for another program also restarts the launcher. An
+environment of `uv tool install` has only the client and its plugins.
 
 The restart loses nothing:
 

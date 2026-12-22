@@ -75,6 +75,7 @@ from hyperspace_client.launch_common import (
     RESUME_WAKE,
     RESUME_WORKING,
     START_RETRY,
+    Installation,
     RunResult,
     host_lock,
     needs_process,
@@ -303,16 +304,24 @@ def test_stay_never_exits(ctx: Context, host: Host) -> None:
     assert clock.sleeps == 30
 
 
+def client(version: str, **plugins: str) -> Installation:
+    """An installation with the client `version` and the `plugins`, by the
+    name after `hyperspace-harness-`."""
+    found = {"hyperspace-client": version}
+    found.update({f"hyperspace-harness-{k}": v for k, v in plugins.items()})
+    return found
+
+
 class Versions:
-    """Give each version in turn, then the last version at each later read."""
+    """Give each installation in turn, then the last one at each later read."""
 
-    def __init__(self, *versions: str | None) -> None:
-        self.versions = list(versions)
+    def __init__(self, *found: Installation | None) -> None:
+        self.found = list(found)
 
-    def __call__(self) -> str | None:
-        if len(self.versions) > 1:
-            return self.versions.pop(0)
-        return self.versions[0]
+    def __call__(self) -> Installation | None:
+        if len(self.found) > 1:
+            return self.found.pop(0)
+        return self.found[0]
 
 
 def test_new_client_version_restarts_the_launcher(
@@ -320,34 +329,64 @@ def test_new_client_version_restarts_the_launcher(
 ) -> None:
     host.live = [session(ctx, fake)]
     clock = Clock()
-    installed = Versions("1.0", "1.0", "1.1")
+    installed = Versions(client("1.0"), client("1.0"), client("1.1"))
     run = launcher(
-        ctx, host, Rm(ctx), clock, idle_exit=600.0, version="1.0", installed=installed
+        ctx,
+        host,
+        Rm(ctx),
+        clock,
+        idle_exit=600.0,
+        at_start=client("1.0"),
+        installed=installed,
     )
     # The first tick with 1.1 waits for one more tick with 1.1.
     assert run.run(max_ticks=10) == RESTART
     assert clock.sleeps == 3
 
 
+def test_new_plugin_restarts_the_launcher(
+    ctx: Context, host: Host, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A plugin that is installed with no new client version also causes a
+    restart, so that the launcher loads it."""
+    clock = Clock()
+    installed = Versions(client("1.0"), client("1.0", codex="1.0"))
+    run = launcher(
+        ctx, host, Rm(ctx), clock, at_start=client("1.0"), installed=installed
+    )
+    with caplog.at_level(logging.INFO, logger="hyperspace"):
+        assert run.run(max_ticks=10) == RESTART
+    assert clock.sleeps == 2
+    assert "restart for: hyperspace-harness-codex 1.0 (new)" in caplog.text
+
+
 def test_restart_waits_for_a_version_that_does_not_change(
     ctx: Context, host: Host
 ) -> None:
     clock = Clock()
-    installed = Versions("1.1", "1.2", "1.0", "1.2", "1.2")
-    run = launcher(ctx, host, Rm(ctx), clock, version="1.0", installed=installed)
+    installed = Versions(
+        client("1.1"), client("1.2"), client("1.0"), client("1.2"), client("1.2")
+    )
+    run = launcher(
+        ctx, host, Rm(ctx), clock, at_start=client("1.0"), installed=installed
+    )
     assert run.run(max_ticks=10) == RESTART
     assert clock.sleeps == 4
 
 
 @pytest.mark.parametrize(
-    ("version", "installed"), [(None, "1.1"), ("1.0", None), ("1.0", "1.0")]
+    ("at_start", "installed"),
+    [(None, client("1.1")), (client("1.0"), None), (client("1.0"), client("1.0"))],
 )
-def test_no_restart_without_a_known_new_version(
-    ctx: Context, host: Host, version: str | None, installed: str | None
+def test_no_restart_without_a_known_new_installation(
+    ctx: Context,
+    host: Host,
+    at_start: Installation | None,
+    installed: Installation | None,
 ) -> None:
     clock = Clock()
     run = launcher(
-        ctx, host, Rm(ctx), clock, version=version, installed=Versions(installed)
+        ctx, host, Rm(ctx), clock, at_start=at_start, installed=Versions(installed)
     )
     assert run.run(max_ticks=5) == 0
     assert clock.sleeps == 5

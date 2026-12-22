@@ -349,6 +349,51 @@ def installed_version() -> str | None:
         return None
 
 
+# The distributions of an environment: the version of each, by its
+# normalized name.
+Installation = dict[str, str]
+
+
+def _normal(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def installation() -> Installation | None:
+    """The distributions that are installed now on the import path of this
+    process. None if the client is not one of them. A change of a harness
+    plugin or of a dependency, with no new client version, also changes the
+    result."""
+    importlib.invalidate_caches()
+    found: Installation = {}
+    try:
+        for dist in importlib.metadata.distributions():
+            meta = dist.metadata
+            # During an install, the metadata can be incomplete.
+            if "Name" not in meta or "Version" not in meta:
+                continue
+            # Python imports the first distribution of a name on the path.
+            found.setdefault(_normal(meta["Name"]), meta["Version"])
+    except OSError:
+        return None
+    return found if _normal(DISTRIBUTION) in found else None
+
+
+def changes(old: Installation, new: Installation) -> str:
+    """The differences between two installations, for the log."""
+    out: list[str] = []
+    for name in sorted(old.keys() | new.keys()):
+        before, after = old.get(name), new.get(name)
+        if before == after:
+            continue
+        if before is None:
+            out.append(f"{name} {after} (new)")
+        elif after is None:
+            out.append(f"{name} {before} (removed)")
+        else:
+            out.append(f"{name} {before} -> {after}")
+    return ", ".join(out)
+
+
 def reexec(lock: int | list[int]) -> None:
     """Replace this process with a new start of the same command, so that the
     installed client runs. The new process keeps the host locks, so that no
