@@ -76,7 +76,7 @@ cold page cache (a new pod or a new node), these bytes set the start time: at
 160 KB/s, 1 MB takes about 6 seconds. The startup probe of the chart lets the
 server start for 5 minutes. To change it, set the value `startupProbe` (also
 `readinessProbe` and `livenessProbe`); Helm merges your value into the
-default. The first start after an upgrade from 0.43 or older reads all
+default. The first start after an upgrade from 0.44 or older reads all
 segments of the index once, to fill a new column; on slow storage, it takes as
 long as a start of the older server. At a graceful stop, the server empties
 its SQLite WAL files, so that the next start does not read them back.
