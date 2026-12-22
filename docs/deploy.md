@@ -97,12 +97,34 @@ data in `search.sqlite3` on the PVC. For semantic search, the server downloads
 the model of `server.embedder` from Hugging Face into `models/` on the PVC on
 first use, so the pod needs egress to it. The Hugging Face libraries keep
 their other files in `models/huggingface`, unless `extraEnv` sets `HF_HOME`.
-Set `server.embedder` to `none` to use text search only. The model uses a few
-hundred MiB of memory, and the vectors about 1.6 KiB for each chunk of 2000
-characters. `server.embedThreads` (default 2) limits the CPU of the model.
-After an upgrade to a server with search, run `hyperspace backfill-search`
-once on a workstation to send the text of the sessions that the server has
-already.
+Set `server.embedder` to `none` to use text search only.
+
+If the pod cannot reach Hugging Face, or must not use it, give the model files
+to the server and set `server.localModelDir` to their directory. The server
+then never downloads. It keeps the SHA-256 of each file of the default model,
+checks the files before it loads them, and logs each missing or changed file.
+On a machine with network access, get the files of the pinned revision:
+
+```sh
+uvx --from huggingface_hub hf download \
+  onnx-community/granite-embedding-small-english-r2-ONNX \
+  --revision 1dc7835ba0cb9c76a3618d0bf0c427c97671b3c8 \
+  --include '*.json' --include onnx/model.onnx --include onnx/model.onnx_data \
+  --local-dir granite-embedding-small-english-r2
+```
+
+Copy the directory to the PVC (for example to `/data/model-files`), or into a
+volume that `extraVolumes` and `extraVolumeMounts` mount, and set
+`server.localModelDir` to its path in the container. Other files in the
+directory (such as the `.cache` folder of `hf download`) do not matter. Only a
+model that the server pins can load from a directory; for another model, the
+server does not start.
+
+The model uses a few hundred MiB of memory, and the vectors about 1.6 KiB for
+each chunk of 2000 characters. `server.embedThreads` (default 2) limits the
+CPU of the model. After an upgrade to a server with search, run
+`hyperspace backfill-search` once on a workstation to send the text of the
+sessions that the server has already.
 
 ### Metrics
 

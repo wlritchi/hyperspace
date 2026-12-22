@@ -73,7 +73,10 @@ def main() -> None:
     assert settings.model_dir is not None
     with startup.step("make the embedder"):
         embedder = make_embedder(
-            settings.embedder, settings.model_dir, settings.embed_threads
+            settings.embedder,
+            settings.model_dir,
+            settings.embed_threads,
+            settings.local_model_dir,
         )
     finder = Finder(store, index)
     if embedder is not None:

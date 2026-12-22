@@ -175,10 +175,13 @@ class Settings:
     # no reads.
     index_warm_seconds: float = 30.0
     # The embedding provider of the semantic search (see `make_embedder`),
-    # the directory of its model files, and the threads of a local model.
+    # the directory where it downloads its model files, the threads of a
+    # local model, and a directory of pinned model files that replaces the
+    # download.
     embedder: str = DEFAULT_EMBEDDER
     model_dir: Path | None = None
     embed_threads: int = 2
+    local_model_dir: Path | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -225,6 +228,9 @@ class Settings:
             embedder=env.get("HYPERSPACE_EMBEDDER") or DEFAULT_EMBEDDER,
             model_dir=Path(env.get("HYPERSPACE_MODEL_DIR") or data_dir / "models"),
             embed_threads=int(env.get("HYPERSPACE_EMBED_THREADS", "2")),
+            local_model_dir=Path(env["HYPERSPACE_LOCAL_MODEL_DIR"])
+            if env.get("HYPERSPACE_LOCAL_MODEL_DIR")
+            else None,
         )
 
 
