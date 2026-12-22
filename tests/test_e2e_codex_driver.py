@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -363,6 +364,42 @@ def test_attach_new_finds_the_thread_of_the_tui(laptop: Host) -> None:
     assert message is None and sid is not None and sid != project
     assert said[0].startswith("Starting a Codex session in")
     laptop.sync(sid)
+    assert server_project(laptop, sid) == project
+    assert laptop.ctx.state.items("launch_project:") == []
+
+
+def test_attach_new_gives_the_project_while_attached(laptop: Host) -> None:
+    """The user can stay attached for days: the new thread gets its project
+    soon after its first message, not when the attach ends."""
+    project = project_session(laptop)
+    seen: list[str | None] = []
+
+    def run(argv: list[str], cwd: str) -> int:
+        with rpc.Client(
+            rpc._Socket(rpc.socket_path(laptop.home)), name="codex-tui"
+        ) as c:  # pyright: ignore[reportPrivateUsage]
+            tid = c.thread_start({"cwd": cwd})["thread"]["id"]
+            c.turn_start(tid, "hello")
+        # The sync of the hook of the first turn.
+        laptop.sync(tid)
+        deadline = time.monotonic() + 10
+        while server_project(laptop, tid) is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        seen.append(server_project(laptop, tid))
+        return 0
+
+    actions = attach.Actions(
+        laptop.ctx,
+        {"codex": laptop.driver},
+        laptop.workspace,
+        say=lambda _: None,
+        harnesses=("codex",),
+        run=run,
+        find_interval=0.01,
+    )
+    message, sid = actions.new(list, "laptop", laptop.workspace, "codex", project)
+    assert message is None and sid is not None
+    assert seen == [project]
     assert server_project(laptop, sid) == project
     assert laptop.ctx.state.items("launch_project:") == []
 

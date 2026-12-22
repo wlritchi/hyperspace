@@ -22,7 +22,7 @@ import threading
 import time
 import tty
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -412,6 +412,54 @@ def run_on_terminal(
     return code, out.decode(errors="replace")
 
 
+class _FindSession:
+    """While the user is attached to a new process, find its session with
+    `find` and give the session the project that the user selected. Thus the
+    session gets its project soon after its first message, not only when the
+    attach ends. The thread has a state of its own, because a connection to
+    the state is for one thread only."""
+
+    def __init__(
+        self,
+        actions: Actions,
+        harness: str,
+        project: str,
+        find: Callable[[State], str | None],
+    ) -> None:
+        self._actions = actions
+        self._harness = harness
+        self._project = project
+        self._find = find
+        self._done = threading.Event()
+        self.session: str | None = None
+        self._thread = threading.Thread(
+            target=self._work, name="attach-new-project", daemon=True
+        )
+        self._thread.start()
+
+    def _work(self) -> None:
+        actions = self._actions
+        try:
+            with closing(State(actions.ctx.state.directory)) as own:
+                while not self._done.wait(actions.find_interval):
+                    sid = self._find(own)
+                    if sid is None:
+                        continue
+                    actions.give_project(self._harness, sid, self._project, own)
+                    self.session = sid
+                    return
+        except Exception:
+            # The settle gives the project when the attach ends.
+            log.exception("%s: find the new session", self._harness)
+
+    def stop(self) -> str | None:
+        """Stop the search. Return the session that got the project, else
+        None."""
+        self._done.set()
+        self._thread.join()
+        return self.session
+
+
 @dataclass
 class Actions:
     """The actions of the rows. Each action runs in the normal terminal, not
@@ -438,6 +486,8 @@ class Actions:
     remotes: Callable[[], Mapping[str, Remote]] = dict
     # The harnesses that `attach --new` can start on this host.
     harnesses: Sequence[str] = (registry.DEFAULT,)
+    # The seconds between two calls of `NewStart.find_session`.
+    find_interval: float = 2.0
 
     def tell(self, text: str) -> None:
         """Write a line. Text from the server can hold escape sequences."""
@@ -797,7 +847,8 @@ class Actions:
             # harness that makes no session before the first message gets the
             # project of the process: the hook of the first session, or the
             # settle, gives it to the session. With no process either, the
-            # project goes to the session of the settle (`_give_project`).
+            # project goes to the session that `find_session` finds during
+            # the attach, else to the session of the settle.
             if started.session is not None:
                 projects.save_project(
                     self.ctx.state, harness, started.session, project, "user", None
@@ -810,20 +861,32 @@ class Actions:
                     process_start(started.pid),
                     project,
                 )
+        watch: _FindSession | None = None
+        find = started.find_session
+        if project is not None and started.session is None and started.pid is None:
+            watch = _FindSession(self, harness, project, find) if find else None
         command = driver.attach_argv(None, started.live)
+        # The log records of the search must not go over the screen of the
+        # harness. The log file gets them.
+        quiet = nullcontext() if watch is None else _stderr_level(logging.CRITICAL + 1)
         try:
-            code = self.run(command.argv, workspace)
+            with quiet:
+                code = self.run(command.argv, workspace)
         except KeyboardInterrupt:
+            if watch is not None:
+                watch.stop()
             driver.settle(started.live, started.session, True)
             raise
+        given = watch.stop() if watch is not None else None
         settled = driver.settle(started.live, started.session, True)
         if (
             project is not None
             and started.session is None
             and started.pid is None
+            and given is None
             and settled.session is not None
         ):
-            self._give_project(harness, settled.session, project)
+            self.give_project(harness, settled.session, project, self.ctx.state)
         if code != 0:
             note = f"; {words.ended_note}" if settled.stopped else ""
             return f"{command.label} exited with status {code}{note}", None
@@ -832,11 +895,10 @@ class Actions:
             return None, None
         return None, settled.session
 
-    def _give_project(self, harness: str, sid: str, project: str) -> None:
+    def give_project(self, harness: str, sid: str, project: str, state: State) -> None:
         """Give the new session `sid` the project that the user selected.
         The sync of its first message can be done already, so send the
-        project now."""
-        state = self.ctx.state
+        project now. `state` is the state of this thread."""
         projects.save_project(state, harness, sid, project, "user", None)
         try:
             projects.send_project(self.ctx.api, state, harness, sid)

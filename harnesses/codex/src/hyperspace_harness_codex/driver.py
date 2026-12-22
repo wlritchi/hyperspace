@@ -554,10 +554,15 @@ class CodexDriver:
         except OSError as exc:
             return NewStart(reason=str(exc))
         handle = NEW_PREFIX + uuid.uuid4().hex[:8]
-        self._news[handle] = _New(workspace, self.wall(), frozenset(self._threads()))
-        return NewStart(Live(None, True, handle), handle=handle)
+        new = _New(workspace, self.wall(), frozenset(self._threads()))
+        self._news[handle] = new
+        return NewStart(
+            Live(None, True, handle),
+            handle=handle,
+            find_session=lambda state: self._new_thread(new, state),
+        )
 
-    def _new_thread(self, new: _New) -> str | None:
+    def _new_thread(self, new: _New, state: State) -> str | None:
         """The first thread with a rollout that the TUI of `new` made: a
         thread of the workspace that is not a subagent, and that is not a
         launch, from after the start."""
@@ -571,7 +576,7 @@ class CodexDriver:
                 continue
             if rollout.parent(meta) is not None:
                 continue
-            links = self.ctx.state.session(NAME, tid).metadata.get("links") or {}
+            links = state.session(NAME, tid).metadata.get("links") or {}
             if links.get("launch"):
                 continue
             found.append((made if made is not None else 0.0, tid))
@@ -587,7 +592,7 @@ class CodexDriver:
         started = self._news.pop(live.handle or "", None) if new else None
         if started is None:
             return Settled(session_id)
-        sid = self._new_thread(started)
+        sid = self._new_thread(started, self.ctx.state)
         if sid is None:
             return Settled(stopped=True)
         return Settled(sid)
