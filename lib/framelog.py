@@ -10,7 +10,9 @@ it needs.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import BinaryIO
 
 import zstandard
 
@@ -73,13 +75,28 @@ class FrameLog:
             sync_dir(self.path.parent.parent)
         return offset, len(frame)
 
-    def read_frame(self, offset: int, length: int, max_size: int) -> bytes:
-        with open(self.path, "rb") as f:
-            f.seek(offset)
-            frame = f.read(length)
+    def _read_frame_from(
+        self, f: BinaryIO, offset: int, length: int, max_size: int
+    ) -> bytes:
+        f.seek(offset)
+        frame = f.read(length)
         if len(frame) != length:
             raise OSError(f"short read in {self.path}")
         return decompress(frame, max_size)
+
+    def read_frame(self, offset: int, length: int, max_size: int) -> bytes:
+        with open(self.path, "rb") as f:
+            return self._read_frame_from(f, offset, length, max_size)
+
+    def read_frames(
+        self, spans: Sequence[tuple[int, int]], max_size: int
+    ) -> Iterator[bytes]:
+        """Decompress each `(offset, length)` frame using one open file."""
+        if not spans:
+            return
+        with open(self.path, "rb") as f:
+            for offset, length in spans:
+                yield self._read_frame_from(f, offset, length, max_size)
 
     def truncate(self, length: int) -> bool:
         """Cut the file to `length` bytes. Return True if it was longer.

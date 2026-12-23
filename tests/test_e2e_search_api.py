@@ -360,6 +360,7 @@ def test_search_order_and_access(env: Env) -> None:
     # The agent reads only its own session.
     assert ids(search(env, "lease", who="agent")) == [(OTHER, "title")]
     # Each session with a snippet gets an audit row.
+    env.store.flush_audit()
     rows = env.store._db.execute(
         "SELECT session_id, what FROM read_audit WHERE what = 'search'"
     ).fetchall()
@@ -578,6 +579,7 @@ def test_passage_read_range(env: Env) -> None:
     assert r.status_code == 400
     assert r.json()["error"] == "bad_range"
     # Each read gets an audit row; the refused read gets none.
+    env.store.flush_audit()
     rows = env.store._db.execute(
         "SELECT session_id, what FROM read_audit WHERE what LIKE 'text:%'"
     ).fetchall()

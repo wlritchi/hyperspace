@@ -849,6 +849,7 @@ def test_blob_growth_promotes_without_losing_history(
     side.write_bytes(big)
     sync(ctx, t)
     # A sync with cursors does not read the manifest for its blobs.
+    server.store.flush_audit()
     reads = server.store._db.execute(
         "SELECT COUNT(*) FROM read_audit WHERE what = 'manifest'"
     ).fetchone()[0]

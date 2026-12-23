@@ -342,12 +342,13 @@ Access and audit:
   a generation that does not exist.
 - The server writes one read audit row, `what = "text:<gen>"`, as it writes
   `log:<gen>` for a log read.
-- The server reads the passages while it holds the index transaction that
-  finds the generation and its parents and writes the audit row. A purge
-  deletes the generation from the index before it deletes the search rows, and
-  it waits for that transaction. Thus the answer never has a passage of a
-  purged generation. Generation ids are unique, so the rows that a stopped
-  purge left (see "Purges") belong to no generation that the server can find.
+- The server checks access and finds the generation and its parents in one
+  read snapshot of the index, then reads the passages from the search data and
+  queues the audit row (see "Audit" in the main spec). A purge deletes the
+  generation from the index before it deletes the search rows. A read that
+  starts after the purge commits does not find the generation in the index.
+  Generation ids are unique, so the rows that a stopped purge left (see
+  "Purges") belong to no generation that the server can find.
 
 ### Search
 
@@ -386,8 +387,8 @@ A snippet of a text match is a window of the passage around the first match
 U+0002 and U+0003. A snippet of a semantic match is the start of the chunk.
 The client removes the two characters or shows the match in bold.
 
-The server writes one read audit row (`what = "search"`) for each session of
-the results that has snippets, in one transaction for the request.
+The server queues one read audit row (`what = "search"`) for each session of
+the results that has snippets (see "Audit" in the main spec).
 
 ### Session list filter
 

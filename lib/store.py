@@ -23,6 +23,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -711,6 +712,10 @@ WRITE_CACHE_BYTES = 128 * 1024**2
 # caches of the pool use at most READ_CONNECTIONS * READ_CACHE_BYTES.
 READ_CONNECTIONS = 8
 READ_CACHE_BYTES = 16 * 1024**2
+# The defaults for the background queue of read audit rows.
+AUDIT_FLUSH_SECONDS = 1.0
+AUDIT_BATCH_SIZE = 500
+AUDIT_MAX_QUEUED = 10_000
 # The admin scripts open the same index while the server runs, so a
 # connection waits for their locks.
 _BUSY_TIMEOUT_MS = 10000
@@ -1006,6 +1011,157 @@ class _ReadPool:
             db.close()
 
 
+@dataclass(frozen=True)
+class _AuditEntry:
+    """One row to insert into `read_audit`."""
+
+    ts: str
+    account: str
+    host: str
+    session: int
+    harness: str
+    session_id: str
+    what: str
+
+
+class _AuditQueue:
+    """Bounded queue that writes read audit rows in background batches.
+
+    Audited reads put their rows here after they release their read
+    connection, so they do not wait for the writer connection or an fsync.
+    A daemon thread starts on the first row and commits batches at most
+    `flush_seconds` after the oldest queued row, or at once when the queue
+    reaches `batch_size`. When the queue reaches `max_queued`, callers wait
+    for space so that the queue stays bounded and drops no rows.
+
+    Lock order: `_flush_lock`, then the store writer lock, then `_cond`.
+    """
+
+    def __init__(
+        self,
+        write_batch: Callable[[Sequence[_AuditEntry]], None],
+        flush_seconds: float = AUDIT_FLUSH_SECONDS,
+        batch_size: int = AUDIT_BATCH_SIZE,
+        max_queued: int = AUDIT_MAX_QUEUED,
+    ) -> None:
+        if flush_seconds < 0:
+            raise ValueError("audit_flush_seconds must not be negative")
+        if batch_size < 1:
+            raise ValueError("audit_batch_size must be at least 1")
+        if max_queued < 1:
+            raise ValueError("audit_max_queued must be at least 1")
+        self._write_batch = write_batch
+        self._flush_seconds = flush_seconds
+        self._batch_size = batch_size
+        self._max_queued = max_queued
+        self._cond = threading.Condition()
+        self._flush_lock = threading.Lock()
+        self._pending: deque[_AuditEntry] = deque()
+        self._enqueued = 0
+        self._flushed = 0
+        self._deadline: float | None = None
+        self._started = False
+        self._closed = False
+        self._thread: threading.Thread | None = None
+
+    def enqueue(self, entries: Sequence[_AuditEntry]) -> None:
+        if not entries:
+            return
+        with self._cond:
+            while (
+                not self._closed
+                and (self._enqueued - self._flushed) >= self._max_queued
+            ):
+                self._cond.notify_all()
+                self._cond.wait()
+            if self._closed:
+                raise sqlite3.ProgrammingError("the store is closed")
+            if not self._started:
+                self._started = True
+                self._thread = threading.Thread(
+                    target=self._run,
+                    name="hyperspace-audit-flusher",
+                    daemon=True,
+                )
+                self._thread.start()
+            if not self._pending:
+                self._deadline = time.monotonic() + self._flush_seconds
+            self._pending.extend(entries)
+            self._enqueued += len(entries)
+            self._cond.notify_all()
+
+    def _drain_batch(self) -> int:
+        with self._flush_lock:
+            with self._cond:
+                if not self._pending:
+                    return 0
+                count = min(len(self._pending), self._batch_size)
+                batch = [self._pending.popleft() for _ in range(count)]
+                self._deadline = (
+                    time.monotonic() + self._flush_seconds if self._pending else None
+                )
+            try:
+                self._write_batch(batch)
+            except BaseException:
+                with self._cond:
+                    self._pending.extendleft(reversed(batch))
+                    self._deadline = time.monotonic() + self._flush_seconds
+                    self._cond.notify_all()
+                raise
+            with self._cond:
+                self._flushed += len(batch)
+                self._cond.notify_all()
+            return len(batch)
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending:
+                    if self._closed:
+                        return
+                    self._cond.wait()
+                if (
+                    not self._closed
+                    and len(self._pending) < self._batch_size
+                    and self._deadline is not None
+                ):
+                    wait = self._deadline - time.monotonic()
+                    if wait > 0:
+                        self._cond.wait(timeout=wait)
+                        continue
+            try:
+                self._drain_batch()
+            except Exception:
+                log.exception("the read audit flush failed")
+                with self._cond:
+                    if self._closed:
+                        return
+                    self._cond.wait(timeout=max(self._flush_seconds, 0.1))
+
+    def flush(self) -> None:
+        """Commit every row that was queued before this call."""
+        with self._cond:
+            target = self._enqueued
+        while True:
+            with self._cond:
+                if self._flushed >= target:
+                    return
+            self._drain_batch()
+
+    def close(self) -> None:
+        """Stop the background thread and commit all queued rows."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+            thread = self._thread
+        if thread is not None:
+            thread.join()
+        try:
+            self.flush()
+        except sqlite3.Error:
+            log.exception("the final read audit flush failed")
+
+
 class Store:
     def __init__(
         self,
@@ -1014,6 +1170,9 @@ class Store:
         read_connections: int = READ_CONNECTIONS,
         read_cache_bytes: int = READ_CACHE_BYTES,
         on_writer_hold: Callable[[float], None] | None = None,
+        audit_flush_seconds: float = AUDIT_FLUSH_SECONDS,
+        audit_batch_size: int = AUDIT_BATCH_SIZE,
+        audit_max_queued: int = AUDIT_MAX_QUEUED,
     ) -> None:
         """`on_writer_hold` gets the time in seconds that each write
         transaction held the writer connection, with its commit."""
@@ -1040,6 +1199,12 @@ class Store:
         self._migrate()
         self._repair_copies()
         self._readers = _ReadPool(path, read_connections, read_cache_bytes)
+        self._audit = _AuditQueue(
+            self._write_audit_batch,
+            flush_seconds=audit_flush_seconds,
+            batch_size=audit_batch_size,
+            max_queued=audit_max_queued,
+        )
         # Opened on first use (see `search_index`).
         self._search: SearchIndex | None = None
         self._search_lock = threading.Lock()
@@ -1056,13 +1221,19 @@ class Store:
         db: sqlite3.Connection | None = getattr(self._local, "db", None)
         return self._writer if db is None else db
 
+    def flush_audit(self) -> None:
+        """Commit every read audit row that was queued before this call."""
+        self._audit.flush()
+
     def checkpoint(self) -> bool:
-        """Empty the WAL files of the index, and of the search data if it is
-        open. Return True if all of them are empty.
+        """Flush queued read audit rows and empty the WAL files of the index,
+        and of the search data if it is open. Return True if all of them are
+        empty.
 
         The first open of a database reads its WAL frames. On network storage
         with a cold page cache, a checkpoint at shutdown makes the next start
         faster."""
+        self._audit.flush()
         with self._lock:
             row = self._writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
         done = row[0] == 0
@@ -1071,6 +1242,7 @@ class Store:
         return done
 
     def close(self) -> None:
+        self._audit.close()
         self._readers.close()
         self._writer.close()
 
@@ -1366,10 +1538,11 @@ class Store:
     ) -> T:
         """Authorize and use an existing session without a purge/recreate gap.
 
-        This runs in a write transaction. Use it for a write, and for a read
-        that writes an audit row. The database write lock also excludes admin
-        processes. The process RLock alone cannot protect the identity of a
-        session row.
+        This runs in a write transaction. Use it for writes on an existing
+        session. Audited reads use `read_authorized`, which runs on a read
+        connection and queues audit rows for background commit. The database
+        write lock also excludes admin processes. The process RLock alone
+        cannot protect the identity of a session row.
         """
         with self._tx():
             session = self._require_session(key)
@@ -1391,18 +1564,42 @@ class Store:
         host: str,
         scope: ReadScope,
         operation: Callable[[], T],
+        audit: str | None = None,
     ) -> T:
         """Authorize and read an existing session in one read transaction.
 
         `operation` must not write. The authorization and the read see the
         same snapshot, so a purge and a new session with the same key cannot
         come between them.
+
+        With `audit`, record a read audit row on success. Outside a write
+        transaction, the row is queued for background commit after the read
+        connection is released, so the read does not wait for the writer
+        connection.
         """
+        in_writer = getattr(self._local, "db", None) is self._writer
+        entry: _AuditEntry | None = None
         with self._read():
             session = self._require_session(key)
             if not self._can_read_row(session, host, scope):
                 raise NotFound("session")
-            return operation()
+            result = operation()
+            if audit is not None:
+                entry = _AuditEntry(
+                    ts=self.now(),
+                    account=key.account,
+                    host=host,
+                    session=int(session["id"]),
+                    harness=key.harness,
+                    session_id=key.session_id,
+                    what=audit,
+                )
+                if in_writer:
+                    self._insert_audit_entries([entry])
+                    entry = None
+        if entry is not None:
+            self._audit.enqueue([entry])
+        return result
 
     def snapshot[T](self, operation: Callable[[], T]) -> T:
         """Keep filtered collection reads in one cross-process snapshot.
@@ -1663,20 +1860,34 @@ class Store:
             start = gen.fork_offset
             if start >= end:
                 return
+        # Segments are non-overlapping and ordered by offset. Find the last
+        # segment that starts at or before `start` so SQLite bounds the
+        # primary-key scan on `(generation, offset)` from below and above.
+        first = self._db.execute(
+            "SELECT offset FROM segments WHERE generation = ? AND offset <= ? "
+            "ORDER BY offset DESC LIMIT 1",
+            (gen.id, start),
+        ).fetchone()
+        lower = int(first["offset"]) if first is not None else start
         rows = self._db.execute(
             """
             SELECT offset, length, frame_offset, frame_length FROM segments
-            WHERE generation = ? AND offset < ? AND offset + length > ?
+            WHERE generation = ? AND offset >= ? AND offset < ? AND offset + length > ?
             ORDER BY offset
             """,
-            (gen.id, end, start),
+            (gen.id, lower, end, start),
         ).fetchall()
+        if not rows:
+            return
         log = self._framelog(gen.id)
-        for row in rows:
-            data = log.read_frame(row["frame_offset"], row["frame_length"], MAX_BODY)
-            lo = max(start, row["offset"]) - row["offset"]
-            hi = min(end, row["offset"] + row["length"]) - row["offset"]
-            yield data[lo:hi]
+        spans = [(row["frame_offset"], row["frame_length"]) for row in rows]
+        try:
+            for row, data in zip(rows, log.read_frames(spans, MAX_BODY), strict=True):
+                lo = max(start, row["offset"]) - row["offset"]
+                hi = min(end, row["offset"] + row["length"]) - row["offset"]
+                yield data[lo:hi]
+        except FileNotFoundError:
+            raise NotFound("generation") from None
 
     # --- Blobs ----------------------------------------------------------
 
@@ -1729,7 +1940,10 @@ class Store:
             ).fetchone()
         if row is None:
             raise NotFound("version")
-        return self.objects.get(row["sha256"], 1 << 31)
+        try:
+            return self.objects.get(row["sha256"], 1 << 31)
+        except FileNotFoundError:
+            raise NotFound("version") from None
 
     @staticmethod
     def _blob_version(row: sqlite3.Row) -> BlobVersion:
@@ -3522,31 +3736,81 @@ class Store:
         ).fetchone()
         return bool(row[0])
 
+    def _insert_audit_entries(self, entries: Sequence[_AuditEntry]) -> None:
+        self._db.executemany(
+            "INSERT INTO read_audit "
+            "(ts, account, host, session, harness, session_id, what) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    e.ts,
+                    e.account,
+                    e.host,
+                    e.session,
+                    e.harness,
+                    e.session_id,
+                    e.what,
+                )
+                for e in entries
+            ],
+        )
+
+    def _write_audit_batch(self, entries: Sequence[_AuditEntry]) -> None:
+        with self._tx():
+            self._insert_audit_entries(entries)
+
     def audit_read(self, key: SessionKey, host: str, what: str) -> None:
         with self._tx():
             session = self._session_row(key)
             if session is None:
                 return
-            self._db.execute(
-                "INSERT INTO read_audit "
-                "(ts, account, host, session, harness, session_id, what) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    self.now(),
-                    key.account,
-                    host,
-                    session["id"],
-                    key.harness,
-                    key.session_id,
-                    what,
-                ),
+            self._insert_audit_entries(
+                [
+                    _AuditEntry(
+                        ts=self.now(),
+                        account=key.account,
+                        host=host,
+                        session=int(session["id"]),
+                        harness=key.harness,
+                        session_id=key.session_id,
+                        what=what,
+                    )
+                ]
             )
 
     def audit_reads(self, keys: Sequence[SessionKey], host: str, what: str) -> None:
-        """`audit_read` for each session of `keys`, in one transaction."""
-        with self._tx():
+        """Queue a read audit row for each session of `keys`.
+
+        Outside a write transaction, this looks up the sessions on a read
+        connection and queues the rows for background commit, so the caller
+        does not wait for the writer connection.
+        """
+        if not keys:
+            return
+        in_writer = getattr(self._local, "db", None) is self._writer
+        entries: list[_AuditEntry] = []
+        with self._read():
+            now = self.now()
             for key in keys:
-                self.audit_read(key, host, what)
+                session = self._session_row(key)
+                if session is None:
+                    continue
+                entries.append(
+                    _AuditEntry(
+                        ts=now,
+                        account=key.account,
+                        host=host,
+                        session=int(session["id"]),
+                        harness=key.harness,
+                        session_id=key.session_id,
+                        what=what,
+                    )
+                )
+            if in_writer and entries:
+                self._insert_audit_entries(entries)
+                return
+        if entries:
+            self._audit.enqueue(entries)
 
     # --- Search -----------------------------------------------------------
 
@@ -3571,10 +3835,9 @@ class Store:
         passages of the prefix that it inherits from its parents (see
         "Passage read" in the transcript search spec).
 
-        Use it in `existing_authorized`: a purge deletes the generations from
-        the index before it deletes their search rows, so a purge cannot
-        commit while this transaction finds the generations and reads the
-        passages."""
+        Use it in `read_authorized`: authorization and generation lookup see
+        one snapshot of the index, and generation ids are unique, so rows
+        that a stopped purge left belong to no generation that the index has."""
         gen = self._gen_in_session(key, generation)
         if end is None or end > gen.length:
             end = gen.length

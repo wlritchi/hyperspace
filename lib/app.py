@@ -948,7 +948,7 @@ def create_app(
     async def get_manifest(request: Request, principal: Principal) -> Response:
         key = session_key(request, principal)
         manifest = await run_in_threadpool(
-            store.existing_authorized,
+            store.read_authorized,
             key,
             principal.host,
             principal.read,
@@ -1208,7 +1208,7 @@ def create_app(
         if end is None or end - start > settings.max_body:
             end = start + settings.max_body
         data = await run_in_threadpool(
-            store.existing_authorized,
+            store.read_authorized,
             key,
             principal.host,
             principal.read,
@@ -1253,7 +1253,7 @@ def create_app(
             raise ApiError("bad_request", "limit must be at least 1")
         limit = min(limit, MAX_PASSAGE_READ)
         body = await run_in_threadpool(
-            store.existing_authorized,
+            store.read_authorized,
             key,
             principal.host,
             principal.read,
@@ -1354,7 +1354,7 @@ def create_app(
         path = validate_file_path(blob_path(request))
         version = int_param(request, "version", None)
         data = await run_in_threadpool(
-            store.existing_authorized,
+            store.read_authorized,
             key,
             principal.host,
             principal.read,
@@ -1606,9 +1606,9 @@ def create_app(
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
-            # The server handles no more requests here. Empty the WAL files,
-            # so that the next start does not read them (see
-            # `Store.checkpoint`).
+            # The server handles no more requests here. Flush queued read audit
+            # rows and empty the WAL files, so that the next start does not
+            # read them (see `Store.checkpoint`).
             await run_in_threadpool(checkpoint)
 
     return Starlette(

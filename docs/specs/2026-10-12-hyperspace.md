@@ -880,9 +880,10 @@ the [transcript search spec](2026-12-21-transcript-search.md)), the embed
 worker, and the index warmer.
 
 The first open of a SQLite database after a stop reads its WAL frames back.
-Thus, at a graceful stop, after the last request, the server does a
-`wal_checkpoint(TRUNCATE)` of the index and of the search data. After a crash,
-the next start reads the WAL frames back, as SQLite requires.
+Thus, at a graceful stop, after the last request, the server flushes all
+queued read audit rows and does a `wal_checkpoint(TRUNCATE)` of the index and
+of the search data. After a crash, the next start reads the WAL frames back,
+as SQLite requires.
 
 ### HTTP API (v1)
 
@@ -1103,18 +1104,22 @@ credentials that authenticated from that address in the last day. The limits
 are in memory and reset when the server restarts.
 
 The server writes the index through one connection, behind one lock, with a
-page cache of 128 MiB. Requests that only read the index (lists, session
-state) use a pool of read connections, with no lock: in WAL mode, a read
-transaction sees the last committed snapshot, and a write does not wait for
-it. A read that writes an audit row (manifest, log and blob content) uses the
-writer connection, so that the read and its audit row are in one transaction.
-`HYPERSPACE_READ_CONNECTIONS` is the size of the pool; a read waits when all
-read connections are in use. Each read connection has a page cache of
-`HYPERSPACE_READ_CACHE_BYTES`. Thus the page caches use at most 128 MiB plus
-the product of the two settings (256 MiB with the defaults). SQLite empties
-the cache of a read connection at the start of a transaction if another
-connection wrote after its last transaction. Thus a read cache helps mostly in
-one request, and the writer's cache stays useful for longer.
+page cache of 128 MiB. Read requests (lists, session state, manifest, log,
+passage and blob content) use a pool of read connections, with no lock: in WAL
+mode, a read transaction sees the last committed snapshot, and a write does
+not wait for it. An audited read checks access and reads in one read snapshot,
+then puts its audit row in a bounded queue in memory. A background thread
+writes queued audit rows to the index in batches (every second, or when a
+batch is full), so slow storage writes do not block reads. If a concurrent
+purge removes a log file or a blob object before the reader opens it, the read
+answers `404` and queues no audit row. `HYPERSPACE_READ_CONNECTIONS` is the
+size of the pool; a read waits when all read connections are in use. Each read
+connection has a page cache of `HYPERSPACE_READ_CACHE_BYTES`. Thus the page
+caches use at most 128 MiB plus the product of the two settings (256 MiB with
+the defaults). SQLite empties the cache of a read connection at the start of a
+transaction if another connection wrote after its last transaction. Thus a
+read cache helps mostly in one request, and the writer's cache stays useful
+for longer.
 
 Because the server writes many times each minute, a read request reads most of
 its pages through the kernel page cache, not from its own cache. When the
@@ -1249,9 +1254,15 @@ server is on the open internet from the first release.
 - **Small attack surface.** The server never parses transcript content. It has
   no browser UI, no CORS, and no admin API.
 - **Audit.** The server records each read of session content (account, host,
-  session, time) in the index. `scripts/stats.py` can show it. Each audit row
-  keeps the session key (account, harness, session id), not only the index row
-  id, because a purge frees that row id for a new session. A row from before
+  session, time) in the index. `scripts/stats.py` can show it. To keep reads
+  fast when storage is slow, the server queues each audit row in memory (up to
+  10,000 rows; a full queue makes new audited reads wait for space, so rows
+  are not dropped) and commits them in background batches (about every second,
+  and at a graceful stop before the shutdown checkpoint). Thus
+  `scripts/stats.py` can lag by a second, and an abrupt crash or power loss
+  can lose the audit rows that were not committed yet. Each audit row keeps
+  the session key (account, harness, session id), not only the index row id,
+  because a purge frees that row id for a new session. A row from before
   schema version 2 gets the key of the session that has its row id only if
   that session was created before the read, or at the same time with no
   session purge at that time. Otherwise the key stays unknown, and

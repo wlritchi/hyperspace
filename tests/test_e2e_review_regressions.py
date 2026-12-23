@@ -625,21 +625,20 @@ def test_existing_mutations_reauthorize_after_delayed_body(hosts, endpoint, body
 
 
 @pytest.mark.parametrize(
-    "suffix,method",
+    "suffix",
     [
-        ("", "existing_authorized"),
-        ("/state", "read_authorized"),
-        ("/blobs/tool-results/private", "existing_authorized"),
-        ("/generations/g_removed", "existing_authorized"),
+        "",
+        "/state",
+        "/blobs/tool-results/private",
+        "/generations/g_removed",
+        "/generations/g_removed/text",
     ],
 )
-def test_existing_reads_reauthorize_at_transaction_entry(
-    hosts, monkeypatch, suffix, method
-):
+def test_existing_reads_reauthorize_at_transaction_entry(hosts, monkeypatch, suffix):
     server, _, _, _, b, t = hosts
     admin = Store(server.store.data_dir)
     key = SessionKey("default", H, t.stem)
-    original = getattr(server.store, method)
+    original = server.store.read_authorized
 
     def interleave(*args, **kwargs):
         admin.purge_session(key, "test replacement")
@@ -652,14 +651,15 @@ def test_existing_reads_reauthorize_at_transaction_entry(
         )
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(server.store, method, interleave)
+    monkeypatch.setattr(server.store, "read_authorized", interleave)
     try:
         response = b.api._client.get(f"/sessions/{H}/{t.stem}" + suffix)
         assert response.status_code == 404
         assert response.json() == {"error": "not_found", "detail": "session"}
+        server.store.flush_audit()
         assert (
             admin._db.execute(
-                "SELECT COUNT(*) FROM read_audit WHERE what = 'manifest' AND host = 'agent-1'"
+                "SELECT COUNT(*) FROM read_audit WHERE host = 'agent-1'"
             ).fetchone()[0]
             == 0
         )
