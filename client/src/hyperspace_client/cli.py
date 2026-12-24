@@ -81,6 +81,7 @@ from hyperspace_protocol import (
     CAP_SEARCH,
     CAP_SESSION_ORIGIN,
     CAP_SESSION_STATUS,
+    MAX_LAUNCH_PROMPT,
     ROOT,
     SNIPPET_END,
     SNIPPET_START,
@@ -1956,19 +1957,41 @@ def _print_launch(item: Launch, as_json: bool) -> None:
             print(f"{field + ':':<9} {printable(str(record[field]))}")
 
 
+def _read_brief(path: Path) -> str:
+    """Read the file on the caller's host, also for a remote launch."""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            # Only final line breaks can follow a prompt at the limit.
+            prompt = stream.read(MAX_LAUNCH_PROMPT).rstrip("\r\n")
+            extra = any(
+                chunk.strip("\r\n") for chunk in iter(lambda: stream.read(8192), "")
+            )
+    except UnicodeDecodeError:
+        raise Exit(1, f"{path} is not a UTF-8 file") from None
+    except OSError as exc:
+        raise Exit(1, f"cannot read brief file {path}: {exc.strerror}") from None
+    if extra or len(prompt.encode()) > MAX_LAUNCH_PROMPT or "\x00" in prompt:
+        raise Exit(1, f"prompt must be at most {MAX_LAUNCH_PROMPT} bytes, with no NUL")
+    return prompt
+
+
 def _launch_prompt(args: argparse.Namespace) -> str:
-    """The first message of a launch: the positional argument, or stdin
-    with `--stdin`."""
-    if args.stdin:
+    """The first message of a launch."""
+    if args.brief_file is not None:
+        if args.prompt is not None or args.stdin:
+            raise Exit(1, "give only one of a prompt, --stdin or --brief-file")
+        prompt = _read_brief(args.brief_file)
+    elif args.stdin:
         if args.prompt is not None:
             raise Exit(1, "give a prompt or --stdin, not both")
         prompt = sys.stdin.read().rstrip("\r\n")
-        if not prompt.strip():
-            raise Exit(1, "a prompt is required")
-        return prompt
-    if args.prompt is None:
+    elif args.prompt is not None:
+        return str(args.prompt)
+    else:
         raise Exit(1, "a prompt is required")
-    return str(args.prompt)
+    if not prompt.strip():
+        raise Exit(1, "a prompt is required")
+    return prompt
 
 
 def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
@@ -1988,30 +2011,26 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
                 "--trust needs a launch on this host: the trust must be on the "
                 "target host",
             )
-        if here and not args.show and not args.cancel:
-            _check_trust(args, cfg)
-        if (
-            not args.show
-            and not args.cancel
-            and here
-            and "launch" not in ctx.api.whoami().get("scopes", [])
-        ):
-            return _direct_launch(args, cfg, ctx)
-        ctx.api.require_capability(CAP_LAUNCH)
-        if args.show and args.cancel:
-            raise Exit(1, "--show cannot have --cancel")
-        if args.show:
-            if args.prompt is not None or args.stdin:
-                raise Exit(1, "--show cannot have a prompt")
-            shown = ctx.api.get_launch(harness, args.show)
-            _print_launch(shown, args.json)
-            return 0
-        if args.cancel:
-            if args.prompt is not None or args.stdin:
-                raise Exit(1, "--cancel cannot have a prompt")
+        if args.show or args.cancel:
+            if args.show and args.cancel:
+                raise Exit(1, "--show cannot have --cancel")
+            if args.prompt is not None or args.stdin or args.brief_file is not None:
+                option = "--show" if args.show else "--cancel"
+                raise Exit(1, f"{option} cannot have a prompt")
+            ctx.api.require_capability(CAP_LAUNCH)
+            if args.show:
+                shown = ctx.api.get_launch(harness, args.show)
+                _print_launch(shown, args.json)
+                return 0
             item = ctx.api.cancel_launch(harness, args.cancel)
         else:
+            # Check the input before --trust can change the workspace settings.
             prompt = _launch_prompt(args)
+            if here:
+                _check_trust(args, cfg)
+                if "launch" not in ctx.api.whoami().get("scopes", []):
+                    return _direct_launch(args, cfg, ctx, prompt)
+            ctx.api.require_capability(CAP_LAUNCH)
             body: LaunchRequest = {
                 "host": args.host or cfg.host,
                 "prompt": prompt,
@@ -2150,10 +2169,11 @@ def _local_limit(cfg: Config, config_dir: Path) -> tuple[int, str]:
     return cfg.launcher_max_sessions, "the client configuration"
 
 
-def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
+def _direct_launch(
+    args: argparse.Namespace, cfg: Config, ctx: Context, prompt: str
+) -> int:
     """Start the session in this process, with no launch record. See the
     direct launch spec."""
-    prompt = _launch_prompt(args)
     item: LaunchRequest = {"host": cfg.host, "prompt": prompt}
     for key in ("workspace", "model", "effort", "name"):
         value = getattr(args, key)
@@ -2565,6 +2585,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--stdin",
         action="store_true",
         help="read the prompt from stdin",
+    )
+    p.add_argument(
+        "--brief-file",
+        type=Path,
+        metavar="PATH",
+        help="read the prompt from a local UTF-8 file instead of a prompt argument or --stdin",
     )
     p.add_argument(
         "--host", help="the host to start the session on (default: this host)"

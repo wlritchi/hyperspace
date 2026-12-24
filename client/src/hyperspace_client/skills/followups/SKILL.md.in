@@ -90,6 +90,8 @@ skill hyperspace:projects). Select the project of the follow-up:
 
 ## How to start it
 
+{{note:launch_example}}
+
 ```
 hyperspace launch --wait --name '<short task name>' --workspace <repository root> --stdin <<'EOF'
 <brief>

@@ -4407,6 +4407,11 @@ def test_launch_cli_show(
         (["--show", "l_1", "hi"], "--show cannot have a prompt"),
         (["--show", "l_1", "--stdin"], "--show cannot have a prompt"),
         (["--cancel", "l_1", "--stdin"], "--cancel cannot have a prompt"),
+        (["--show", "l_1", "--brief-file", "missing"], "--show cannot have a prompt"),
+        (
+            ["--cancel", "l_1", "--brief-file", "missing"],
+            "--cancel cannot have a prompt",
+        ),
     ],
 )
 def test_launch_cli_show_errors(
@@ -4422,24 +4427,42 @@ def test_launch_cli_show_errors(
     assert message in captured.err and captured.out == ""
 
 
-def test_direct_launch_cli_stdin(
+@pytest.fixture(params=["--stdin", "--brief-file"])
+def brief_args(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[str]:
+    text = "  line one\n'quoted' and \"café\" $(echo hi)  \n\n"
+    if request.param == "--stdin":
+        monkeypatch.setattr("sys.stdin", io.StringIO(text))
+        return ["--stdin"]
+    path = tmp_path / "my brief.md"
+    path.write_text(text, encoding="utf-8", newline="\r\n")
+    return ["--brief-file", str(path)]
+
+
+def test_direct_launch_cli_prompt(
     server: Server,
     fake: FakeClaude,
+    brief_args: list[str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     calls = _direct_cli(server, fake, tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr("sys.stdin", io.StringIO("line one\n'quoted'\n"))
-    assert main(["launch", "--json", "--stdin"]) == 0
+    assert main(["launch", "--json", *brief_args]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["state"] == "started"
-    assert calls[0][0][-3:] == ["--bg", "--", "line one\n'quoted'"]
+    assert calls[0][0][-3:] == [
+        "--bg",
+        "--",
+        "  line one\n'quoted' and \"café\" $(echo hi)  ",
+    ]
 
 
-def test_server_launch_cli_stdin(
+def test_server_launch_cli_prompt(
     server: Server,
+    brief_args: list[str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -4461,14 +4484,13 @@ def test_server_launch_cli_stdin(
     )
     with server.api("agent") as api:
         api.register_host({})
-    monkeypatch.setattr("sys.stdin", io.StringIO('line one\n"quoted"\n'))
-    assert main(["launch", "--host", "agent-1", "--stdin"]) == 0
+    assert main(["launch", "--host", "agent-1", *brief_args]) == 0
     lid = capsys.readouterr().out.strip()
     with server.api("agent") as api:
         pending = api.pending_launches(HARNESS)
     matched = [item for item in pending if item["launch"] == lid]
     assert len(matched) == 1
-    assert matched[0]["prompt"] == 'line one\n"quoted"'
+    assert matched[0]["prompt"] == "  line one\n'quoted' and \"café\" $(echo hi)  "
 
 
 @pytest.mark.parametrize("named", [False, True])
@@ -4777,6 +4799,9 @@ def test_direct_launch_cli_in_an_untrusted_workspace(
     # The trust must be on the target host.
     assert main(["launch", "--trust", "--host", "laptop", "hi"]) == 1
     assert "--trust needs a launch on this host" in capsys.readouterr().err
+    assert main(["launch", "--trust", "--brief-file", "missing"]) == 1
+    assert "cannot read brief file" in capsys.readouterr().err
+    assert json.loads(config.read_text()) == {"numStartups": 1}
     assert main(["launch", "--trust", "--json", "hi"]) == 0
     captured = capsys.readouterr()
     assert f"Claude Code: trusts {work} (added)" in captured.err

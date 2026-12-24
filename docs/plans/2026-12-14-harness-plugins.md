@@ -256,9 +256,10 @@ memory note on Codex probes), after `uv tool install` of the client with
    `hyperspace@hyperspace` enabled, and `hooks/list` shows each Hyperspace
    hook as trusted. A second run reports that the version is installed. A
    change of a skill installs again and trusts the new hashes.
-2. A new thread: the `SessionStart` context has the brief, with the
-   `require_escalated` line. `hyperspace status` in the agent, with
-   escalation, finds the thread (current session, direct).
+2. In a new thread, the `SessionStart` brief tells the agent to try default
+   permissions first. With a `hyperspace` allow rule, the standalone command
+   `hyperspace status` finds the thread (current session, direct), also
+   outside a project. Check a follow-up with `launch --brief-file PATH` too.
 3. A prompt sets `working`, the end of the turn sets `ready` with the excerpt,
    and an interrupt (Esc) also sets `ready`.
 4. A notice (for example a `hyperspace launch` from a different session)

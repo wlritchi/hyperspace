@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -179,7 +180,11 @@ def test_the_hooks_give_the_brief_and_the_status(
     assert out["hookSpecificOutput"]["hookEventName"] == "SessionStart"
     assert f"Hyperspace tracks this session ({ROOT})" in context
     assert "do not use request_user_input" in context
-    assert 'sandbox_permissions: "require_escalated"' in context
+    assert "alone with default permissions first" in context
+    assert "allow rule can match even outside a project" in context
+    assert "Only if the sandbox" in context
+    assert 'retry with `sandbox_permissions: "require_escalated"`' in context
+    assert "--brief-file PATH" in context
     checkpoint = ["--quiet", "sync", "--checkpoint", "--transcript", str(path)]
     assert started[0][:5] == checkpoint
     assert hook(host, payload("UserPromptSubmit", path, prompt="go"), started) == ""
@@ -249,6 +254,41 @@ def test_harness_install(
     assert out.endswith("; trusted 12 hooks\n")
     installed = home / "plugins" / "cache" / "hyperspace" / "hyperspace"
     (version,) = os.listdir(installed)
-    skill = (installed / version / "skills" / "session-status" / "SKILL.md").read_text()
+    skills = installed / version / "skills"
+    skill = (skills / "session-status" / "SKILL.md").read_text()
     # The skills name the question tool of each registered harness.
     assert "request_user_input in codex" in skill
+    for skill_name in (
+        "session-status",
+        "projects",
+        "session-overview",
+        "followups",
+        "done",
+    ):
+        text = " ".join((skills / skill_name / "SKILL.md").read_text().split())
+        assert "alone with default permissions first" in text
+        assert "Only if the sandbox blocks" in text
+        assert (
+            'Codex permits escalation, retry with `sandbox_permissions: "require_escalated"`'
+            in text
+        )
+    followups = (skills / "followups" / "SKILL.md").read_text()
+    example = (
+        followups.split("## How to start it")[1]
+        .split("`hyperspace launch ", 1)[1]
+        .split("`", 1)[0]
+    )
+    assert shlex.split(example) == [
+        "--wait",
+        "--name",
+        "<short task name>",
+        "--workspace",
+        "<repository root>",
+        "--brief-file",
+        "<path to brief>",
+    ]
+    assert "other harnesses only" in followups
+    assert (
+        "hyperspace done --by-user --note '<note>'"
+        in (skills / "done" / "SKILL.md").read_text()
+    )

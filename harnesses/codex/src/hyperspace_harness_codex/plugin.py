@@ -37,22 +37,38 @@ SETTINGS = (
     Setting("plugin", "flag", True),
 )
 
-_SANDBOX_NOTE = (
-    "run `hyperspace` commands with `sandbox_permissions: "
-    '"require_escalated"`: the CLI needs the Hyperspace configuration, local '
-    "state, and network access, which the sandbox of Codex blocks."
+_SANDBOX = (
+    "In Codex, run each `hyperspace` command alone with default permissions first. "
+    "Start with `hyperspace` and omit `sandbox_permissions` so an existing "
+    "allow rule can match even outside a project. Avoid shell wrappers, "
+    "pipes, redirects, heredocs and command substitution. Only if the sandbox "
+    "blocks access to configuration, state or the network and Codex permits "
+    'escalation, retry with `sandbox_permissions: "require_escalated"`. '
+    "Respect Hyperspace permission errors."
 )
-_SANDBOX = _SANDBOX_NOTE[0].upper() + _SANDBOX_NOTE[1:]
+_LAUNCH = (
+    "In Codex, write the brief to a private temporary UTF-8 file in a "
+    "separate step. Run this command alone with default permissions. "
+    "Remove the file after the launch.\n\n"
+    "`hyperspace launch --wait --name '<short task name>' "
+    "--workspace '<repository root>' --brief-file '<path to brief>'`\n\n"
+    "If an older CLI lacks `--brief-file`, pass the brief as one shell-quoted "
+    "argument. The stdin example below is for other harnesses only."
+)
 
 # The words of the session brief and of the skills.
 VOCABULARY = Vocabulary(
     ask_tool=ASK_TOOL,
     skill_verb="read",
     local_events="this Codex thread (a background command or a subagent)",
-    brief_lines=(_SANDBOX,),
+    brief_lines=(
+        _SANDBOX,
+        "For `hyperspace launch`, write the brief separately and use `--brief-file PATH`.",
+    ),
     skill_notes={
-        "sandbox": f"In Codex, {_SANDBOX_NOTE}",
-        "launch_sandbox": f"In Codex, {_SANDBOX_NOTE}",
+        "sandbox": _SANDBOX,
+        "launch_sandbox": _SANDBOX,
+        "launch_example": _LAUNCH,
     },
 )
 

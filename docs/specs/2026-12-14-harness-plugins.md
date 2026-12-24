@@ -1029,9 +1029,14 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
 ### Integration and current session
 
 - `vocabulary`: `ask_tool` is `request_user_input`. The brief and the skills
-  tell the agent to run `hyperspace` commands with
-  `sandbox_permissions: "require_escalated"`, because the sandbox of Codex
-  blocks the configuration, the state and the network of the CLI.
+  tell the agent to run each `hyperspace` command alone with default
+  permissions first. An existing allow rule can then match. Outside a project,
+  Codex can refuse an explicit request for escalation before it checks the
+  rule. If the sandbox blocks access to the configuration, state or network
+  and Codex permits escalation, the agent can retry with
+  `sandbox_permissions: "require_escalated"`. For follow-ups, the agent writes
+  the brief separately and uses `launch --brief-file PATH`. A heredoc or stdin
+  redirect can prevent the rule from matching.
 - `current_session` reads `CODEX_THREAD_ID`. It is direct if
   `CODEX_TOOL_CALL_ID` is set (X-15).
 - `session_vars`: `CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CODEX_TOOL_CALL_ID`.

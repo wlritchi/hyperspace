@@ -21,6 +21,14 @@ def test_each_shared_skill_has_a_template() -> None:
     assert guidance.skills() == shared
 
 
+def test_builtin_followups_keep_the_stdin_example() -> None:
+    text = guidance.render_all(BUILTIN)["followups"]
+    assert "--stdin <<'EOF'" in text
+    assert "BypassSandbox: true" in text
+    assert "--brief-file" not in text
+    assert "sandbox_permissions" not in text
+
+
 @pytest.mark.parametrize("name", guidance.skills())
 def test_the_skills_of_the_plugin_are_the_templates_with_the_builtin_words(
     name: str,
