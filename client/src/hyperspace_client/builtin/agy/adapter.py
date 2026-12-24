@@ -24,6 +24,7 @@ from urllib.parse import unquote, urlparse
 
 from hyperspace_client.builtin.agy import db as agy_db
 from hyperspace_client.builtin.agy.db import RowLog
+from hyperspace_client.builtin.agy.trust import AgyTrust
 from hyperspace_client.harness_api import (
     Fork,
     LivenessUnknown,
@@ -456,23 +457,15 @@ class Agy:
         }
 
     def trusts(self, workspace: str) -> bool:
-        """True if `workspace` is in `trustedWorkspaces` of agy's settings.
-        agy 1.5.22 compares the exact path: a directory in a trusted
-        directory is not trusted. With `-i`, agy runs the first turn while
-        it shows the trust prompt (G-7), so a start with a prompt must check
-        first."""
-        try:
-            body = json.loads((self.data_dir / "settings.json").read_text())
-        except (OSError, ValueError):
-            return False
-        trusted = body.get("trustedWorkspaces") if isinstance(body, dict) else None
-        if not isinstance(trusted, list):
-            return False
-        want = os.path.realpath(workspace)
-        return any(
-            isinstance(t, str) and os.path.realpath(t) == want
-            for t in trusted  # pyright: ignore[reportUnknownVariableType]
-        )
+        """True if agy trusts `workspace` (see `AgyTrust`). With `-i`, agy
+        runs the first turn while it shows the trust prompt (G-7), so a
+        start with a prompt must check first."""
+        return AgyTrust(self.data_dir, self.agy).trusts(workspace)
+
+    def ensure_trust(self, workspace: str) -> bool:
+        """As `trusts`, but first add a linked worktree of a trusted main
+        checkout to the settings, because agy compares the exact path."""
+        return AgyTrust(self.data_dir, self.agy).ensure(workspace)
 
     def harness_version(self) -> str | None:
         """The output of `agy --version`, read once."""

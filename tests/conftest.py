@@ -20,8 +20,9 @@ for _p in (str(_LIB), str(_TESTS_DIR), str(_CODEX)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from _hs import MemoryCache, MemoryKeyring
+from _hs import MemoryCache, MemoryKeyring, trust_all
 from hyperspace_client import keycache
+from hyperspace_client.builtin.claude_code import trust as claude_trust_mod
 
 # For CLI subprocesses: a keyring that holds nothing.
 os.environ["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
@@ -85,6 +86,27 @@ def no_codex(
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
     monkeypatch.setenv("HYPERSPACE_CODEX_BIN", "hyperspace-test-no-codex")
+
+
+@pytest.fixture(autouse=True)
+def claude_trust(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Keep the tests away from the trust in the user's `~/.claude.json`.
+    With no `CLAUDE_CONFIG_DIR`, the trust part of Claude Code uses a file
+    that trusts each workspace, so that a launch in a test starts. A test of
+    the trust writes its own file. Return the path of the file."""
+    # Not in `tmp_path`: some tests list that directory.
+    path = tmp_path_factory.mktemp("claude-home") / ".claude.json"
+    trust_all(path)
+    original = claude_trust_mod.config_file
+
+    def config_file(env: dict[str, str] | None = None) -> Path:
+        values = os.environ if env is None else env
+        return original(env) if values.get("CLAUDE_CONFIG_DIR") else path
+
+    monkeypatch.setattr(claude_trust_mod, "config_file", config_file)
+    return path
 
 
 @pytest.fixture(autouse=True)

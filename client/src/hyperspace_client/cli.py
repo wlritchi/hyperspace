@@ -34,6 +34,7 @@ from hyperspace_client import (
     textsync,
 )
 from hyperspace_client import config as config_mod
+from hyperspace_client import trust as trust_mod
 from hyperspace_client.api import MAX_PAGE, Api, ApiError, NotFound, ProjectConflict
 from hyperspace_client.checkpoint import checkpoint
 from hyperspace_client.config import Config, ConfigError
@@ -50,6 +51,7 @@ from hyperspace_client.harness_api import (
     Restorer,
     Search,
     SyncSteps,
+    Trust,
     require,
 )
 from hyperspace_client.notices import after_sync, refresh_states
@@ -200,6 +202,14 @@ def _harness_context(cfg: Config, ctx: Context, harness: Harness) -> Context:
 
 def _driver(cfg: Config, harness: Harness) -> DriverPart:
     return require(harness, "driver", harness.driver)(_hctx(cfg, harness))
+
+
+def _trust_part(cfg: Config, harness: Harness) -> Trust | None:
+    return harness.trust(_hctx(cfg, harness)) if harness.trust is not None else None
+
+
+def _trust_parts(cfg: Config, only: str | None = None) -> list[trust_mod.Part]:
+    return trust_mod.parts(registry.harnesses(), lambda h: _hctx(cfg, h), only)
 
 
 def _sync_steps(cfg: Config, name: str) -> SyncSteps | None:
@@ -1969,10 +1979,21 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
     harness: str = args.harness or current_harness()
     args.harness = harness
     try:
+        here = (args.host or cfg.host) == cfg.host
+        if args.trust and (args.show or args.cancel):
+            raise Exit(1, "--trust cannot have --show or --cancel")
+        if args.trust and not here:
+            raise Exit(
+                1,
+                "--trust needs a launch on this host: the trust must be on the "
+                "target host",
+            )
+        if here and not args.show and not args.cancel:
+            _check_trust(args, cfg)
         if (
             not args.show
             and not args.cancel
-            and (args.host or cfg.host) == cfg.host
+            and here
             and "launch" not in ctx.api.whoami().get("scopes", [])
         ):
             return _direct_launch(args, cfg, ctx)
@@ -2033,7 +2054,9 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
                 driver.max_sessions = limit
                 capped = False
                 try:
-                    capped = drivers.Ticker(driver).launch_pending(lid)
+                    capped = drivers.Ticker(
+                        driver, trust=_trust_part(cfg, plugin)
+                    ).launch_pending(lid)
                 except Exception as exc:  # noqa: BLE001
                     log.error("launch %s: local pass: %s", lid, exc)
                 try:
@@ -2068,6 +2091,51 @@ def cmd_launch(args: argparse.Namespace, cfg: Config) -> int:
     finally:
         ctx.api.close()
         state.close()
+
+
+def _check_trust(args: argparse.Namespace, cfg: Config) -> None:
+    """Before a launch on this host: raise Exit if the harness of the launch
+    does not trust the workspace, and the command has no --trust. With
+    --trust, trust the workspace first. See "Launch" in the workspace trust
+    spec."""
+    workspace = args.workspace or str(Path.cwd().resolve())
+    if not (os.path.isabs(workspace) and os.path.isdir(workspace)):
+        # The checks of the launch give the reason.
+        return
+    plugin = registry.get(args.harness)
+    part = _trust_part(cfg, plugin)
+    if part is None or part.ensure(workspace):
+        return
+    found = _trust_parts(cfg)
+    if plugin.name not in {p.harness.name for p in found}:
+        found.append(trust_mod.Part(plugin, part))
+    if not args.trust:
+        names = [p.name for p in found]
+        raise Exit(
+            1, trust_mod.refusal(plugin.display_name, part.effects, workspace, names)
+        )
+    lines, ok = trust_mod.grant(found, workspace)
+    for line in lines:
+        print(line, file=sys.stderr)
+    if not ok:
+        raise Exit(1, "not started: the workspace could not be trusted")
+
+
+def cmd_trust(args: argparse.Namespace, cfg: Config) -> int:
+    """Trust a workspace in each installed harness, or check it. See
+    "`hyperspace trust`" in the workspace trust spec."""
+    workspace = str(Path(args.workspace or ".").resolve())
+    if not os.path.isdir(workspace):
+        raise Exit(1, f"{workspace} is not a directory")
+    found = _trust_parts(cfg, args.harness)
+    if not found:
+        if args.harness:
+            raise Exit(1, f"the plugin of harness {args.harness} has no trust part")
+        raise Exit(1, "no installed harness has a trust mechanism")
+    lines, ok = (trust_mod.check if args.check else trust_mod.grant)(found, workspace)
+    for line in lines:
+        print(line)
+    return 0 if ok else 1
 
 
 def _local_limit(cfg: Config, config_dir: Path) -> tuple[int, str]:
@@ -2107,7 +2175,7 @@ def _direct_launch(args: argparse.Namespace, cfg: Config, ctx: Context) -> int:
         DriverOptions(launches=cfg.launches, workspace=cwd),
     )
     made.max_sessions = _local_limit(cfg, made.config_dir)[0]
-    result = drivers.Ticker(made).launch_direct(item)
+    result = drivers.Ticker(made, trust=_trust_part(cfg, plugin)).launch_direct(item)
     record: dict[str, str] = {"state": "started" if result.session else "failed"}
     record["host"] = cfg.host
     for key in ("session", "job", "reason"):
@@ -2249,6 +2317,7 @@ def _run_drivers(
                 part.make(_harness_context(cfg, ctx, plugin), options),
                 integration,
                 launch_common.installed_version,
+                trust=_trust_part(cfg, plugin),
             )
 
         check = None if default_only else part.unavailable
@@ -2538,7 +2607,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="print the launch: its state, host, caller, and session or reason",
     )
     p.add_argument("--cancel", metavar="LAUNCH", help="cancel a pending launch")
+    p.add_argument(
+        "--trust",
+        action="store_true",
+        help="trust the workspace in each installed harness first; only after "
+        "you checked that the workspace is safe (see hyperspace trust)",
+    )
     p.set_defaults(func=cmd_launch)
+
+    p = sub.add_parser(
+        "trust",
+        help="trust a workspace in each installed harness, after you checked "
+        "that its agent files are safe",
+    )
+    p.add_argument(
+        "workspace",
+        nargs="?",
+        help="the directory on this host (default: the current directory)",
+    )
+    p.add_argument(
+        "--harness",
+        choices=registry.names(),
+        help="only this harness, also if it is not installed",
+    )
+    p.add_argument(
+        "--check",
+        action="store_true",
+        help="write nothing; exit 1 if a harness does not trust the workspace",
+    )
+    p.set_defaults(func=cmd_trust)
 
     p = sub.add_parser("whoami", help="show the credential's account and host")
     p.set_defaults(func=cmd_whoami)

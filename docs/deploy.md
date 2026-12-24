@@ -527,10 +527,10 @@ launcher_agy_args = ["--model", "gemini-4-neon-high"]
 
 A launch or a resume for a wake starts agy only in a directory that agy trusts
 (its `trustedWorkspaces`): with a first prompt, agy runs the turn before the
-user answers its trust prompt. Run `agy` once in a directory and choose "Yes"
-to trust it. The model provider login of agy is host configuration, as the
-Claude Code login is. To keep the launcher away from agy, set
-`harnesses = ["claude-code"]` in `config.toml`;
+user answers its trust prompt. Run `hyperspace trust <directory>` to trust it
+(see "Workspace trust"). The model provider login of agy is host
+configuration, as the Claude Code login is. To keep the launcher away from
+agy, set `harnesses = ["claude-code"]` in `config.toml`;
 `hyperspace launcher --harness <name>` limits one launcher. The launcher that
 the SessionStart hook starts runs only Claude Code sessions.
 
@@ -777,3 +777,21 @@ launch can read the session that it starts, also with `read: granted`. Without
 command runs one launcher pass for only that request, unless launches are off.
 Host `launcher_claude_args` can set model and effort defaults. A launch
 request that sets either option replaces that default.
+
+## Workspace trust
+
+Claude Code, agy and Codex start a session only in a directory that the user
+trusts, because a trusted repository can direct the agent with its own hooks,
+MCP servers, settings and guidance. A launch on this host checks the trust of
+the workspace first. If the harness does not trust it, the launch starts
+nothing, and the message tells the caller what to check.
+
+`hyperspace trust [<directory>]` trusts a directory in each installed harness,
+with no interactive session. `--check` only reports, and `--harness <name>`
+selects one harness. `hyperspace launch --trust` trusts the workspace, then
+starts the session. Thus a session that cloned a new repository can check it
+and start a follow-up there. The user decided that this check is the work of
+the calling agent, not an approval of the user. A linked git worktree is
+trusted when its main checkout is trusted. The trust is a setting of the host:
+`--trust` needs a launch on this host, and a launcher fails a launch from a
+different host into a directory that it does not trust.

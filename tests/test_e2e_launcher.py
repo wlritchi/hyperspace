@@ -56,6 +56,7 @@ from hyperspace_client.builtin.claude_code.launcher import (
 )
 from hyperspace_client.builtin.claude_code.notices import session_start_notice
 from hyperspace_client.builtin.claude_code.settings import check_claude_args
+from hyperspace_client.builtin.claude_code.trust import ClaudeTrust
 from hyperspace_client.cli import (
     _hook_heartbeat,
     _print_status_table,
@@ -4752,3 +4753,65 @@ def test_sweep_rechecks_kill_unconfirmed(
     assert saved["mtime"] != original.mtime
     run.sweep([])
     assert len(rm.calls) == 3
+
+
+def test_direct_launch_cli_in_an_untrusted_workspace(
+    server: Server,
+    fake: FakeClaude,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls = _direct_cli(server, fake, tmp_path, monkeypatch)
+    config = fake.root / ".claude.json"
+    config.write_text(json.dumps({"numStartups": 1}))
+    work = tmp_path / "new-repo"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    assert main(["launch", "--json", "hi"]) == 1
+    captured = capsys.readouterr()
+    assert not calls and captured.out == ""
+    assert f"Claude Code does not trust the workspace {work}." in captured.err
+    assert f"hyperspace trust {work}" in captured.err
+    assert "direct launch" not in captured.err
+    # The trust must be on the target host.
+    assert main(["launch", "--trust", "--host", "laptop", "hi"]) == 1
+    assert "--trust needs a launch on this host" in capsys.readouterr().err
+    assert main(["launch", "--trust", "--json", "hi"]) == 0
+    captured = capsys.readouterr()
+    assert f"Claude Code: trusts {work} (added)" in captured.err
+    assert json.loads(captured.out)["state"] == "started" and len(calls) == 1
+    body = json.loads(config.read_text())
+    assert body["numStartups"] == 1
+    assert body["projects"][str(work)] == {"hasTrustDialogAccepted": True}
+    # The workspace is trusted now, so a launch with no --trust starts.
+    assert main(["launch", "again"]) == 0 and len(calls) == 2
+
+
+def test_launcher_fails_a_launch_in_an_untrusted_workspace(
+    ctx: Context, host: Host, tmp_path: Path
+) -> None:
+    register_host(ctx)
+    work = tmp_path / "new-repo"
+    work.mkdir()
+    item = ctx.api.launch(
+        HARNESS, {"host": ctx.host, "prompt": "hi", "workspace": str(work)}
+    )
+    calls: list[list[str]] = []
+
+    def bg(
+        argv: list[str], cwd: str, timeout: float, env: Mapping[str, str]
+    ) -> RunResult:
+        calls.append(argv)
+        return RunResult(None, "")
+
+    run = Launcher(ctx, host, FAKE, 60, None, run_claude=bg)
+    run.core.trust = ClaudeTrust("claude", tmp_path / "claude.json")
+    run.launch_pending()
+    assert not calls
+    found = ctx.api.get_launch(HARNESS, item["launch"])
+    assert found["state"] == "failed"
+    assert found.get("reason") == (
+        f"Claude Code does not trust {work}; check the workspace, then run "
+        f'"hyperspace trust {work}" on {ctx.host}'
+    )

@@ -17,6 +17,7 @@ from hyperspace_client.builtin.claude_code import (
     hooks,
     launcher,
     search,
+    trust,
 )
 from hyperspace_client.builtin.claude_code.adapter import (
     HARNESS as NAME,
@@ -256,4 +257,5 @@ HARNESS = Harness(
     sync=Sync,
     backfill=Backfill,
     search=search.Search,
+    trust=trust.make,
 )

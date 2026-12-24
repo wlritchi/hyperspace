@@ -9,8 +9,14 @@ from typing import Any, cast
 from hyperspace_client import config as config_mod
 from hyperspace_client.builtin.agy import driver, hooks, install, search
 from hyperspace_client.builtin.agy.adapter import HARNESS as NAME
-from hyperspace_client.builtin.agy.adapter import LOG, SESSION_ENV, Agy
+from hyperspace_client.builtin.agy.adapter import (
+    LOG,
+    SESSION_ENV,
+    Agy,
+    default_data_dir,
+)
 from hyperspace_client.builtin.agy.settings import SETTINGS
+from hyperspace_client.builtin.agy.trust import AgyTrust
 from hyperspace_client.harness_api import (
     API_VERSION,
     SOCKET,
@@ -156,6 +162,10 @@ class Tail:
         return Agy.format_tail(data, turns)
 
 
+def _trust(hctx: HarnessContext) -> AgyTrust:
+    return AgyTrust(default_data_dir(), hctx.settings["bin"])
+
+
 def _adapter(hctx: HarnessContext) -> Agy:
     return Agy(agy=hctx.settings["bin"], state_dir=hctx.state_dir)
 
@@ -177,4 +187,5 @@ HARNESS = Harness(
     integration=Integration,
     tail=Tail,
     search=search.Search,
+    trust=_trust,
 )

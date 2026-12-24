@@ -114,6 +114,12 @@ state, and network access, which agy's terminal sandbox blocks.
 - The last line of the output is the new session id. The first line can be the
   id of the launch, which is not a session id. Tell the user each follow-up,
   with its name and session id, in the final message of the turn.
+- If the command says that the harness does not trust the workspace, you
+  decide if the workspace is safe to trust. Trust lets the files of the
+  repository (hooks, MCP servers, settings, agent guidance) direct the agent,
+  so do the checks that the message gives. If the workspace is safe, run the
+  same command again with `--trust`. In the final message of the turn, say
+  that you trusted the workspace, and why.
 - If the command fails (an exit status that is not 0), the follow-up did not
   start. The command prints the reason. If the command does not complete, run
   `hyperspace launch --show <launch id>`: until it shows `started`, the

@@ -7,14 +7,15 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 13 of the interface (`API_VERSION`). The `hooks` part
+This is version 14 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
 tick of the launcher. A driver with no hooks gives the state of its
 sessions to the core with a `TickKit` (see the observed sessions spec). The
 `search` part extracts the text of the logs for the transcript search (see
-the transcript search spec).
+the transcript search spec). The `trust` part reads and writes the trust of a
+workspace (see the workspace trust spec).
 """
 
 from __future__ import annotations
@@ -47,6 +48,11 @@ from hyperspace_client.kits.tmux import (
     TmuxError,
     tmux_config,
 )
+from hyperspace_client.kits.trust import (
+    linked_worktree_of,
+    main_checkout,
+    replace_file,
+)
 from hyperspace_protocol import MAX_PASSAGE, PassageRole
 
 if TYPE_CHECKING:
@@ -69,12 +75,15 @@ __all__ = [
     "child_env",
     "cli_path",
     "holders",
+    "linked_worktree_of",
     "locks_unavailable",
+    "main_checkout",
     "make_passage",
     "parse_locks",
     "plugin_version",
     "process_start",
     "record_lines",
+    "replace_file",
     "session_vars",
     "started_at",
     "tmux_config",
@@ -82,7 +91,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 13
+API_VERSION = 14
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -1071,6 +1080,37 @@ class DriverPart(Protocol):
         ...
 
 
+class Trust(Protocol):
+    """The `trust` part: the trust of a workspace in the harness. See "The
+    trust part" in the workspace trust spec. Each `workspace` is an
+    absolute path."""
+
+    # What the files of a trusted workspace can do. It completes the
+    # sentence "A trusted workspace can direct the agent with its own
+    # files:", and it names the files.
+    effects: str
+
+    def installed(self) -> bool:
+        """True if the harness is installed on this host."""
+        ...
+
+    def trusts(self, workspace: str) -> bool:
+        """True if the harness trusts `workspace`, or if `workspace` is a
+        linked worktree of a main checkout that it trusts. Writes
+        nothing."""
+        ...
+
+    def ensure(self, workspace: str) -> bool:
+        """As `trusts`, but first write the trust of a linked worktree of a
+        trusted main checkout if the harness needs that entry."""
+        ...
+
+    def grant(self, workspace: str) -> bool:
+        """Trust `workspace`. Return False if the harness trusted it
+        already. Raises OSError if the configuration cannot be written."""
+        ...
+
+
 @dataclass(frozen=True)
 class Vocabulary:
     """The words of the session brief and of the skills for a harness. See
@@ -1126,6 +1166,7 @@ class Harness:
     sync: Callable[[HarnessContext], SyncSteps] | None = None
     backfill: Callable[[HarnessContext], Backfill] | None = None
     search: Callable[[HarnessContext], Search] | None = None
+    trust: Callable[[HarnessContext], Trust] | None = None
     # Why the sessions of the harness cannot be restored, moved or forked,
     # for a harness with no `restorer` part. "": the general refusal.
     no_restore: str = ""

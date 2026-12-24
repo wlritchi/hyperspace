@@ -19,6 +19,7 @@ from hyperspace_harness_codex import driver, install, rollout, search
 from hyperspace_harness_codex.files import LOGS, NAME, default_home
 from hyperspace_harness_codex.hooks import ASK_TOOL, Hooks
 from hyperspace_harness_codex.restore import CodexRestorer
+from hyperspace_harness_codex.trust import CodexTrust
 
 # The variables of a thread that Codex gives the commands of the agent
 # (X-15). `CODEX_TOOL_CALL_ID` shows that Codex started the command itself.
@@ -84,6 +85,10 @@ def current_session(env: Mapping[str, str]) -> Current | None:
 def home(hctx: HarnessContext) -> Path:
     found: str = hctx.settings.get("home") or ""
     return Path(found).expanduser() if found else default_home()
+
+
+def _trust(hctx: HarnessContext) -> CodexTrust:
+    return CodexTrust(home(hctx), hctx.settings["bin"])
 
 
 def _files(hctx: HarnessContext) -> CodexRestorer:
@@ -153,4 +158,5 @@ HARNESS = Harness(
     integration=Integration,
     tail=Tail,
     search=search.Search,
+    trust=_trust,
 )

@@ -99,12 +99,24 @@ def make_server(
     return Server(store, app, tokens, metrics=metrics)
 
 
+def trust_all(path: Path) -> None:
+    """Write a `.claude.json` at `path` that trusts each workspace: Claude
+    Code trusts a directory below a trusted one (T-1 in the workspace trust
+    spec)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = {"projects": {"/": {"hasTrustDialogAccepted": True}}}
+    path.write_text(json.dumps(body))
+
+
 class FakeClaude:
-    """A Claude Code config directory with one project per workspace."""
+    """A Claude Code config directory with one project per workspace. Its
+    `.claude.json` trusts each workspace."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
+        if not (root / ".claude.json").exists():
+            trust_all(root / ".claude.json")
         self.adapter = ClaudeCode(root)
 
     def transcript(self, workspace: str, sid: str | None = None) -> Path:

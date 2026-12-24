@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import shlex
 import shutil
 import time
 from collections import deque
@@ -440,8 +441,8 @@ class AgyDriver:
         if workspace is None:
             log.warning("%s: not resumed: no workspace", sid)
             return False
-        if prompt is not None and not self.adapter.trusts(workspace):
-            log.warning("%s: not resumed: agy does not trust %s", sid, workspace)
+        if prompt is not None and not self.adapter.ensure_trust(workspace):
+            log.warning("%s: not resumed: %s", sid, trust_reason(workspace))
             return False
         argv = [self.agy, *self.agy_args, "--conversation", sid]
         if prompt is not None:
@@ -493,9 +494,10 @@ class AgyDriver:
         """Start a new conversation in the tmux session `launch-<tag>`, and
         rename the session to `agy-<id>` when agy holds the presence lock of
         the new conversation (G-5)."""
-        if not self.adapter.trusts(workspace):
+        if not self.adapter.ensure_trust(workspace):
             # The check is before the start: with `-i`, agy runs the first
-            # turn behind its trust prompt (G-7). Trust is the user's choice.
+            # turn behind its trust prompt (G-7). Only `hyperspace trust` or
+            # `--trust` trusts a new workspace (see the workspace trust spec).
             return Started(reason=trust_reason(workspace))
         name = f"launch-{tag}"
         try:
@@ -715,7 +717,10 @@ class AgyDriver:
 
 
 def trust_reason(workspace: str) -> str:
-    return f"agy does not trust {workspace}; run agy there once and choose Yes"
+    return (
+        f"agy does not trust {workspace}; check the workspace, then run "
+        f'"hyperspace trust {shlex.quote(workspace)}"'
+    )
 
 
 @dataclass

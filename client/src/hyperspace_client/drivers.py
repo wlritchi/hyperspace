@@ -24,6 +24,7 @@ from typing import Protocol
 import httpx
 
 from hyperspace_client import hook_core, registry, status
+from hyperspace_client import trust as trust_mod
 from hyperspace_client.api import ApiError, NotFound
 from hyperspace_client.harness_api import (
     Driver,
@@ -31,6 +32,7 @@ from hyperspace_client.harness_api import (
     Integration,
     Live,
     LocalSession,
+    Trust,
 )
 from hyperspace_client.launch_common import (
     FOREIGN_LAUNCH,
@@ -126,6 +128,9 @@ class Ticker:
     # The client version for the install of the plugin, or None: no
     # install.
     client: Callable[[], str | None] = lambda: None
+    # The trust part of the harness, if the plugin has one. A launch starts
+    # only in a workspace that it trusts.
+    trust: Trust | None = None
     # Session id to (start of its idle time, time of the last read of its
     # status, idle time before a stop or None).
     _idle_checked: dict[str, tuple[float, float, float | None]] = field(
@@ -151,6 +156,17 @@ class Ticker:
     def noun(self) -> str:
         found = registry.find(self.harness)
         return found.process_noun if found is not None else self.harness
+
+    def untrusted(self, workspace: str) -> str | None:
+        """The reason if the harness does not trust `workspace`, else None.
+        Writes the trust of a linked worktree of a trusted main checkout if
+        the harness needs it (see "Worktrees" in the workspace trust
+        spec)."""
+        if self.trust is None or self.trust.ensure(workspace):
+            return None
+        found = registry.find(self.harness)
+        name = found.display_name if found is not None else self.harness
+        return trust_mod.launcher_reason(name, workspace, self.driver.ctx.host)
 
     def _warn(self, text: str, *args: object) -> None:
         log.warning("launcher: %s: " + text, self.harness, *args)
@@ -451,6 +467,10 @@ class Ticker:
             if not item.get("prompt"):
                 api.fail_launch(d.harness, lid, "launch prompt is empty")
                 continue
+            untrusted = self.untrusted(workspace)
+            if untrusted is not None:
+                api.fail_launch(d.harness, lid, untrusted)
+                continue
             started = d.launch(item, workspace, lid)
             if started.ran:
                 running += 1
@@ -500,6 +520,8 @@ class Ticker:
         d = self.driver
         workspace = item.get("workspace") or d.workspace
         reason = self.refusal(workspace, item.get("prompt", ""))
+        if reason is None:
+            reason = self.untrusted(workspace)
         if reason is not None:
             return DirectLaunch(reason=reason)
         started = d.launch(item, workspace, None)
