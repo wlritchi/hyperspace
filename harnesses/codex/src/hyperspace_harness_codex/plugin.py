@@ -161,6 +161,7 @@ HARNESS = Harness(
     api_version=API_VERSION,
     name=NAME,
     display_name="Codex CLI",
+    models={"astra": "gpt-6.3-astra"},
     noun="codex",
     files=_files,
     restorer=_files,

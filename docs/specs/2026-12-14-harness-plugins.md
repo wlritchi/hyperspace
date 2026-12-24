@@ -309,7 +309,7 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 14
+### Interface version 15
 
 Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
@@ -334,7 +334,9 @@ while the user is attached. Version 12 adds the function `follows` (see
 Version 14 adds the optional `trust` part (see the
 [workspace trust spec](2026-12-24-workspace-trust.md)). The other parts wrap
 the code of the built-in harnesses, so that the phases change no behavior.
-Version 14 is different from the sections below in these points:
+Version 15 adds the optional `models` mapping of short names to model ids for
+the [prompt editor](2026-12-24-attach-prompt.md). Version 15 is different from
+the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -1009,7 +1011,7 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   there is none, the TUI got no message: Codex wrote no rollout, and the
   daemon unloads the thread (X-12). `find_session` of the `NewStart` uses the
   same rule, so that the new thread gets its project soon after its first
-  message (see "Interface version 14"). The settle alone is too late: a TUI
+  message (see "Interface version 15"). The settle alone is too late: a TUI
   can stay attached for days.
 - `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
   `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the

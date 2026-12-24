@@ -47,6 +47,7 @@ from hyperspace_client.cli import status_row
 from hyperspace_client.config import Config
 from hyperspace_client.launch_common import RunResult
 from hyperspace_client.reach import SSH, Remote, Way
+from hyperspace_client.state import State
 from hyperspace_client.sync import Context, Syncer, register_host
 from hyperspace_client.teleport import send
 from hyperspace_client.typeahead import Question, Typeahead
@@ -654,7 +655,7 @@ class Recorder:
         self.done.append(f"via {row.session_id}")
         return None
 
-    def new(
+    def compose(
         self, found: Callable[[], list[Row]], project_choices: object = ()
     ) -> tuple[str | None, str | None]:
         self.done.append("new")
@@ -1294,7 +1295,7 @@ def test_a_host_registers_its_ways_and_its_rows_get_them(
         remotes,
     )
     (row,) = [r for r in found if r.session_id == sid]
-    assert row.remote == Remote(tuple(ways), client)
+    assert row.remote == Remote(tuple(ways), client, home=str(Path.home()))
     assert reach.remotes(ctx.api.hosts(), {}, ["ssh"], "agent-1", lambda _: "/x") == {}
     agent.state.close()
 
@@ -1993,3 +1994,83 @@ def test_the_command_of_a_new_session_can_name_the_project() -> None:
     assert command[-1].endswith("--workspace=/srv/a --project=p1'")
     with pytest.raises(ValueError):
         reach.new_argv(way, "hyperspace", "/srv/a", None, project="a b")
+
+
+def test_new_command_opens_a_fresh_prompt_and_saves_drafts(
+    server: Server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from hyperspace_client.prompt import Drafts
+
+    cfg = Config(
+        url="http://localhost",
+        token="unused",
+        host="laptop",
+        state_dir=tmp_path / "state",
+    )
+    monkeypatch.setattr(cli, "Api", lambda *_: server.api("laptop"))
+    monkeypatch.setattr(attach, "on_terminal", lambda: True)
+    monkeypatch.setattr(cli, "new_harnesses", lambda _: [H])
+    for text in ("one", "two"):
+        with (
+            create_pipe_input() as inp,
+            create_app_session(input=inp, output=DummyOutput()),
+        ):
+            inp.send_text(text + "\x07")
+            args = cli.build_parser().parse_args(
+                ["attach", "--new", "--workspace", str(tmp_path)]
+            )
+            assert cli.cmd_attach(args, cfg) == 0
+    state = State(cfg.state_dir)
+    try:
+        drafts = Drafts(state, server.api("laptop").cache_identity).recent()
+        assert [d.text for d in drafts] == ["two", "one"]
+        assert all(d.workspace == str(tmp_path) for d in drafts)
+    finally:
+        state.close()
+
+
+def test_remote_prompt_needs_confirmation_and_acknowledgement(
+    ctx: Context, fake: FakeClaude, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from hyperspace_client.prompt import Drafts
+    from hyperspace_client.prompt_wire import Sender
+
+    term = Terminal("n", "y")
+    a, _, _ = new_actions(ctx, fake, term, tmp_path, {"agent-1": AGENT_AGY})
+    drafts = Drafts(ctx.state, ctx.api.cache_identity)
+    seen: list[str] = []
+
+    def remote(argv: list[str], *_: object, sender: Sender) -> tuple[int, str]:
+        assert "--read-prompt" in argv[-1] and "--model=opus" in argv[-1]
+        assert "private" not in argv[-1] and all("private" not in s for s in term.said)
+        seen.append(sender.text)
+        if len(seen) == 1:
+            return 2, ""
+        sender.started()
+        sender.accepted = True
+        return 0, ""
+
+    monkeypatch.setattr(attach, "run_on_terminal", remote)
+
+    def enter(keys: str) -> str | None:
+        with (
+            create_pipe_input() as inp,
+            create_app_session(input=inp, output=DummyOutput()),
+        ):
+            inp.send_text(keys + "\x03")
+            return a.compose(list)[0]
+
+    assert enter("@agent-1 @/srv/work @opus private\r") == "cancelled"
+    assert not seen and len(drafts.recent()) == 1
+    assert "Draft kept" in (enter("\x12\x0e\r\r") or "")
+    assert len(drafts.recent()) == 1
+    assert enter("\x12\x0e\r\r") is None
+    assert not drafts.recent() and seen == ["private", "private"]

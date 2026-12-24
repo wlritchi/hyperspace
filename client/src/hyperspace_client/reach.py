@@ -217,6 +217,7 @@ class Remote:
     # The harnesses that `attach --new` can start on the host, from its
     # record. None: the record has no value (an older client or server).
     harnesses: tuple[str, ...] | None = None
+    home: str | None = None
 
 
 def pin(way: Way, client: str) -> str:
@@ -260,7 +261,10 @@ def remote(
     if client is None and record is not None and not local:
         client = parse_client(record.get("client"))
     harnesses = parse_harnesses(record.get("harnesses")) if record else None
-    return Remote(tuple(usable), client or DEFAULT_CLIENT, local, ssh, harnesses)
+    home = record.get("home") if record else None
+    if not isinstance(home, str) or not workspace_ok(home):
+        home = None
+    return Remote(tuple(usable), client or DEFAULT_CLIENT, local, ssh, harnesses, home)
 
 
 def parse_harnesses(value: object) -> tuple[str, ...] | None:
@@ -322,6 +326,8 @@ def new_argv(
     ssh: Sequence[str] = DEFAULT_SSH,
     harness: str | None = None,
     project: str | None = None,
+    model: str = "",
+    prompted: bool = False,
 ) -> list[str]:
     """The command that starts a new session in `workspace` on the remote
     host, and attaches to it (see the attach new session spec). With no
@@ -330,6 +336,10 @@ def new_argv(
     if not workspace_ok(workspace):
         raise ValueError(f"not an absolute path: {workspace!r}")
     command = [client, "attach", "--no-remote", "--new"]
+    if prompted:
+        command.append("--read-prompt")
+        if model:
+            command.append(f"--model={model}")
     if harness is not None:
         if not _HARNESS.fullmatch(harness):
             raise ValueError(f"not a harness: {harness!r}")

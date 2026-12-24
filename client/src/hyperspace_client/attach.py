@@ -6,7 +6,6 @@ spec, and "Drivers" in the harness plugins spec)."""
 from __future__ import annotations
 
 import curses
-import fcntl
 import json
 import logging
 import math
@@ -31,9 +30,16 @@ from typing import Any, cast
 
 import httpx
 
-from hyperspace_client import projects, registry, typeahead
+from hyperspace_client import drivers, projects, prompt_wire, registry, typeahead
 from hyperspace_client.api import ApiError, ProjectConflict, StatusConflict
-from hyperspace_client.harness_api import AttachWords, Driver, Live, process_start
+from hyperspace_client.harness_api import (
+    AttachWords,
+    Driver,
+    Live,
+    Trust,
+    process_start,
+)
+from hyperspace_client.prompt import Destinations, Draft, Drafts
 from hyperspace_client.reach import Remote, Way, argv, new_argv, pin, workspace_ok
 from hyperspace_client.state import State
 from hyperspace_client.status import observe, printable, seq, write_outside
@@ -369,10 +375,11 @@ def on_terminal() -> bool:
 def run_on_terminal(
     argv: list[str],
     cwd: str,
-    timeout: float,
+    timeout: float | None,
     env: Mapping[str, str],
     stdin: int | None = None,
     stdout: int | None = None,
+    sender: prompt_wire.Sender | None = None,
 ) -> tuple[int | None, str]:
     """Run `argv` on a pseudo-terminal that this terminal drives. Return its
     exit status (None after `timeout`) and its output. Wait for the process
@@ -387,20 +394,21 @@ def run_on_terminal(
             os.execvpe(argv[0], argv, dict(env))
         finally:
             os._exit(127)
-    try:
-        size = fcntl.ioctl(tty_out, termios.TIOCGWINSZ, b"\0" * 8)
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, size)
-    except OSError:
-        pass
+
+    def resize(*_: object) -> None:
+        with suppress(OSError, termios.error):
+            termios.tcsetwinsize(fd, termios.tcgetwinsize(tty_out))
+
+    resize()
     saved = termios.tcgetattr(tty_in)
     out = bytearray()
     code: int | None = None
     readable = True
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + timeout if timeout is not None else math.inf
 
-    def copy_output(wait: float) -> None:
+    def copy_output() -> None:
         nonlocal readable
-        while readable and select.select([fd], [], [], wait)[0]:
+        while readable and select.select([fd], [], [], 0)[0]:
             try:
                 data = os.read(fd, 4096)
             except OSError:
@@ -409,32 +417,38 @@ def run_on_terminal(
                 readable = False
                 return
             os.write(tty_out, data)
-            out.extend(data[: max(0, _MAX_OUTPUT - len(out))])
-            wait = 0
+            if sender is not None:
+                sender.output(fd, data)
+            else:
+                out.extend(data[: max(0, _MAX_OUTPUT - len(out))])
 
     tty.setraw(tty_in)
+    previous = signal.signal(signal.SIGWINCH, resize) if sender else None
     try:
         while True:
             done, status = os.waitpid(pid, os.WNOHANG)
             if done:
                 code = os.waitstatus_to_exitcode(status)
-                copy_output(0)
+                copy_output()
                 break
             if time.monotonic() >= deadline:
                 os.kill(pid, signal.SIGKILL)
                 os.waitpid(pid, 0)
                 break
-            if select.select([tty_in], [], [], 0)[0]:
+            inputs = [tty_in, fd] if readable else [tty_in]
+            ready, _, _ = select.select(inputs, [], [], 0.05)
+            if tty_in in ready:
                 data = os.read(tty_in, 1024)
                 if data:
                     try:
                         os.write(fd, data)
                     except OSError:
                         pass
-            copy_output(0.05)
-            if not readable:
-                time.sleep(0.05)
+            if fd in ready:
+                copy_output()
     finally:
+        if previous is not None:
+            signal.signal(signal.SIGWINCH, previous)
         termios.tcsetattr(tty_in, termios.TCSADRAIN, saved)
         os.close(fd)
     return code, out.decode(errors="replace")
@@ -516,6 +530,7 @@ class Actions:
     harnesses: Sequence[str] = (registry.DEFAULT,)
     # The seconds between two calls of `NewStart.find_session`.
     find_interval: float = 2.0
+    trust: Callable[[str], Trust | None] = lambda _: None
 
     def tell(self, text: str) -> None:
         """Write a line. Text from the server can hold escape sequences."""
@@ -681,6 +696,120 @@ class Actions:
         if way.via == "ssh" and code == 255:
             return f"{way.label()}: cannot connect (status 255)"
         return f"{way.label()} exited with status {code}"
+
+    def compose(
+        self,
+        found: Callable[[], Sequence[Row]],
+        host: str | None = None,
+        workspace: str | None = None,
+        harness: str | None = None,
+        project: str | None = None,
+        project_choices: Sequence[Choice] = (),
+    ) -> tuple[str | None, str | None]:
+        """Edit a new message, or resume a local draft."""
+        from hyperspace_client.prompt_view import compose
+
+        try:
+            remotes = {} if self.no_remote else dict(self.remotes())
+            hosts = {
+                h: self._harnesses_of(h, remotes) for h in self._hosts(remotes, None)
+            }
+            homes = {h: r.home for h, r in remotes.items() if r.home}
+            homes[self.ctx.host] = str(Path.home())
+            host = host or self.ctx.host
+            if workspace is None and host == self.ctx.host:
+                workspace = self.cwd
+
+            paths: dict[str, list[str]] = {}
+            rows: Sequence[Row] | None = None
+
+            def workspaces(name: str) -> list[str]:
+                nonlocal rows
+                if rows is None:
+                    try:
+                        rows = found()
+                    except (ApiError, httpx.HTTPError) as exc:
+                        # The workspace suggestions are optional. Keep the
+                        # editor and the path input available.
+                        log.warning("workspace suggestions: %s", exc)
+                        rows = []
+                if name not in paths:
+                    paths[name] = self.workspaces(rows, name)
+                return paths[name]
+
+            choices = list(project_choices)
+            if not any(c.value == ROOT for c in choices):
+                choices.append(Choice(ROOT, "the root session"))
+            targets = Destinations(
+                self.ctx.host,
+                self.cwd,
+                hosts,
+                homes,
+                workspaces,
+                choices,
+                self.ctx.state.get(LAST_HARNESS),
+            )
+            fresh = Draft(
+                host,
+                harness or targets.default_harness(host),
+                workspace or "",
+                project or choices[0].value,
+                explicit_harness=harness is not None,
+            )
+            drafts = Drafts(self.ctx.state, self.ctx.api.cache_identity)
+            with _stderr_level(logging.CRITICAL + 1):
+                draft = compose(targets, fresh, drafts)
+            if draft is None:
+                return None, None
+            self.ctx.state.put(LAST_HARNESS, draft.harness)
+            project = None if draft.project == ROOT else draft.project
+            if draft.host != self.ctx.host:
+                error = self._new_there(
+                    draft.host,
+                    remotes[draft.host],
+                    draft.workspace,
+                    draft.harness,
+                    project,
+                    draft.model,
+                    prompt_wire.Sender(draft.text, lambda: drafts.remove(draft))
+                    if draft.text.strip()
+                    else None,
+                )
+                return error, None
+            if not draft.text.strip():
+                return self._new_here(draft.workspace, draft.harness, project)
+            return self.send(draft, lambda: drafts.remove(draft))
+        except (EOFError, KeyboardInterrupt):
+            return "cancelled", None
+        except (ApiError, httpx.HTTPError, OSError, ValueError, sqlite3.Error) as exc:
+            return f"new session: {exc}", None
+
+    def send(
+        self, draft: Draft, started: Callable[[], None]
+    ) -> tuple[str | None, str | None]:
+        """Start the first turn with the direct launch checks. The session
+        exists before attach, even if the terminal then disconnects."""
+        driver = self.drivers.get(draft.harness)
+        if driver is None or draft.harness not in self.harnesses:
+            return self._cannot_run(draft.harness), None
+        item = draft.request()
+        words = _words(draft.harness)
+        self.tell(
+            f"Starting {words.a_session} in {draft.workspace} on {self.ctx.host}…"
+        )
+        result = drivers.Ticker(driver, trust=self.trust(draft.harness)).launch_direct(
+            item
+        )
+        sid = result.session
+        if sid is None:
+            return f"not started: {result.reason}", None
+        started()
+        if draft.project != ROOT:
+            self.give_project(draft.harness, sid, draft.project, self.ctx.state)
+        live = driver.local(self.ctx.state).get(sid) or Live(
+            managed=True, handle=result.job
+        )
+        return self._connect(driver, sid, live, draft.workspace), sid
 
     def new(
         self,
@@ -940,19 +1069,41 @@ class Actions:
         workspace: str,
         harness: str,
         project: str | None = None,
+        model: str = "",
+        sender: prompt_wire.Sender | None = None,
     ) -> str | None:
         way = self._host_way(host, remote)
         # A client that sends no harnesses does not know `--harness`.
-        given = harness if remote.harnesses is not None else None
+        given = harness if remote.harnesses is not None or sender else None
         command = new_argv(
-            way, remote.client, workspace, self.kube_context, remote.ssh, given, project
+            way,
+            remote.client,
+            workspace,
+            self.kube_context,
+            remote.ssh,
+            given,
+            project,
+            model,
+            sender is not None,
         )
         kind = _words(harness).a_session
         intro = [f"To start {kind} in {workspace} on {host}, run:"]
         if not self._confirmed(host, remote, way, command, intro):
             return "cancelled"
         self.tell(f"Starting {kind} in {workspace} on {host}…")
-        code = self.run(command, self.cwd)
+        if sender is None:
+            code = self.run(command, self.cwd)
+        else:
+            code, _ = run_on_terminal(
+                command, self.cwd, None, os.environ, sender=sender
+            )
+            if not sender.accepted or code is None:
+                return (
+                    f"No launch confirmation from {host} (status {code}). Draft kept. "
+                    "Check the session list before retrying. Both clients need prompt support."
+                )
+            if code:
+                return f"Session started on {host}. {self._remote_failure(way, code)}"
         if code == 0:
             return None
         return (
@@ -964,19 +1115,25 @@ class Actions:
         """Connect this terminal to the process `live` of the row's session,
         and settle the process when the attach ends."""
         driver = self.drivers[row.harness]
-        command = driver.attach_argv(row.session_id, live)
-        workspace = row.summary["metadata"].get("workspace")
+        return self._connect(
+            driver, row.session_id, live, row.summary["metadata"].get("workspace")
+        )
+
+    def _connect(
+        self, driver: Driver, sid: str, live: Live, workspace: str | None
+    ) -> str | None:
+        command = driver.attach_argv(sid, live)
         cwd = self.cwd
         if command.in_workspace and workspace and os.path.isdir(workspace):
             cwd = workspace
         try:
             code = self.run(command.argv, cwd)
         finally:
-            settled = driver.settle(live, row.session_id)
+            settled = driver.settle(live, sid)
         if code != 0:
             return f"{command.label} exited with status {code}"
         if settled.stopped:
-            ended = _words(row.harness).ended
+            ended = _words(driver.harness).ended
             self.tell(f"The conversation got no message after /clear, so {ended}.")
         return None
 
@@ -2083,7 +2240,9 @@ class Picker:
             return
         choices = self._project_choices(current)
         with self._outside(scr):
-            shown, sid = self.actions.new(lambda: self.found, project_choices=choices)
+            shown, sid = self.actions.compose(
+                lambda: self.found, project_choices=choices
+            )
         self.wanted = sid
         self.refresh(stale=True)
         self.status = shown or ""

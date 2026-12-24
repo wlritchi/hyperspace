@@ -620,9 +620,10 @@ def test_the_tick_stops_only_an_old_empty_new_session(
     assert new.handle is not None
     driver.tick()
     assert new.handle in tmux.sessions()
-    now[0] += EMPTY_JOB_AGE
-    # A client that is attached keeps it.
+    # The tmux server can start in the second after the first clock read.
     panes = tmux.panes()
+    now[0] = panes[new.handle].created + EMPTY_JOB_AGE
+    # A client that is attached keeps it.
     attached = replace(panes[new.handle], attached=True)
     assert driver._settle(new.handle, attached, EMPTY_JOB_AGE, set(panes)) == Settled()  # pyright: ignore[reportPrivateUsage]
     assert new.handle in tmux.sessions()

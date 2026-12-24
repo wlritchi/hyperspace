@@ -29,6 +29,7 @@ from hyperspace_client import (
     hook_core,
     launch_common,
     projects,
+    prompt_wire,
     reach,
     registry,
     textsync,
@@ -55,6 +56,7 @@ from hyperspace_client.harness_api import (
     require,
 )
 from hyperspace_client.notices import after_sync, refresh_states
+from hyperspace_client.prompt import Draft
 from hyperspace_client.state import State
 from hyperspace_client.status import (
     clean_note,
@@ -1675,6 +1677,12 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
     ctx = _context(cfg, state)
     cwd = str(Path.cwd().resolve())
     stalled_after = STALLED_AFTER * 60
+    if args.read_prompt and not (
+        args.new and args.no_remote and args.harness and args.workspace
+    ):
+        raise Exit(1, "--read-prompt needs --new --no-remote --workspace and --harness")
+    if args.model and not args.read_prompt:
+        raise Exit(1, "--model needs --read-prompt")
     if args.new and args.session:
         raise Exit(1, "--new cannot have a session")
     if not args.new and (args.host or args.workspace or args.harness or args.project):
@@ -1771,6 +1779,7 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             kube_context=cfg.attach_kube_context,
             remotes=remotes,
             harnesses=new_harnesses(cfg),
+            trust=lambda name: _trust_part(cfg, registry.get(name)),
         )
         # `attach --new` can end before it settles a new session, for example
         # when an SSH connection breaks.
@@ -1785,7 +1794,34 @@ def cmd_attach(args: argparse.Namespace, cfg: Config) -> int:
             if project is not None and project != ROOT:
                 require_projects(ctx.api)
                 project = resolve_session(ctx.api, project)[1]
-            message, _ = actions.new(load, host, args.workspace, args.harness, project)
+            if args.read_prompt:
+                try:
+                    draft = Draft(
+                        cfg.host,
+                        args.harness,
+                        args.workspace,
+                        project or ROOT,
+                        args.model or "",
+                        prompt_wire.receive(),
+                    )
+                    message, _ = actions.send(draft, prompt_wire.acknowledge)
+                except (EOFError, KeyboardInterrupt):
+                    raise Exit(1, "cancelled") from None
+                except ValueError as exc:
+                    raise Exit(1, str(exc)) from None
+            elif args.no_remote and args.workspace:
+                # The destination of a remote start with no first message.
+                message, _ = actions.new(
+                    load, host, args.workspace, args.harness, project
+                )
+            else:
+                message, _ = actions.compose(
+                    lambda: attach.rows(open_sessions(), {}, cfg.host),
+                    host,
+                    args.workspace,
+                    args.harness,
+                    project,
+                )
             if message:
                 raise Exit(1, message)
             return 0
@@ -2796,23 +2832,23 @@ def build_parser() -> argparse.ArgumentParser:
         "do not connect to that host",
     )
     p.add_argument(
-        "--new", action="store_true", help="start a new session, then attach to it"
+        "--new",
+        action="store_true",
+        help="write the first message or open a saved draft, then attach",
     )
     p.add_argument(
         "--host",
-        help="with --new: the host of the session (default: this host with "
-        "--workspace, else ask)",
+        help="with --new: initial host (default: this host)",
     )
     p.add_argument(
         "--workspace",
         help="with --new: the absolute path of the session's directory on the "
-        "host (default: ask)",
+        "host (default here: current directory)",
     )
     p.add_argument(
         "--harness",
         choices=registry.names(),
-        help="with --new: the harness of the session (default: ask if the host "
-        "can start more than one)",
+        help="with --new: initial harness (default: last choice if available)",
     )
     p.add_argument(
         "--project",
@@ -2820,6 +2856,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --new: the project of the session: a session id, a prefix, "
         "or root (default: root)",
     )
+    p.add_argument("--read-prompt", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--model", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_attach)
 
     p = sub.add_parser("tail", help="print the last turns of a session")
