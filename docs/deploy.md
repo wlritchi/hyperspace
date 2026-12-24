@@ -732,14 +732,17 @@ backslash then Enter. Enter sends the message once and attaches to the
 session. With an empty editor and no model selection, Enter opens the harness
 to let you write the first message there.
 
+Recent drafts appear above the editor. With an empty prompt, press ↑ to
+preview the newest draft. From anywhere in the editor, Ctrl+R saves the
+current text and opens the draft list. Use ↑ and ↓ to preview a draft, then
+Enter to resume it or select **New prompt** to start another.
+
 Esc saves a nonempty draft and leaves the editor. Ctrl+C cancels unsaved
-edits. Ctrl+R saves the current text and lists local drafts, newest first. Use
-↑ and ↓ to preview a draft, then Enter to resume it or select **New prompt**
-to start another. Press Ctrl+D twice to delete a draft. The client stores
-drafts as plain text in its local state database, scoped to the server and
-credential. It removes a draft when the session starts. If a remote start
-loses its connection before confirmation, check the list before you send the
-draft again.
+edits. Press Ctrl+D twice to delete a draft. The client stores drafts as plain
+text in its local state database, scoped to the server and credential. It
+removes a draft when the session starts. If a remote start loses its
+connection before confirmation, check the list before you send the draft
+again.
 
 A start with a message uses the checks of a direct launch on the selected
 host. The harness must trust the workspace. For a remote message, both hosts

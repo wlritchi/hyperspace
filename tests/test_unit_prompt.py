@@ -10,13 +10,14 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from prompt_toolkit.application import create_app_session
+from prompt_toolkit.application import Application, create_app_session
+from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from hyperspace_client import attach, prompt_wire, registry
 from hyperspace_client.prompt import Destinations, Draft, Drafts
-from hyperspace_client.prompt_view import compose
+from hyperspace_client.prompt_view import compose, editor_app
 from hyperspace_client.reach import Way, new_argv
 from hyperspace_client.state import State
 from hyperspace_client.typeahead import Choice
@@ -186,3 +187,65 @@ def test_a_host_change_keeps_an_explicit_harness(targets: Destinations) -> None:
     assert edit(targets, "@claude-code @runner @code task\r\x07") is None
     [draft] = saved(targets)
     assert draft.harness == "claude-code" and draft.host == HOST
+
+
+def test_up_from_an_empty_editor_resumes_the_newest_draft(
+    targets: Destinations,
+) -> None:
+    assert edit(targets, "older\x07") is None
+    assert edit(targets, "newest\x07") is None
+    draft = edit(targets, "\x1b[A\r!\r")
+    assert draft and draft.text == "newest!"
+
+
+@pytest.mark.parametrize("height,width", [(13, 64), (40, 140)])
+def test_layout_keeps_choices_next_to_the_prompt(
+    targets: Destinations, height: int, width: int
+) -> None:
+    class Output(DummyOutput):
+        def get_size(self) -> Size:
+            return Size(rows=height, columns=width)
+
+    targets.workspaces = lambda _: ["/one/repo", "/two/repo"]
+    frames: list[list[str]] = []
+    keys = iter(["Check @repo ", "\x17@" + "\x0e" * 5])
+    with (
+        closing(State(Path(targets.cwd))) as state,
+        create_pipe_input() as inp,
+        create_app_session(input=inp, output=Output()),
+    ):
+        drafts = Drafts(state, "layout")
+        for text in ("First draft", "Second draft"):
+            drafts.save(Draft(HERE, "codex", "/tmp", text=text))
+
+        def capture(app: Application[Draft | None]) -> None:
+            screen = app.renderer.last_rendered_screen
+            if app.is_done or screen is None:
+                return
+            frames.append(
+                [
+                    "".join(screen.data_buffer[y][x].char for x in range(width))
+                    for y in range(height)
+                ]
+            )
+            inp.send_text(next(keys, "\x03"))
+
+        app = editor_app(targets, Draft(HERE, "codex", "/tmp"), drafts)
+        app.after_render += capture
+        app.run()
+
+    blank, ambiguous, scrolled = frames
+
+    def row(lines: list[str], text: str) -> int:
+        return next(i for i, value in enumerate(lines) if text in value)
+
+    assert (
+        row(blank, "Second draft")
+        < row(blank, "First draft")
+        < row(blank, "New session")
+    )
+    assert blank[row(blank, "New session")].startswith("  ")
+    prompt = row(ambiguous, "Check @repo")
+    assert "Several matches" in ambiguous[prompt + 1]
+    assert "/one/repo" in ambiguous[prompt + 2]
+    assert row(scrolled, "Check @") < row(scrolled, "› @") < row(scrolled, "6/")

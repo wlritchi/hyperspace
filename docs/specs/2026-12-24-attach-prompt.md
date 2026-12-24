@@ -6,10 +6,15 @@ Status: prototype. Date: 2026-12-24. This changes the questions of
 
 ## Editor
 
-`n` and `hyperspace attach --new` open the same full-screen editor. See
+`n` and `hyperspace attach --new` open the same editor. See
 [Start a session](../deploy.md#start-a-session) for the keys. The editor uses
 prompt_toolkit for multiline input, cursor movement, scrolling, undo and
 bracketed paste. It loads only for the editor.
+
+The editor grows with the text up to 12 rows, then scrolls. The completion
+menu and notices appear directly below the text. Recent drafts appear above
+the editor on terminals with at least 11 rows. The draft selector also works
+on smaller terminals.
 
 The user selects a host, a harness, a model, a workspace or a project at the
 cursor. The menu uses the fuzzy match of the attach selectors. An exact name
