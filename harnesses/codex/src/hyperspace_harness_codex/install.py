@@ -13,7 +13,8 @@ Codex runs a hook only after the user trusts it (X-17). The user decided
 that the install of the plugin is the consent to its hooks, also after an
 update. Thus the install asks a `codex app-server` process for the hooks
 (`hooks/list`), and writes the current hash of each hook of the Hyperspace
-plugin to `[hooks.state."<key>"]` of `config.toml`.
+plugin to `[hooks.state."<key>"]` of `config.toml`. If the daemon runs, the
+install asks it to reload the config for the threads it has loaded.
 """
 
 from __future__ import annotations
@@ -245,6 +246,17 @@ def _write_atomic(path: Path, text: str) -> None:
         raise
 
 
+def _reload_daemon(home: Path) -> None:
+    """Loaded threads can keep the old content hash after a plugin update.
+    The install also works without a daemon. Do not start one here."""
+    try:
+        if rpc.socket_path(home).exists():
+            with rpc.connect(home) as client:
+                client.reload_user_config()
+    except OSError as exc:
+        log.warning("codex: could not reload the daemon's config: %s", exc)
+
+
 def ensure(codex: Codex, state_dir: Path, client: str, force: bool = False) -> str:
     """Install the plugin if it is absent or has another version, and trust
     its hooks. With no `force`, keep a plugin that the user disabled. Return
@@ -254,16 +266,17 @@ def ensure(codex: Codex, state_dir: Path, client: str, force: bool = False) -> s
     found = installed(codex)
     if found is not None and not found.enabled and not force:
         return "disabled by the user; not updated"
-    if found is not None and found.version == want and not force:
-        changed = trust(codex)
-        return f"{want} is installed" + (
-            f"; trusted {changed} hooks" if changed else ""
-        )
-    root = stage(state_dir, want, cli_path(), skills)
-    codex.run("plugin", "marketplace", "add", str(root))
-    codex.run("plugin", "add", PLUGIN_ID)
+    reinstall = force or found is None or found.version != want
+    if reinstall:
+        root = stage(state_dir, want, cli_path(), skills)
+        codex.run("plugin", "marketplace", "add", str(root))
+        codex.run("plugin", "add", PLUGIN_ID)
     changed = trust(codex)
-    return f"installed {want}; trusted {changed} hooks"
+    result = f"installed {want}" if reinstall else f"{want} is installed"
+    if reinstall or changed:
+        _reload_daemon(codex.home)
+        result += f"; trusted {changed} hooks"
+    return result
 
 
 def check(codex: Codex, state_dir: Path | None, client: str | None) -> bool:

@@ -121,6 +121,11 @@ class Client:
             out += _dicts(entry.get("hooks"))
         return out
 
+    def reload_user_config(self) -> None:
+        """Ask the daemon to reload the user config for all loaded threads.
+        The Codex TUI sends this empty batch to reload without an edit."""
+        self.request("config/batchWrite", {"edits": [], "reloadUserConfig": True})
+
     def thread_read(self, thread_id: str) -> dict[str, Any]:
         """The thread, with its status: `notLoaded`, `idle`, `active` or
         `systemError` (X-11)."""

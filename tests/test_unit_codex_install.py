@@ -162,6 +162,53 @@ def test_ensure_installs_and_trusts_the_hooks(codex: Codex, tmp_path: Path) -> N
     assert done.startswith("installed 0.32.0+") and done.endswith("trusted 12 hooks")
 
 
+def test_update_reloads_the_daemon_after_writing_trust(
+    daemon: tuple[Path, list[dict[str, Any]]], tmp_path: Path
+) -> None:
+    home, seen = daemon
+    codex = Codex(str(FAKE_CODEX), home)
+    assert install.check(codex, tmp_path, "0.31.0")
+    seen.clear()
+    assert install.check(codex, tmp_path, "0.32.0")
+    assert [m["method"] for m in seen] == [
+        "initialize",
+        "initialized",
+        "config/batchWrite",
+    ]
+    assert seen[-1]["params"] == {"edits": [], "reloadUserConfig": True}
+    assert seen[-1]["config"] == (home / "config.toml").read_text()
+
+    # No reload on an ordinary check of an up-to-date plugin.
+    seen.clear()
+    install.ensure(codex, tmp_path, "0.32.0")
+    assert not seen
+    # The same version can need a repair of its trust.
+    config = home / "config.toml"
+    saved = config.read_text()
+    config.write_text("")
+    assert install.ensure(codex, tmp_path, "0.32.0").endswith("trusted 12 hooks")
+    assert seen[-1]["config"] == saved
+
+    # An explicit install can retry the reload even if trust did not change.
+    seen.clear()
+    result = install.ensure(codex, tmp_path, "0.32.0", force=True)
+    assert result.endswith("trusted 0 hooks")
+    assert seen[-1]["method"] == "config/batchWrite"
+
+
+def test_reload_failure_does_not_undo_the_install(
+    short_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    codex = Codex(str(FAKE_CODEX), short_dir / "home")
+    sock = rpc.socket_path(codex.home)
+    sock.parent.mkdir(parents=True, mode=0o700)
+    with socket.socket(socket.AF_UNIX) as stale:
+        stale.bind(str(sock))
+    assert install.ensure(codex, short_dir, "0.31.0").endswith("trusted 12 hooks")
+    assert "could not reload" in caplog.text
+    assert install.trust(codex) == 0
+
+
 def test_a_plugin_that_the_user_disabled_stays(codex: Codex, tmp_path: Path) -> None:
     install.ensure(codex, tmp_path, "0.31.0")
     state = json.loads((codex.home / "fake-codex.json").read_text())
@@ -323,6 +370,8 @@ def daemon(short_dir: Path) -> Iterator[tuple[Path, list[dict[str, Any]]]]:
     def handler(ws: ServerConnection) -> None:
         for raw in ws:
             message = json.loads(raw)
+            if message["method"] == "config/batchWrite":
+                message["config"] = (home / "config.toml").read_text()
             seen.append(message)
             if "id" not in message:
                 continue

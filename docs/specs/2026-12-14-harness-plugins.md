@@ -132,11 +132,17 @@ them.
   `request_user_input`.
 - **X-17.** Codex runs a hook only after the user trusts it. The trust is the
   hash of the hook, in `[hooks.state."<key>"] trusted_hash` of `config.toml`.
-  RPC `hooks/list` gives the key and the current hash of each hook. A program
-  can write the trust, and the daemon reads it with no restart (probe). The
+  RPC `hooks/list` with `cwds` gives the key and the current hash of each
+  hook. The daemon reads the trust for a new thread without a restart. The
   current hash has two parts, `<declaration hash>/<content hash>`, and
   `config.toml` keeps them as `trusted_hash` and `trusted_content_hash`. The
-  content hash covers all files of the installed plugin version (source).
+  content hash includes the plugin manifest and the skills (source). A loaded
+  thread can keep the old content hash. Its `hooks/list` with `threadId` can
+  show a trusted hook because it checks only the declaration. When the hook
+  runs, Codex also checks the plugin files and can report
+  `plugin contents changed; hook approval required`. RPC `config/batchWrite`
+  with `{"edits": [], "reloadUserConfig": true}` reloads the user config for
+  all loaded threads without a file change (probe on 0.177.4 and 0.179.0).
 - **X-18.** A Codex plugin is a directory with `.codex-plugin/plugin.json`,
   and it can have `hooks/hooks.json` and `skills/`.
 - **X-19.** Codex installs a plugin only from a marketplace. A local
@@ -945,6 +951,13 @@ Hyperspace plugin that is not trusted, it writes
 plugin is the consent to its hooks, also after an update. The install changes
 only the keys of the Hyperspace plugin's hooks. It writes the file with an
 atomic rename, and it keeps all other content, comments and the file mode.
+
+After it installs the plugin or changes the trust, the client asks the running
+daemon of that Codex home to reload the user config (X-17). It uses the
+control socket and does not start a daemon. If the reload fails, the client
+logs a warning. The install stays in effect. To retry the reload, run
+`hyperspace harness install codex`. This command installs the plugin again and
+requests a reload even if the hashes are the same.
 
 ### Driver
 
