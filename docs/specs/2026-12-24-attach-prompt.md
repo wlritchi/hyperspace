@@ -13,17 +13,20 @@ bracketed paste. It loads only for the editor.
 
 The editor grows with the text up to 12 rows, then scrolls. The completion
 menu and notices appear directly below the text. Recent drafts appear above
-the editor on terminals with at least 11 rows. The draft selector also works
-on smaller terminals.
+the editor on terminals with at least 11 rows. The newest draft is at the
+bottom. The selector adds **New prompt** below it. Each press of ↑ from there
+selects the next older draft. The selector also works on smaller terminals.
 
 The user selects a host, a harness, a model, a workspace or a project at the
 cursor. The menu uses the fuzzy match of the attach selectors. An exact name
-comes first. The user can select a harness or model before the host. A host
-change can change the default harness. It keeps an explicit harness choice.
-The editor checks the combination before submission, also for saved drafts.
-The path choices come from the workspaces of the attach list and from local
-directory completion. A remote host can give its home directory for `~`. The
-header shows the resolved path.
+comes first. Plugins supply the harness aliases and model names. The editor
+offers them when at least one host has that harness. The user can select a
+harness or model before the host. A host change can change the default
+harness. It keeps an explicit harness choice. The editor checks the
+combination before submission, also for saved drafts. The path choices come
+from the workspaces of the attach list and from local directory completion. A
+remote host can give its home directory for `~`. The header shows the resolved
+path.
 
 The drafts use separate keys in the state database, each with the cache
 identity of the API and a random id. A draft holds the text, cursor,

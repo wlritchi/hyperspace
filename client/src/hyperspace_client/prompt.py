@@ -117,17 +117,22 @@ class Destinations:
                 choices.append(Option("workspace", name, path, path))
             return choices
 
-        for h in registry.harnesses():
-            if any(h.name in names for names in self.hosts.values()):
-                choices.append(Option("harness", h.name, h.name, h.display_name))
-                for alias, model in h.models.items():
-                    choices.append(
-                        Option("model", alias, model, f"{h.name} · {model}", h.name)
-                    )
+        # Show the available harnesses and hosts before the longer model lists.
+        available = {name for names in self.hosts.values() for name in names}
+        harnesses = [h for h in registry.harnesses() if h.name in available]
+        for h in harnesses:
+            choices.append(Option("harness", h.name, h.name, h.display_name))
         for name in self.hosts:
             choices.append(
                 Option("host", name, name, "this host" if name == self.local else "")
             )
+        for h in harnesses:
+            for alias in h.prompt_aliases:
+                choices.append(Option("harness", alias, h.name, h.display_name))
+            for alias, model in h.models.items():
+                choices.append(
+                    Option("model", alias, model, f"{h.name} · {model}", h.name)
+                )
         paths = list(self.workspaces(host)) if host in self.hosts else []
         if (
             home

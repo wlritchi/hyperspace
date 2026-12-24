@@ -718,7 +718,12 @@ text. For example, type `@astra @~/work Review the tests` to send
 `Review the tests` to Codex in `~/work` with model `gpt-6.3-astra`.
 
 - Select a harness such as `@codex` to use its default model. The installed
-  plugins supply the model names.
+  plugins supply harness aliases and model names.
+- Use `@agy`, `@gemini` or `@antigravity` for Antigravity CLI. To select a
+  model at the same time, use `@neon`, `@helium` or `@hydrogen` for High, or
+  `@carbon` for Medium. Add `-low`, `-medium`, `-high` or `-xhigh` to choose a
+  setting, for example `@neon-xhigh`. Carbon has no XHigh setting. The
+  orchestrators are `@orchestrator-neon` and `@orchestrator-carbon`.
 - Select a host such as `@laptop` before its workspace. A change of host
   clears the old path. Use `@work` for a known workspace called `work` or a
   local directory `~/work`. Use `@~/work` or `@/srv/work` for an explicit
@@ -732,10 +737,11 @@ backslash then Enter. Enter sends the message once and attaches to the
 session. With an empty editor and no model selection, Enter opens the harness
 to let you write the first message there.
 
-Recent drafts appear above the editor. With an empty prompt, press ↑ to
-preview the newest draft. From anywhere in the editor, Ctrl+R saves the
-current text and opens the draft list. Use ↑ and ↓ to preview a draft, then
-Enter to resume it or select **New prompt** to start another.
+The most recent draft sits just above the editor. From an empty prompt, press
+↑ once to preview the newest draft, twice for the second newest, and so on.
+From anywhere in the editor, Ctrl+R saves the current text and opens the list
+at **New prompt** at the bottom. Use ↑ and ↓ to preview a draft, then Enter to
+resume it. Press Enter on **New prompt** to start another.
 
 Esc saves a nonempty draft and leaves the editor. Ctrl+C cancels unsaved
 edits. Press Ctrl+D twice to delete a draft. The client stores drafts as plain

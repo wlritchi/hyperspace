@@ -105,10 +105,10 @@ def editor_app(
     def draft_rows() -> StyleAndTextTuples:
         rows: StyleAndTextTuples = []
         count = len(saved) + 1
-        # Row zero starts a fresh prompt. Only show it in the selector.
+        # Count up from the bottom. The selector adds row zero for a new prompt.
         height = draft_height()
         start = max(0, at - height + 1) if browsing else 1
-        for i in range(start, min(count, start + height)):
+        for i in reversed(range(start, min(count, start + height))):
             selected = browsing and i == at
             style = "reverse bold" if selected else ""
             if rows:
@@ -130,7 +130,7 @@ def editor_app(
 
     def completions() -> StyleAndTextTuples:
         rows: StyleAndTextTuples = []
-        compact = get_app().output.get_size().columns < 70
+        compact = get_app().output.get_size().columns < 80
         start = max(0, at - _ROWS + 1)
         for i in range(start, min(len(options), start + _ROWS)):
             opt = options[i]
@@ -144,7 +144,7 @@ def editor_app(
             if compact:
                 rows.append((style, f"@{line(opt.name)}  {opt.kind}  "))
             else:
-                rows.append((style, f"@{line(opt.name):<16}  {opt.kind:<10}  "))
+                rows.append((style, f"@{line(opt.name):<19}  {opt.kind:<10}  "))
             rows.append((style or "dim", printable(opt.detail).replace("\n", " ")))
         return rows
 
@@ -181,7 +181,10 @@ def editor_app(
         confirm = False
         error = ""
         step = -1 if event.key_sequence[-1].key in ("up", "c-p") else 1
-        at = (at + step) % (len(saved) + 1 if browsing else len(options))
+        if browsing:
+            at = (at - step) % (len(saved) + 1)
+        else:
+            at = (at + step) % len(options)
 
     def select() -> None:
         nonlocal error, options

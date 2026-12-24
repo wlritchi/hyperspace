@@ -76,6 +76,40 @@ def test_selectors_are_not_sent_to_the_harness(targets: Destinations) -> None:
     assert draft.text == "Check user@host and @unknown."
 
 
+@pytest.mark.parametrize("name", ["agy", "gemini", "antigravity"])
+def test_harness_aliases_reset_the_model(targets: Destinations, name: str) -> None:
+    targets.hosts = {HERE: ["codex", "agy"]}
+    draft = edit(targets, f"@astra @{name} task\r")
+    assert draft and (draft.harness, draft.model, draft.text) == ("agy", "", "task")
+
+
+@pytest.mark.parametrize(
+    "keys,model",
+    [
+        ("@neon ", "gemini-4-neon-high"),
+        ("@neo\t", "gemini-4-neon-high"),
+        ("@neon-xhigh ", "gemini-4-neon-xhigh"),
+        ("@carbon ", "gemini-4-carbon-medium"),
+        ("@helium ", "gemini-helium-high"),
+        ("@hydrogen ", "gemini-4-hydrogen-high"),
+        ("@orchestrator-neon ", "gemini-pro-orchestrator-neon"),
+        ("@orchestrator-carbon ", "gemini-pro-orchestrator"),
+    ],
+)
+def test_plugin_model_selects_its_harness(
+    targets: Destinations, keys: str, model: str
+) -> None:
+    targets.hosts = {HERE: ["codex", "agy"]}
+    draft = edit(targets, keys + "task\r")
+    assert draft and (draft.harness, draft.text) == ("agy", "task")
+    assert draft.request()["model"] == model
+
+
+def test_unavailable_harness_has_no_aliases_or_models(targets: Destinations) -> None:
+    draft = edit(targets, "@gemini @neon task\r")
+    assert draft and draft.text == "@gemini @neon task"
+
+
 def test_paths_and_changing_the_destination(targets: Destinations) -> None:
     (Path(targets.cwd) / "repo").mkdir()
     draft = edit(targets, "@repo hello\r")
@@ -103,13 +137,13 @@ def test_fresh_prompt_and_draft_switching(targets: Destinations) -> None:
     second = edit(targets, "second\r")
     assert second and second.text == "second" and second.host == HERE
     # Save a third, select the oldest and edit it at its saved cursor.
-    first = edit(targets, "third\x12\x10\r!\r")
+    first = edit(targets, "third\x12" + "\x10" * 3 + "\r!\r")
     assert first and first.text == "firs!t" and first.host == HOST
     assert first.model == "gpt-6.3-astra" and first.workspace == "/home/runner/code"
     assert [d.text for d in saved(targets)] == ["firs!t", "third", "second"]
     with closing(State(Path(targets.cwd))) as state:
         assert not Drafts(state, "another account").recent()
-    fresh = edit(targets, "\x12\x0e\x04\x04\x10\rfourth\r")
+    fresh = edit(targets, "\x12\x10\x04\x04\x0e\rfourth\r")
     assert fresh and fresh.text == "fourth"
     assert [d.text for d in saved(targets)] == ["fourth", "third", "second"]
 
@@ -189,13 +223,16 @@ def test_a_host_change_keeps_an_explicit_harness(targets: Destinations) -> None:
     assert draft.harness == "claude-code" and draft.host == HOST
 
 
-def test_up_from_an_empty_editor_resumes_the_newest_draft(
-    targets: Destinations,
+@pytest.mark.parametrize("steps", [1, 3, 7])
+def test_up_from_an_empty_editor_counts_drafts_from_the_newest(
+    targets: Destinations, steps: int
 ) -> None:
-    assert edit(targets, "older\x07") is None
-    assert edit(targets, "newest\x07") is None
-    draft = edit(targets, "\x1b[A\r!\r")
-    assert draft and draft.text == "newest!"
+    with closing(State(Path(targets.cwd))) as state:
+        drafts = Drafts(state, "test")
+        for i in range(8):
+            drafts.save(Draft(HERE, "codex", "/tmp", text=f"Draft {i}"))
+    draft = edit(targets, "\x1b[A" * steps + "\r\r")
+    assert draft and draft.text == f"Draft {8 - steps}"
 
 
 @pytest.mark.parametrize("height,width", [(13, 64), (40, 140)])
@@ -208,7 +245,7 @@ def test_layout_keeps_choices_next_to_the_prompt(
 
     targets.workspaces = lambda _: ["/one/repo", "/two/repo"]
     frames: list[list[str]] = []
-    keys = iter(["Check @repo ", "\x17@" + "\x0e" * 5])
+    keys = iter(["\x12", "\x07", "Check @repo ", "\x17@" + "\x0e" * 5])
     with (
         closing(State(Path(targets.cwd))) as state,
         create_pipe_input() as inp,
@@ -234,15 +271,20 @@ def test_layout_keeps_choices_next_to_the_prompt(
         app.after_render += capture
         app.run()
 
-    blank, ambiguous, scrolled = frames
+    blank, selector, _, ambiguous, scrolled = frames
 
     def row(lines: list[str], text: str) -> int:
         return next(i for i, value in enumerate(lines) if text in value)
 
     assert (
-        row(blank, "Second draft")
-        < row(blank, "First draft")
+        row(blank, "First draft")
+        < row(blank, "Second draft")
         < row(blank, "New session")
+    )
+    assert (
+        row(selector, "First draft")
+        < row(selector, "Second draft")
+        < row(selector, "› + New prompt")
     )
     assert blank[row(blank, "New session")].startswith("  ")
     prompt = row(ambiguous, "Check @repo")
