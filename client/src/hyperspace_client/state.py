@@ -179,6 +179,13 @@ class State:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._db = sqlite3.connect(directory / "state.sqlite3", timeout=30)
         self._db.row_factory = sqlite3.Row
+        # The last connection to close does a checkpoint. It holds an
+        # exclusive lock on the file until the checkpoint is complete. On a
+        # slow volume that takes seconds, and an open in that time fails at
+        # its WAL timeout. With this setting, the WAL file stays after the
+        # last close. The automatic checkpoint after a commit still limits
+        # its size, and that checkpoint does not block readers.
+        self._db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         try:
             self._use_wal(wal_timeout)
         except BaseException:

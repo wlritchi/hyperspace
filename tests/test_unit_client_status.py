@@ -540,6 +540,17 @@ def test_the_change_of_a_file_with_data_to_wal_mode_flushes(
     assert "PRAGMA synchronous = OFF" not in statements[:change]
 
 
+def test_the_last_close_does_not_checkpoint(tmp_path: Path) -> None:
+    state = State(tmp_path)
+    state.put("k", "v")
+    state.close()
+    # A checkpoint on close removes the WAL file.
+    assert (tmp_path / "state.sqlite3-wal").stat().st_size > 0
+    again = State(tmp_path)
+    assert again.get("k") == "v"
+    again.close()
+
+
 def _delete_mode_file(directory: Path) -> None:
     directory.mkdir()
     db = sqlite3.connect(directory / "state.sqlite3")
