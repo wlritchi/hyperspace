@@ -12,6 +12,8 @@ import fcntl
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -449,6 +451,93 @@ def test_simultaneous_first_opens_of_a_new_file(tmp_path: Path) -> None:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
             assert not thread.is_alive(), round_
         assert errors == [], round_
+
+
+# A child process that opens the state file at a given time. It acts as on a
+# slow volume: if the connection flushes, the change to WAL mode takes
+# longer than the timeout of the open.
+_SLOW_VOLUME_OPEN = """
+import sqlite3, sys, time
+from pathlib import Path
+from hyperspace_client.state import State
+
+connect = sqlite3.connect
+
+def slow_volume(*args, **kwargs):
+    conn = connect(*args, **kwargs)
+    flushes = [True]
+
+    def trace(sql):
+        if sql == "PRAGMA synchronous = OFF":
+            flushes[0] = False
+        elif sql == "PRAGMA journal_mode = WAL" and flushes[0]:
+            time.sleep(2)
+
+    conn.set_trace_callback(trace)
+    return conn
+
+sqlite3.connect = slow_volume
+time.sleep(max(0.0, float(sys.argv[2]) - time.time()))
+State(Path(sys.argv[1]), wal_timeout=1).close()
+"""
+
+
+def test_simultaneous_first_opens_from_processes_on_a_slow_volume(
+    tmp_path: Path,
+) -> None:
+    # Processes, not threads: SQLite and flock share some lock state among
+    # the connections of one process.
+    start = time.time() + 1.5
+    children = [
+        subprocess.Popen(
+            [sys.executable, "-c", _SLOW_VOLUME_OPEN, str(tmp_path / "s"), str(start)],
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(6)
+    ]
+    errors: list[str] = []
+    for child in children:
+        _, stderr = child.communicate(timeout=30)
+        if child.returncode != 0:
+            errors.append(stderr)
+    assert errors == []
+    db = sqlite3.connect(tmp_path / "s" / "state.sqlite3")
+    assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    db.close()
+
+
+def _traced_connect(monkeypatch: pytest.MonkeyPatch, statements: list[str]) -> None:
+    connect = sqlite3.connect
+
+    def traced(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+
+
+def test_the_change_of_a_new_file_to_wal_mode_does_not_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    statements: list[str] = []
+    _traced_connect(monkeypatch, statements)
+    State(tmp_path / "s").close()
+    change = statements.index("PRAGMA journal_mode = WAL")
+    assert "PRAGMA synchronous = OFF" in statements[:change]
+    assert "PRAGMA synchronous = NORMAL" in statements[change:]
+
+
+def test_the_change_of_a_file_with_data_to_wal_mode_flushes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _delete_mode_file(tmp_path / "s")
+    statements: list[str] = []
+    _traced_connect(monkeypatch, statements)
+    State(tmp_path / "s").close()
+    change = statements.index("PRAGMA journal_mode = WAL")
+    assert "PRAGMA synchronous = OFF" not in statements[:change]
 
 
 def _delete_mode_file(directory: Path) -> None:

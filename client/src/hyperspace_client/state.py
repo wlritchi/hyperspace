@@ -112,7 +112,8 @@ _LOCK_POLL = 0.1
 # The longest wait to set WAL mode, for the file lock and the change
 # together. It is less than the shortest hook timeout in the plugin.
 _WAL_TIMEOUT = 5.0
-# The change to WAL mode is fast, thus the tries for its lock are frequent.
+# The change of a new file to WAL mode does not flush (see `_use_wal`), thus
+# it is fast, and the tries for its lock are frequent.
 _WAL_POLL = 0.01
 # The errors from `flock` if the file system does not support it.
 _NO_FLOCK = frozenset({errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOLCK})
@@ -217,6 +218,16 @@ class State:
                     if self._is_wal():
                         return
                 self._busy_until(deadline)
+                # In a new file, the change writes the first page through a
+                # rollback journal, and with synchronous FULL it flushes the
+                # journal, the file and the directory. On a slow volume (for
+                # example a network block device under gVisor) each flush
+                # can take seconds, so the change can take longer than the
+                # timeout, and each opener that waits for the lock fails. A
+                # new file has no data to lose, so do not flush it. The
+                # caller sets synchronous NORMAL after the change.
+                if self._db.execute("PRAGMA page_count").fetchone()[0] == 0:
+                    self._db.execute("PRAGMA synchronous = OFF")
                 self._db.execute("PRAGMA journal_mode = WAL")
             finally:
                 os.close(fd)
