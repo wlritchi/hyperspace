@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 15 of the interface (`API_VERSION`). The `hooks` part
+This is version 16 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -94,7 +94,7 @@ __all__ = [
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 15
+API_VERSION = 16
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -1176,6 +1176,9 @@ class Harness:
     # Serve the native footer on stdin and stdout. Each read names the
     # displayed session, which can change while the process runs.
     statusline: Callable[[StatusLine], None] | None = None
+    # Short names for models and extra names for the harness in the prompt editor.
+    models: Mapping[str, str] = field(default_factory=dict[str, str])
+    prompt_aliases: tuple[str, ...] = ()
 
     @property
     def process_noun(self) -> str:

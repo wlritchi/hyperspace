@@ -702,23 +702,59 @@ The remote host needs a client with remote attach, and your own SSH keys or
 Kubernetes access (`pods/exec`) give the access. See the
 [remote attach spec](specs/2026-12-01-remote-attach.md).
 
-`n` in the list starts a new session and attaches to it. Select the host (only
-if a different host is reachable) and the workspace: the current directory, a
-workspace of an open session on that host, or a path that you type. The
-session starts with no first message: type it in Claude Code. If you leave
-Claude Code before you send a message, the command removes the new job. On the
-command line, `hyperspace attach --new [--host H] [--workspace W]` does the
-same. A new session on a different host needs a client with `attach --new` on
-that host. If Claude Code does not trust the workspace, the command shows the
-trust dialog of Claude Code, also when it resumes a session. See the
-[attach new session spec](specs/2026-12-03-attach-new-session.md).
+### Start a session
 
-If the selected host can also run agy sessions, the command asks for the
-harness after the host. The first row is your last choice. A new agy session
-starts in the tmux server of Hyperspace, with no first message. If you leave
-agy (Ctrl+Z) before you send a message, the command stops it. `--harness agy`
-gives the harness on the command line. See the
-[attach new harness spec](specs/2026-12-11-attach-new-harness.md).
+Press `n` in the list or run `hyperspace attach --new`. Both open a blank
+editor. Type the first message immediately. The heading shows where it will
+run. By default the session starts on this host in the current directory, with
+the last harness you selected if available. In the project tree, the selected
+session is the default project. You can set the initial values with `--host`,
+`--workspace`, `--harness` and `--project`.
+
+Type `@` at the start of a word to see choices. Use ↑ and ↓, then Tab or
+Enter. Space accepts a unique exact name. The selected value moves to the
+heading and the word leaves the message. Esc closes the menu and keeps the
+text. For example, type `@astra @~/work Review the tests` to send
+`Review the tests` to Codex in `~/work` with model `gpt-6.3-astra`.
+
+- Select a harness such as `@codex` to use its default model. The installed
+  plugins supply harness aliases and model names.
+- Use `@agy`, `@gemini` or `@antigravity` for Antigravity CLI. To select a
+  model at the same time, use `@neon`, `@helium` or `@hydrogen` for High, or
+  `@carbon` for Medium. Add `-low`, `-medium`, `-high` or `-xhigh` to choose a
+  setting, for example `@neon-xhigh`. Carbon has no XHigh setting. The
+  orchestrators are `@orchestrator-neon` and `@orchestrator-carbon`.
+- Select a host such as `@laptop` before its workspace. A change of host
+  clears the old path. Use `@work` for a known workspace called `work` or a
+  local directory `~/work`. Use `@~/work` or `@/srv/work` for an explicit
+  path. A remote `~` needs the home directory from that host. Type
+  `@/srv/my\ repo` for a path with a space.
+- Select a project by title or short id, or use `@root`.
+
+Use the arrow keys, Home, End, Ctrl+A, Ctrl+E and Ctrl+W to edit. For a new
+line, use Shift+Enter if your terminal sends it separately, Ctrl+J, or a
+backslash then Enter. Enter sends the message once and attaches to the
+session. With an empty editor and no model selection, Enter opens the harness
+to let you write the first message there.
+
+The most recent draft sits just above the editor. From an empty prompt, press
+↑ once to preview the newest draft, twice for the second newest, and so on.
+From anywhere in the editor, Ctrl+R saves the current text and opens the list
+at **New prompt** at the bottom. Use ↑ and ↓ to preview a draft, then Enter to
+resume it. Press Enter on **New prompt** to start another.
+
+Esc saves a nonempty draft and leaves the editor. Ctrl+C cancels unsaved
+edits. Press Ctrl+D twice to delete a draft. The client stores drafts as plain
+text in its local state database, scoped to the server and credential. It
+removes a draft when the session starts. If a remote start loses its
+connection before confirmation, check the list before you send the draft
+again.
+
+A start with a message uses the checks of a direct launch on the selected
+host. The harness must trust the workspace. For a remote message, both hosts
+need a client with the [prompt editor](specs/2026-12-24-attach-prompt.md).
+
+### Backfill the status
 
 Sessions from before the session status have no status. To ask each one to set
 its own status, run the backfill on each host that has the sessions:

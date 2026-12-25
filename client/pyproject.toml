@@ -12,6 +12,7 @@ dependencies = [
     "zstandard>=0.23",
     "keyring>=25",
     "wcwidth>=0.7",
+    "prompt-toolkit>=3.0.52",
     "hyperspace-protocol",
 ]
 license = "CC0-1.0"

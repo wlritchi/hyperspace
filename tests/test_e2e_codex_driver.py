@@ -802,3 +802,61 @@ def test_a_restore_refuses_a_local_rollout_that_the_server_does_not_have(
     assert not local.exists()
     assert rollouts(laptop, ROOT) == [first, back]
     assert index_rows(laptop.home)[ROOT] == (str(back), 0)
+
+
+def test_native_prompt_launch_and_draft_recovery(laptop: Host) -> None:
+    from prompt_toolkit.application import create_app_session
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+
+    from hyperspace_client.prompt import Drafts
+
+    project = project_session(laptop)
+    drafts = Drafts(laptop.ctx.state, laptop.ctx.api.cache_identity)
+    ran: list[tuple[list[str], str]] = []
+
+    def run(argv: list[str], cwd: str) -> int:
+        # A failed attach must not re-send a prompt that already started.
+        assert not drafts.recent()
+        ran.append((argv, cwd))
+        return 1
+
+    actions = attach.Actions(
+        laptop.ctx,
+        {"codex": laptop.driver},
+        laptop.workspace,
+        harnesses=("codex",),
+        run=run,
+    )
+
+    def enter(keys: str) -> tuple[str | None, str | None]:
+        with (
+            create_pipe_input() as inp,
+            create_app_session(input=inp, output=DummyOutput()),
+        ):
+            inp.send_text(keys + "\x03")
+            return actions.compose(list, project=project)
+
+    laptop.driver.launches = False
+    message, sid = enter("@astra Check this\\\rand this too\r")
+    assert message and "launches are off" in message and sid is None
+    [saved] = drafts.recent()
+    assert saved.text == "Check this\nand this too"
+    assert saved.project == project and not ran
+
+    laptop.driver.launches = True
+    message, sid = enter("\x12\x0e\r\r")
+    assert message and "status 1" in message and sid is not None
+    assert laptop.requests("thread/start")[-1] == {
+        "cwd": laptop.workspace,
+        "model": "gpt-6.3-astra",
+    }
+    assert laptop.requests("turn/start")[-1] == {
+        "threadId": sid,
+        "input": [{"type": "text", "text": saved.text}],
+    }
+    assert ran == [
+        ([str(FAKE_CODEX), "resume", "-C", laptop.workspace, sid], laptop.workspace)
+    ]
+    laptop.sync(sid)
+    assert server_project(laptop, sid) == project

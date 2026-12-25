@@ -243,6 +243,7 @@ HARNESS = Harness(
     api_version=API_VERSION,
     name=NAME,
     display_name="Claude Code",
+    models={"opus": "opus", "sonnet": "sonnet", "haiku": "haiku"},
     files=_adapter,
     settings=SETTINGS,
     session_vars=SESSION_VARS,

@@ -309,7 +309,7 @@ full support, a change to the interface increments the version, and the
 plugins in this repository change with it. After that, a change that is not
 compatible increments it.
 
-### Interface version 15
+### Interface version 16
 
 Version 6 is the interface of phase 6 (see "Phases"). In version 2, the
 interface of phase 2, the `hooks` part translates hook payloads into the
@@ -338,7 +338,14 @@ gets a `StatusLine` for its harness. The plugin reads the displayed session ID
 from the native input and writes the result in the format of the harness. The
 kit does the bounded state read and formats the execution status. The other
 parts wrap the code of the built-in harnesses, so that the phases change no
-behavior. Version 15 is different from the sections below in these points:
+behavior.
+
+Version 16 adds two optional fields for the
+[prompt editor](2026-12-24-attach-prompt.md). The `models` mapping gives model
+IDs by short name. The `prompt_aliases` tuple gives extra names for the
+harness. Give the names without `@`. The editor stores the canonical harness
+name and clears any model choice when the user selects a harness by name or
+alias. Version 16 is different from the sections below in these points:
 
 - `current_session(env)` gives `Current(session_id, variable, direct)`. The
   core checks the session id, and an error names `variable`. The optional
@@ -1013,7 +1020,7 @@ The Codex driver is of the first kind: Codex keeps the sessions in the daemon.
   there is none, the TUI got no message: Codex wrote no rollout, and the
   daemon unloads the thread (X-12). `find_session` of the `NewStart` uses the
   same rule, so that the new thread gets its project soon after its first
-  message (see "Interface version 15"). The settle alone is too late: a TUI
+  message (see "Interface version 16"). The settle alone is too late: a TUI
   can stay attached for days.
 - `attach_argv`: `codex resume <args> -C <workspace> <sid>` for a thread, and
   `codex <args> -C <workspace>` for `attach --new`. If the Codex home of the
