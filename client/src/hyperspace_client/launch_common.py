@@ -67,7 +67,10 @@ RESUME_WAITING = (
     "tasks stopped. Set them up again if you still need them, then continue "
     "to wait."
 )
-RESUME_WAKE = "[hyperspace] Messages arrived while this session was stopped."
+RESUME_WAKE = (
+    "[hyperspace] Messages arrived, or a scheduled wake came due, while this "
+    "session was stopped."
+)
 
 # At most this many resumes of one session in RESUME_WINDOW seconds, so that a
 # session that stops at once is not resumed in a loop.

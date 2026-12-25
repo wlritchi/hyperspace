@@ -158,6 +158,7 @@ def server(tmp_path: Path) -> Iterator[Server]:
             "laptop": ("laptop", {"append", "read", "grant", "launch"}, "all"),
             "agent": ("agent-1", {"append", "read", "grant"}, "granted"),
             "sender": ("sender", {"wake"}, "own"),
+            "subspace": ("subspace", {"wake", "reopen"}, "own"),
             "other": ("other", {"launch"}, "own"),
         },
     )
@@ -3419,6 +3420,40 @@ def test_runner_resumes_pending_wake(
     assert "wake_request" not in state(ctx, sid)
     assert len(bg.calls) == 1
     sender.close()
+
+
+def test_a_scheduled_wake_resumes_a_done_session(
+    ctx: Context,
+    server: Server,
+    fake: FakeClaude,
+    host: Host,
+    tmp_path: Path,
+) -> None:
+    sid = held_session(ctx, fake, tmp_path / "workspace")
+    set_status(ctx, sid, "done", source_kind="agent")
+    # The body that subspace sends when a wake of the session comes due: the
+    # session reopens itself for its own wake.
+    body = {
+        "event": "wake",
+        "session": sid,
+        "handle": "",
+        "harness": HARNESS,
+        "pending": 1,
+        "items": [{"kind": "wake", "id": "w1", "due_at": 1766000000.0}],
+        "reopen": {"reason": "scheduled wake w1", "by": sid},
+    }
+    subspace = server.api("subspace")
+    assert subspace.wake(HARNESS, body)["verdict"] == "queued"
+    status = state(ctx, sid).get("status")
+    assert status is not None
+    assert (status["status"], status.get("note")) == (
+        "ready",
+        "reopened: scheduled wake w1",
+    )
+    bg, clock = Bg(), Clock()
+    launcher(ctx, host, Rm(ctx), clock, run_claude=bg).tick()
+    assert [argv[-1] for argv, _ in bg.calls] == [RESUME_WAKE]
+    subspace.close()
 
 
 @pytest.mark.parametrize("stay", [False, True])

@@ -897,6 +897,63 @@ def test_a_refused_reopen_writes_nothing(env: Env) -> None:
     assert state["status"]["status"] == "done"
 
 
+SCHEDULED = {"kind": "wake", "id": "0f3c9a7e2b", "due_at": 1766000000.0}
+SCHEDULED_REOPEN = {"reason": "scheduled wake 0f3c9a7e2b", "by": SID}
+
+
+def test_a_scheduled_wake_wakes_the_session(env: Env) -> None:
+    g = new_gen(env, "laptop", WS_LAPTOP)
+    append(env, "laptop", WS_LAPTOP, g, 0, b"one\n", activity=1)
+    # Subspace lists the due wakes first, then the messages, which have no
+    # `kind`. The session can have no handle. `pending` counts both.
+    r = wake(
+        env,
+        who="reopener",
+        handle="",
+        harness="claude-code",
+        pending=2,
+        items=[SCHEDULED, {"id": "m1", "from": OTHER_SID}],
+        reopen=SCHEDULED_REOPEN,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {"verdict": "queued"}
+    state = env.client.get(f"{S}/state", headers=env.h("laptop")).json()
+    assert state["wake_request"]["count"] == 2
+    # The session is not done, so the reopen changes nothing.
+    assert "status" not in state
+    # A body with only messages still records a wake.
+    r = wake(env, items=[{"id": "m2", "from": OTHER_SID}], pending=1)
+    assert r.json() == {"verdict": "queued"}, r.text
+
+
+def test_a_scheduled_wake_reopens_a_done_session(env: Env) -> None:
+    g = new_gen(env, "laptop", WS_LAPTOP)
+    append(env, "laptop", WS_LAPTOP, g, 0, b"one\n", activity=1)
+    r = env.client.post(
+        f"{S}/status",
+        headers=env.h("laptop"),
+        json=status_body(status="done", reason=None, note="merged"),
+    )
+    assert r.status_code == 200, r.text
+    r = wake(
+        env,
+        who="reopener",
+        pending=1,
+        items=[SCHEDULED],
+        reopen=SCHEDULED_REOPEN,
+    )
+    assert r.json() == {"verdict": "queued"}, r.text
+    state = env.client.get(f"{S}/state", headers=env.h("laptop")).json()
+    status = state["status"]
+    assert (status["status"], status["note"]) == (
+        "ready",
+        "reopened: scheduled wake 0f3c9a7e2b",
+    )
+    # The session reopens itself.
+    assert status["source"] == {"kind": "agent", "host": "subspace", "session_id": SID}
+    assert state["wake_request"]["count"] == 1
+
+
 @pytest.mark.parametrize(
     "body",
     [

@@ -232,7 +232,8 @@ Put the token and the URL `https://hyperspace.example.com/v1/wake/claude-code`
 in the wake configuration of subspace. A `wake` credential can call only the
 wake endpoint, so a leak of it exposes no transcript. With `reopen`, its
 senders can also reopen a `done` session on purpose; leave `reopen` out to
-refuse that.
+refuse that. A scheduled wake of subspace always asks to reopen its session,
+so without `reopen` such a wake gets `403` and never wakes the session.
 
 ### The `launch` scope
 
