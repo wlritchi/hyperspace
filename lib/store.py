@@ -3147,31 +3147,6 @@ class Store:
             ).fetchone()
         )
 
-    def _withdraw_requests(self, session: int, host: str) -> None:
-        # A concurrent answer either committed first or will fail its
-        # revision check. Leave pending replies in the history.
-        outstanding = self._db.execute(
-            "SELECT request_id, revision FROM request_events "
-            "WHERE session = ? AND current = 1 AND state IN ('open', 'acknowledged')",
-            (session,),
-        ).fetchall()
-        if outstanding:
-            row = self._db.execute(
-                "SELECT * FROM sessions WHERE id = ?", (session,)
-            ).fetchone()
-            for item in outstanding:
-                self._change_request(
-                    row,
-                    host,
-                    {
-                        "event_id": uuid.uuid4().hex,
-                        "operation": "withdraw",
-                        "request_id": item["request_id"],
-                        "base_revision": item["revision"],
-                        "text": "Session marked done",
-                    },
-                )
-
     # --- Status and liveness --------------------------------------------
 
     def _latest_status(self, session: int) -> tuple[StatusEvent, str | None] | None:
@@ -3221,6 +3196,13 @@ class Store:
     ) -> StatusEvent:
         """Add status event `seq` of a session. The caller holds the
         transaction and checked that `seq` comes next."""
+        # Request creation checks the session status under the same writer
+        # lock. Neither order can leave a done session with an open request.
+        if request["status"] == "done" and self._request_summary(session):
+            raise StoreError(
+                "outstanding_requests",
+                "resolve or withdraw outstanding requests before marking the session done",
+            )
         written = self._db.execute(
             """
             INSERT INTO status_events
@@ -3247,8 +3229,6 @@ class Store:
             "UPDATE sessions SET status = ? WHERE id = ?",
             (request["status"], session),
         )
-        if request["status"] == "done":
-            self._withdraw_requests(session, host)
         self._advance_copies("status_events", written)
         added = self._latest_status(session)
         assert added is not None

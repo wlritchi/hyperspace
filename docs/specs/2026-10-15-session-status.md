@@ -196,6 +196,12 @@ writer saw. The server accepts the write only if `base_seq` is the current
 `seq`. Otherwise it returns `409 stale_status` with the current status. The
 writer reads the current status and decides again.
 
+A `done` write also requires that the session have no outstanding
+[requests for the user](2026-12-24-requests.md). This applies to automatic and
+explicit writes. On `409 outstanding_requests`, the client drops the refused
+write and its declaration. For a queued explicit write, it gives the agent a
+notice. Resolve or withdraw the requests and try again.
+
 A sequence number, not the status value, is the base. A status value can
 change and come back (`done`, then `ready`, then `done`). A writer that saw
 only the first `done` must not be able to write over the second one.

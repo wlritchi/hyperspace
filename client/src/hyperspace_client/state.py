@@ -760,6 +760,22 @@ class State:
         body: dict[str, Any] = json.loads(row[0])
         return body, float(row[1])
 
+    def reject_done(self, harness: str, session_id: str, created: float) -> None:
+        """Forget a refused mark and its turn declaration together. A newer
+        queued write keeps its own declaration."""
+        with self._db:
+            removed = self._db.execute(
+                "DELETE FROM wanted_status WHERE harness = ? AND session_id = ? "
+                "AND created = ?",
+                (harness, session_id, created),
+            )
+            if removed.rowcount:
+                self._db.execute(
+                    "UPDATE sessions SET declared = NULL WHERE harness = ? "
+                    "AND session_id = ? AND json_extract(declared, '$.status') = 'done'",
+                    (harness, session_id),
+                )
+
     def drop_wanted_status(
         self, harness: str, session_id: str, created: float | None = None
     ) -> None:

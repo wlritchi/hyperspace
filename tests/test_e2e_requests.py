@@ -12,7 +12,7 @@ import pytest
 
 from _hs import Server, make_server
 from hyperspace_client.api import Api, ApiError
-from hyperspace_protocol import CAP_REQUESTS, RequestChange
+from hyperspace_protocol import CAP_REQUESTS, RequestChange, StatusRequest
 from store import SessionKey
 
 H = "claude-code"
@@ -316,6 +316,9 @@ def test_cli_round_trip(
         "port",
     )
     assert request("list", "--session", S) == [created]
+    assert cli.main(["done"]) == 1
+    assert "resolve or withdraw" in capsys.readouterr().err
+    assert request("list") == [created]
     assert cli.main(["status"]) == 0
     assert "ready:asked" in capsys.readouterr().out
     request(
@@ -388,22 +391,30 @@ def test_execution_and_attention_are_independent(server: Server) -> None:
             assert status_label(state, 0, 60) == "ready:asked"
 
 
-def test_done_withdraws_without_answer_and_reopening_starts_clear(
-    server: Server,
-) -> None:
+DONE: StatusRequest = {
+    "status": "done",
+    "explicit": True,
+    "source_kind": "user",
+    "base_seq": 0,
+}
+
+
+def test_done_requires_resolution_or_withdrawal(server: Server) -> None:
     api = server.api("laptop")
-    api.change_request(H, S, create())
-    api.change_request(H, S, create("a", "action"))
+    question = api.change_request(H, S, create())
+    action = api.change_request(H, S, create("a", "action"))
     ack = api.change_request(H, S, change("acknowledge", 1, "a"))
-    api.add_status(
-        H, S, {"status": "done", "explicit": True, "source_kind": "user", "base_seq": 0}
-    )
-    assert not list(api.requests(H, S))
+    with pytest.raises(ApiError, match="409 outstanding_requests"):
+        api.add_status(H, S, DONE)
+    assert "status" not in api.state(H, S)
+    assert list(api.requests(H, S, "history")) == [question, action, ack]
+    api.change_request(H, S, change("withdraw", 1))
+    with pytest.raises(ApiError, match="409 outstanding_requests"):
+        api.add_status(H, S, {**DONE, "explicit": False, "source_kind": "hook"})
+    assert list(api.requests(H, S)) == [ack]
+    api.change_request(H, S, change("resolve", 2, "a", text="Device detected"))
+    assert api.add_status(H, S, DONE)["seq"] == 1
     assert list(api.requests(H, S, "pending")) == [ack]
-    assert [e["state"] for e in api.requests(H, S, "history")][-2:] == [
-        "withdrawn",
-        "withdrawn",
-    ]
     with pytest.raises(ApiError, match="409 session_done"):
         api.change_request(H, S, create("new"))
     with pytest.raises(ApiError, match="409 stale_request"):
@@ -451,3 +462,29 @@ def test_event_ids_are_local_to_a_session(server: Server) -> None:
         api.change_request(harness, sid, create())
         api.change_request(harness, sid, change("withdraw", 1))
     assert api.state(H, S)["requests"]["urgent"] == 1
+
+
+def test_done_and_creation_are_serialized(server: Server) -> None:
+    marker, sender = server.api("laptop"), server.api("laptop")
+    barrier = threading.Barrier(2)
+
+    def attempt(mark: bool) -> str:
+        barrier.wait(timeout=5)
+        try:
+            if mark:
+                marker.add_status(H, S, DONE)
+            else:
+                sender.change_request(H, S, create())
+        except ApiError as exc:
+            return exc.code
+        return "ok"
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(attempt, [True, False]))
+    state = marker.state(H, S)
+    if results[0] == "ok":
+        assert results[1] == "session_done"
+        assert state["status"]["status"] == "done" and "requests" not in state
+    else:
+        assert results == ["outstanding_requests", "ok"]
+        assert "status" not in state and state["requests"]["outstanding"] == 1

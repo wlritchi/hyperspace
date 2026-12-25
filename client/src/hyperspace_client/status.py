@@ -564,7 +564,26 @@ def send_wanted(ctx: Context, session: LocalSession) -> None:
         }
         if fields not in sent:
             ctx.state.put(key, json.dumps([*sent, fields][-_MAX_SENT:]))
-        event = write(ctx, h, sid, request, base, record, replaced=[*earlier, *sent])
+        try:
+            event = write(
+                ctx, h, sid, request, base, record, replaced=[*earlier, *sent]
+            )
+        except ApiError as exc:
+            if exc.code != "outstanding_requests":
+                raise
+            # This refusal is final. Do not close the session on a later
+            # sync just because the user has since answered.
+            ctx.state.reject_done(h, sid, created)
+            if request["explicit"]:
+                ctx.state.add_notice(
+                    h,
+                    sid,
+                    "status",
+                    "[hyperspace] The session is still open. Resolve or withdraw "
+                    "outstanding requests before marking it done.",
+                    key=f"refused-done:{created}",
+                )
+            event = None
         sent = [e for e in _sent(ctx.state, key) if e != fields]
         if event is not None:
             sent = [*sent, {**fields, "seq": seq(event)}][-_MAX_SENT:]

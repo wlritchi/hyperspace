@@ -126,6 +126,7 @@ _STATUS = {
     "stale_snapshot": 409,
     "stale_request": 409,
     "request_closed": 409,
+    "outstanding_requests": 409,
     "already_acknowledged": 409,
     "stale_status": 409,
     "stale_project": 409,
