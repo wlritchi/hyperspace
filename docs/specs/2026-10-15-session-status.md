@@ -154,6 +154,10 @@ outcome.
   prompt).
 - `idle`: the agent ended its turn and did not mark the session `done`.
 
+[Requests for the user](2026-12-24-requests.md) can also make a session show
+`asked`. This display uses the outstanding count and leaves the status event
+and the reason of a synchronous prompt unchanged.
+
 `waiting` has a _wake_ kind. The wake kind decides whether a runner must keep
 or resume the process:
 

@@ -941,6 +941,10 @@ client does not send status events or heartbeats to a server without them. The
 manifest `revision` ignores status, liveness and `last_append`, so that a
 heartbeat or a status write does not make a restore stale.
 
+The server advertises `requests` for session requests, response history and
+counts in session state. See [requests for the user](2026-12-24-requests.md).
+The manifest revision ignores these counts.
+
 The server also advertises `list-cursor`. `GET /sessions` then takes
 `cursor=`, and its response has `next` when the list can have more sessions.
 The client reads the next page with `cursor=<next>` and the same filters. The
