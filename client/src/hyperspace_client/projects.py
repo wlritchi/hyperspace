@@ -278,16 +278,32 @@ def build(
     return tree
 
 
+def request_order(s: SessionSummary) -> tuple[int, str]:
+    """The oldest request in the highest priority group. Times are fixed-width UTC."""
+    summary = s["state"].get("requests")
+    if not summary or not summary["outstanding"]:
+        return (3, "")
+    if "oldest_urgent" in summary:
+        return (0, summary["oldest_urgent"])
+    if "oldest_blocked" in summary:
+        return (1, summary["oldest_blocked"])
+    return (2, summary["oldest"])
+
+
 def _sort_by_rollup(tree: Tree, rank: Callable[[SessionSummary], int]) -> None:
     """Sort each level of `tree` by the counts of each rank in a session and
-    its descendants. The sort is stable, so sessions with the same counts
-    stay in the sequence of the key of `build`."""
+    its descendants, after their highest request priority and oldest time.
+    Ties keep the sequence of the key of `build`."""
     sessions = [*tree.top, *(s for rows in tree.under.values() for s in rows)]
     ranks = sorted({rank(s) for s in sessions})
-    counts: dict[str, tuple[int, ...]] = {}
+    counts: dict[str, tuple[tuple[int, str], tuple[int, ...]]] = {}
     for s in sessions:
-        found = Counter(rank(x) for x in [s, *tree.descendants(s["session_id"])])
-        counts[s["session_id"]] = tuple(-found[r] for r in ranks)
+        branch = [s, *tree.descendants(s["session_id"])]
+        found = Counter(rank(x) for x in branch)
+        counts[s["session_id"]] = (
+            min(map(request_order, branch)),
+            tuple(-found[r] for r in ranks),
+        )
     tree.top.sort(key=lambda s: counts[s["session_id"]])
     for rows in tree.under.values():
         rows.sort(key=lambda s: counts[s["session_id"]])

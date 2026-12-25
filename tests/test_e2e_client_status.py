@@ -601,6 +601,54 @@ def test_write_during_a_long_sync_is_queued(
     assert server_status(ctx.api, sid)["wake"] == "message"
 
 
+def test_refused_queued_done_does_not_retry_after_the_user_answers(
+    ctx: Context, fake: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid, path = started_session(ctx, fake)
+    monkeypatch.setenv(SESSION_ENV, sid)
+    monkeypatch.setattr(cli_mod, "STATUS_LOCK_WAIT", 0)
+    before = server_status(ctx.api, sid)
+    ctx.api.change_request(
+        HARNESS,
+        sid,
+        {
+            "operation": "create",
+            "event_id": "q",
+            "request_id": "q",
+            "base_revision": 0,
+            "details": {
+                "kind": "question",
+                "prompt": "Which port?",
+                "priority": "normal",
+            },
+        },
+    )
+    mark = _request("done", sid, reason=None, wake=None, note=None, by_user=False)
+    with ctx.state.try_lock(HARNESS, sid) as locked:
+        assert locked
+        assert set_status(ctx, sid, mark) is None
+    sync(ctx, path)
+    assert ctx.state.wanted_status(HARNESS, sid) is None
+    assert ctx.state.session(HARNESS, sid).declared is None
+    assert server_status(ctx.api, sid) == before
+    (notice,) = ctx.state.take_notices(HARNESS, sid)
+    assert "still open" in notice
+    ctx.api.change_request(
+        HARNESS,
+        sid,
+        {
+            "operation": "respond",
+            "event_id": "reply",
+            "request_id": "q",
+            "base_revision": 1,
+            "text": "B",
+        },
+    )
+    hook(ctx, fake, sid, "Stop")
+    sync(ctx, path)
+    assert server_status(ctx.api, sid)["status"] == "ready"
+
+
 def test_write_before_the_first_sync_is_queued(
     ctx: Context, fake: FakeClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -297,3 +297,42 @@ def test_recently_done_rows_follow_the_groups(state: State) -> None:
     assert p._main(screen) == 0  # pyright: ignore[reportPrivateUsage]
     text = [x.strip() for x in screen.lines.values()]
     assert text[1] == "This host" and text[3] == "Recently done"
+
+
+@pytest.mark.usefixtures("no_terminal")
+def test_oldest_request_in_each_priority_group_includes_collapsed_rows(
+    state: State,
+) -> None:
+    parent = session("parent", last=1)
+    child = session("child", under=parent)
+    deep = session("deep", under=child)
+    urgent = session("urgent", last=59)
+    blocked = session("blocked", last=58)
+    other = session("other", last=57)
+    idle = session("idle", status="ready", reason="asked")
+    for row, when, high, blocks in [
+        (deep, 4, 1, 0),
+        (urgent, 5, 1, 1),
+        (blocked, 2, 0, 1),
+        (other, 1, 0, 0),
+    ]:
+        stamp = f"2026-12-20T00:00:0{when}Z"
+        counts: Any = {
+            "outstanding": 1,
+            "oldest": stamp,
+            "urgent": high,
+            "blocked": blocks,
+        }
+        if high:
+            counts["oldest_urgent"] = stamp
+        if blocks:
+            counts["oldest_blocked"] = stamp
+        row["state"]["requests"] = counts
+    p, _ = picker([idle, other, blocked, urgent, parent, child, deep], state)
+    assert titles(p) == ["parent", "urgent", "blocked", "other", "idle"]
+    screen = Screen(-1, ord("q"))
+    assert p._main(screen) == 0
+    line = next(x for x in screen.lines.values() if "parent" in x)
+    assert "1 asked !1" in line
+    p.by_time = True
+    assert titles(p)[0] == "urgent"

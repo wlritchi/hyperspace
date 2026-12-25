@@ -146,6 +146,7 @@ def test_auth(env: Env) -> None:
             "projects",
             "search",
             "passages",
+            "requests",
         ],
     }
 

@@ -65,6 +65,7 @@ from hyperspace_client.status import (
     printable,
     queue,
     seq,
+    with_requests,
     write,
     write_outside,
 )
@@ -81,10 +82,12 @@ from hyperspace_protocol import (
     CAP_LAUNCH,
     CAP_LIST_CURSOR,
     CAP_PROJECTS,
+    CAP_REQUESTS,
     CAP_SEARCH,
     CAP_SESSION_ORIGIN,
     CAP_SESSION_STATUS,
     MAX_LAUNCH_PROMPT,
+    REQUEST_KINDS,
     ROOT,
     SNIPPET_END,
     SNIPPET_START,
@@ -98,6 +101,7 @@ from hyperspace_protocol import (
     SessionSummary,
     StatusEvent,
     ValidationError,
+    validate_request_change,
     validate_root_request,
     validate_session_id,
     validate_status_request,
@@ -531,6 +535,10 @@ def _event_label(event: StatusEvent | None) -> str:
 def status_label(state: SessionStateBody, now: float, stalled_after: float) -> str:
     """The STATUS column: the status, or a state that combines status and
     liveness (see "Liveness" in the session status spec)."""
+    return with_requests(_execution_label(state, now, stalled_after), state)
+
+
+def _execution_label(state: SessionStateBody, now: float, stalled_after: float) -> str:
     event = state.get("status")
     live = state.get("liveness")
     label = _event_label(event)
@@ -603,10 +611,12 @@ def status_row(
 
 def _print_status_table(sessions: list[SessionSummary], stalled_after: float) -> None:
     now = time.time()
-    rows = [status_row(s, now, stalled_after) for s in sessions]
-    rows.sort(key=lambda r: (r[0], r[1]))
+    rows = [
+        (projects.request_order(s), status_row(s, now, stalled_after)) for s in sessions
+    ]
+    rows.sort(key=lambda r: (r[0], r[1][:2]))
     header = ["SESSION", "STATUS", "WHERE", "AGE", "TITLE", "NOTE"]
-    _print_table([header] + [r[2] for r in rows])
+    _print_table([header] + [row[2] for _, row in rows])
 
 
 def cmd_ls(args: argparse.Namespace, cfg: Config) -> int:
@@ -641,7 +651,17 @@ def cmd_ls(args: argparse.Namespace, cfg: Config) -> int:
             else:
                 _print_tree(sessions, root, args.stalled_after * 60)
             return 0
-        if args.all_pages:
+        if (
+            args.open
+            and not args.json
+            and not args.all_pages
+            and api.has_capability(CAP_REQUESTS)
+        ):
+            # An older request can be outside the first page of recent activity.
+            sessions = sorted(
+                api.all_sessions(None, **filters), key=projects.request_order
+            )[: args.limit or LS_LIMIT]
+        elif args.all_pages:
             sessions = list(api.all_sessions(args.limit, **filters))
             if len(sessions) >= MAX_PAGE and not api.has_capability(CAP_LIST_CURSOR):
                 print(
@@ -727,7 +747,9 @@ def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
     print(f"state     {state['state']}")
     status = state.get("status")
     if status is not None:
-        print(f"status    {_status_line(status)}")
+        print(f"status    {_status_line(status, state)}")
+    elif state.get("requests"):
+        print(f"status    {with_requests('-', state)}")
     print(f"lease     {lease['state']} {lease.get('host', '')} since {lease['since']}")
     liveness = state.get("liveness")
     if liveness is not None:
@@ -987,14 +1009,17 @@ def set_status(
         return event
 
 
-def _status_line(event: StatusEvent) -> str:
+def _status_line(event: StatusEvent, state: SessionStateBody | None = None) -> str:
     source = event["source"]
     by = f"{source['kind']} on {source['host']}"
     if "session_id" in source:
         by += f" (session {source['session_id']})"
     note = event.get("note")
     note = f": {note}" if note else ""
-    return printable(f"{_event_label(event)}{note} [{by}, {event['received'][:16]}]")
+    label = _event_label(event)
+    if state is not None:
+        label = with_requests(label, state)
+    return printable(f"{label}{note} [{by}, {event['received'][:16]}]")
 
 
 def _write_all(
@@ -1085,7 +1110,9 @@ def cmd_status(args: argparse.Namespace, cfg: Config) -> int:
             print(json.dumps(state, indent=2))
             return 0
         event = state.get("status")
-        print(_status_line(event) if event else "no status")
+        print(
+            _status_line(event, state) if event else with_requests("no status", state)
+        )
         live = state.get("liveness")
         if live is not None:
             print(f"liveness  {live['state']} on {live['host']} since {live['since']}")
@@ -1542,6 +1569,76 @@ def _move(
             )
         )
     return 1 if failed else 0
+
+
+def cmd_request(args: argparse.Namespace, cfg: Config) -> int:
+    """List requests or submit one event. Never retry against a newer revision."""
+    current = _current_for(cfg)
+    url, token = cfg.require_server()
+    with Api(url, token) as api:
+        api.require_capability(CAP_REQUESTS)
+        if args.operation == "list" and args.all_sessions:
+            if args.view != "open":
+                raise Exit(2, "--all-sessions lists outstanding requests only")
+            found = [
+                {"harness": s["harness"], "session_id": s["session_id"], **event}
+                for s in api.all_sessions()
+                if s["state"].get("requests")
+                for event in api.requests(s["harness"], s["session_id"])
+            ]
+            found.sort(
+                key=lambda e: (
+                    0
+                    if e["state"] == "open" and e["details"]["priority"] == "urgent"
+                    else 1
+                    if "blocks" in e["details"]
+                    else 2,
+                    e["created"],
+                )
+            )
+            print(json.dumps(found, indent=2))
+            return 0
+        harness, sid = resolve_session(
+            api, args.session or _target(None, current), current
+        )
+        if args.operation == "list":
+            print(json.dumps(list(api.requests(harness, sid, args.view)), indent=2))
+            return 0
+        if os.environ.get(launch_common.SELF_ONLY_ENV) == "1":
+            raise Exit(2, "a status backfill cannot change requests")
+        event_id = args.event_id if args.event_id is not None else uuid.uuid4().hex
+        body: dict[str, Any] = {
+            "operation": args.operation,
+            "event_id": event_id,
+            "request_id": getattr(args, "request_id", event_id),
+            "base_revision": getattr(args, "revision", 0),
+        }
+        if args.operation in ("create", "amend"):
+            body["details"] = {
+                k: v
+                for k, v in vars(args).items()
+                if k in ("kind", "prompt", "choices", "context", "priority", "blocks")
+                and v is not None
+            }
+        else:
+            for field in ("text", "choice"):
+                if getattr(args, field, None) is not None:
+                    body[field] = getattr(args, field)
+        try:
+            change = validate_request_change(body)
+        except ValidationError as exc:
+            raise Exit(2, str(exc)) from None
+        try:
+            receipt = api.change_request(harness, sid, change)
+        except (httpx.HTTPError, ApiError) as exc:
+            if isinstance(exc, ApiError) and exc.status < 500:
+                raise
+            raise Exit(
+                1,
+                f"submission unconfirmed. Retry the same command with --event-id {event_id} ({_error_message(exc)})",
+            ) from None
+        print(json.dumps(receipt, indent=2))
+        return 0
 
 
 def cmd_project(args: argparse.Namespace, cfg: Config) -> int:
@@ -2945,6 +3042,56 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_show)
 
+    requests = sub.add_parser("request", help="manage session requests (JSON output)")
+    requests.set_defaults(func=cmd_request)
+    operations = requests.add_subparsers(dest="operation", required=True)
+    p = operations.add_parser(
+        "list", help="show outstanding requests, history or pending replies"
+    )
+    target = p.add_mutually_exclusive_group()
+    target.add_argument("--session", help="default: the current session")
+    target.add_argument(
+        "--all-sessions",
+        action="store_true",
+        help="rank outstanding requests across readable sessions",
+    )
+    p.add_argument("--view", choices=("open", "history", "pending"), default="open")
+    for op, help_text in (
+        ("create", "open a question, action or notice"),
+        ("amend", "replace all details of an outstanding request"),
+        ("withdraw", "withdraw an obsolete request"),
+        ("acknowledge", "stop escalation and clear a notice"),
+        ("respond", "answer a question with a choice, text or both"),
+        ("complete", "confirm completion of an action"),
+        ("resolve", "record an observation or a resolution in conversation"),
+    ):
+        p = operations.add_parser(op, help=help_text)
+        p.add_argument("--session", help="default: the current session")
+        p.add_argument("--event-id", help="reuse this id only for an identical retry")
+        if op != "create":
+            p.add_argument("request_id")
+            p.add_argument(
+                "--revision", type=int, required=True, help="the revision you saw"
+            )
+        if op in ("create", "amend"):
+            p.add_argument("kind", choices=REQUEST_KINDS)
+            p.add_argument("prompt")
+            p.add_argument("--context")
+            p.add_argument(
+                "--choice",
+                dest="choices",
+                action="append",
+                help="suggested answer (repeatable)",
+            )
+            p.add_argument("--blocks", help="which work needs this request")
+            p.add_argument("--priority", choices=("normal", "urgent"), default="normal")
+        else:
+            p.add_argument(
+                "--text", required=op == "resolve", help="answer, comment or reason"
+            )
+            if op == "respond":
+                p.add_argument("--choice", help="one of the suggested answers")
+
     p = sub.add_parser(
         "project",
         help="show the project of a session, or move sessions to a project",
@@ -3155,7 +3302,7 @@ def main(argv: list[str] | None = None) -> int:
         message = _error_message(exc)
         if quiet:
             log.warning("%s: %s", type(exc).__name__, message)
-            if not service:
+            if not service and args.command != "request":
                 return 0
         else:
             print(f"hyperspace: {message}", file=sys.stderr)

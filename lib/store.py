@@ -37,6 +37,7 @@ from hyperspace_protocol import (
     DEFAULT_HARNESSES,
     MAX_BODY,
     REOPEN_NOTE_PREFIX,
+    RESPONSE_OPERATIONS,
     ROOT,
     BlobManifest,
     BlobVersion,
@@ -64,6 +65,11 @@ from hyperspace_protocol import (
     ProjectRef,
     ProjectRequest,
     ReadScope,
+    RequestChange,
+    RequestEvent,
+    RequestPage,
+    RequestState,
+    RequestSummary,
     RootBody,
     RootEvent,
     RootRequest,
@@ -516,7 +522,45 @@ _MIGRATIONS: list[str] = [
         WHERE id = NEW.generation;
     END;
     """,
+    # Each row keeps the submitted change. The current flag and the delivery
+    # state are indexes into this history. Only create and amend store the
+    # details. Other events refer to the version that the sender saw.
+    """
+    CREATE TABLE request_events (
+        session INTEGER NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        event_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        details_seq INTEGER NOT NULL,
+        host TEXT NOT NULL,
+        received TEXT NOT NULL,
+        created TEXT NOT NULL,
+        state TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        urgent INTEGER NOT NULL,
+        blocked INTEGER NOT NULL,
+        current INTEGER NOT NULL,
+        delivery TEXT,
+        PRIMARY KEY (session, seq),
+        UNIQUE (session, event_id),
+        UNIQUE (session, request_id, revision)
+    );
+    CREATE UNIQUE INDEX request_current ON request_events (session, request_id)
+        WHERE current = 1;
+    CREATE INDEX request_outstanding ON request_events
+        (session, seq, created, kind, urgent, blocked)
+        WHERE current = 1 AND state IN ('open', 'acknowledged');
+    CREATE INDEX request_pending ON request_events (session, seq)
+        WHERE delivery = 'pending';
+    """,
 ]
+
+_REQUEST_SELECT = """
+    SELECT e.*, d.body AS definition FROM request_events e
+    JOIN request_events d ON d.session = e.session AND d.seq = e.details_seq
+"""
 
 # `recheck_conflict` compares two branches in pieces of this size.
 _COMPARE_WINDOW = 8 * 1024 * 1024
@@ -854,6 +898,35 @@ class _Gen:
 class _Step:
     gen: _Gen
     exit: int | None
+
+
+def _request_transition(event: RequestEvent, change: RequestChange) -> RequestState:
+    """Check a change to the current revision of an outstanding request."""
+    kind = event["details"]["kind"]
+    op = change["operation"]
+    if op == "amend":
+        if change["details"]["kind"] != kind:
+            raise ValidationError("cannot change the kind of a request")
+        return "open"
+    if op == "acknowledge":
+        if event["state"] == "acknowledged":
+            raise StoreError("already_acknowledged", "already acknowledged")
+        return "resolved" if kind == "notice" else "acknowledged"
+    if op == "withdraw":
+        return "withdrawn"
+    if op == "respond":
+        if kind != "question":
+            raise ValidationError("only a question takes an answer")
+        if "choice" in change and change["choice"] not in event["details"].get(
+            "choices", []
+        ):
+            raise ValidationError("unknown choice")
+    elif op == "complete":
+        if kind != "action":
+            raise ValidationError("only an action takes completion")
+    elif op != "resolve":
+        raise ValidationError("unknown request operation")
+    return "resolved"
 
 
 def _gen_from_row(row: sqlite3.Row) -> _Gen:
@@ -2578,6 +2651,9 @@ class Store:
             ).fetchall():
                 branches.extend(self._file_branches(f["id"])[1])
             body["branches"] = branches
+        summary = self._request_summary(session)
+        if summary is not None:
+            body["requests"] = summary
         latest = self._latest_status(session)
         if latest is not None:
             body["status"] = latest[0]
@@ -2931,6 +3007,146 @@ class Store:
             None,
         )
 
+    # --- Attention requests ----------------------------------------------
+
+    def _request_summary(self, session: int) -> RequestSummary | None:
+        row = self._db.execute(
+            """
+            SELECT count(*) AS outstanding, sum(urgent) AS urgent,
+                   sum(blocked) AS blocked, sum(kind = 'question') AS questions,
+                   sum(kind = 'action') AS actions, sum(kind = 'notice') AS notices,
+                   min(created) AS oldest,
+                   min(created) FILTER (WHERE urgent) AS oldest_urgent,
+                   min(created) FILTER (WHERE blocked) AS oldest_blocked
+            FROM request_events
+            WHERE session = ? AND current = 1 AND state IN ('open', 'acknowledged')
+            """,
+            (session,),
+        ).fetchone()
+        if not row["outstanding"]:
+            return None
+        return {k: v for k, v in dict(row).items() if v is not None}
+
+    @staticmethod
+    def _request_event(row: sqlite3.Row) -> RequestEvent:
+        event = json.loads(row["body"])
+        event["details"] = json.loads(row["definition"])["details"]
+        for key in ("revision", "created", "received", "host", "state", "delivery"):
+            if row[key] is not None:
+                event[key] = row[key]
+        return event
+
+    @_reading
+    def requests(self, key: SessionKey, view: str, after: int) -> RequestPage:
+        """Page through current requests, all events, or replies due for delivery."""
+        where = {
+            "open": "AND e.current = 1 AND e.state IN ('open', 'acknowledged')",
+            "history": "",
+            "pending": "AND e.delivery = 'pending'",
+        }[view]
+        rows = self._db.execute(
+            _REQUEST_SELECT
+            + f" WHERE e.session = ? AND e.seq > ? {where} ORDER BY e.seq LIMIT 51",
+            (self._require_session(key)["id"], after),
+        ).fetchall()
+        page: RequestPage = {"requests": [self._request_event(r) for r in rows[:50]]}
+        if len(rows) > 50:
+            page["next"] = rows[49]["seq"]
+        return page
+
+    def change_request(
+        self, key: SessionKey, host: str, change: RequestChange
+    ) -> RequestEvent:
+        """The access check, revision check, update and pending reply commit together."""
+        with self._tx():
+            row = self._require_session(key)
+            return self._change_request(row, host, change)
+
+    def _change_request(
+        self, session: sqlite3.Row, host: str, change: RequestChange
+    ) -> RequestEvent:
+        sid = session["id"]
+        rid = change["request_id"]
+        op = change["operation"]
+        body = json.dumps(change, sort_keys=True, ensure_ascii=False)
+        previous = self._db.execute(
+            _REQUEST_SELECT + " WHERE e.session = ? AND e.event_id = ?",
+            (sid, change["event_id"]),
+        ).fetchone()
+        if previous is not None:
+            if previous["body"] != body:
+                raise StoreError(
+                    "request_used", "event id already used for a different change"
+                )
+            return self._request_event(previous)
+
+        current = self._db.execute(
+            _REQUEST_SELECT
+            + " WHERE e.session = ? AND e.request_id = ? AND e.current = 1",
+            (sid, rid),
+        ).fetchone()
+        seq = self._db.execute(
+            "SELECT coalesce(max(seq), 0) + 1 FROM request_events WHERE session = ?",
+            (sid,),
+        ).fetchone()[0]
+        now = self.now()
+        state = "open"
+        if op == "create":
+            if session["status"] == "done":
+                raise StoreError("session_done", "reopen the session first")
+            created = now
+            details = change["details"]
+            details_seq = seq
+        else:
+            if current is None:
+                raise NotFound("request")
+            if current["revision"] != change["base_revision"]:
+                raise StoreError("stale_request", "read the request again")
+            if current["state"] not in ("open", "acknowledged"):
+                raise StoreError("request_closed", "request already closed")
+            created = current["created"]
+            event = self._request_event(current)
+            details = event["details"]
+            details_seq = current["details_seq"]
+            state = _request_transition(event, change)
+            if op == "amend":
+                details = change["details"]
+                details_seq = seq
+            self._db.execute(
+                "UPDATE request_events SET current = 0 WHERE session = ? AND seq = ?",
+                (sid, current["seq"]),
+            )
+        self._db.execute(
+            """
+            INSERT INTO request_events
+            (session, seq, event_id, request_id, revision, body, details_seq,
+             host, received, created, state, kind, urgent, blocked, current, delivery)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            """,
+            (
+                sid,
+                seq,
+                change["event_id"],
+                rid,
+                change["base_revision"] + 1,
+                body,
+                details_seq,
+                host,
+                now,
+                created,
+                state,
+                details["kind"],
+                state == "open" and details["priority"] == "urgent",
+                "blocks" in details,
+                "pending" if op in RESPONSE_OPERATIONS else None,
+            ),
+        )
+        return self._request_event(
+            self._db.execute(
+                _REQUEST_SELECT + " WHERE e.session = ? AND e.seq = ?", (sid, seq)
+            ).fetchone()
+        )
+
     # --- Status and liveness --------------------------------------------
 
     def _latest_status(self, session: int) -> tuple[StatusEvent, str | None] | None:
@@ -2980,6 +3196,13 @@ class Store:
     ) -> StatusEvent:
         """Add status event `seq` of a session. The caller holds the
         transaction and checked that `seq` comes next."""
+        # Request creation checks the session status under the same writer
+        # lock. Neither order can leave a done session with an open request.
+        if request["status"] == "done" and self._request_summary(session):
+            raise StoreError(
+                "outstanding_requests",
+                "resolve or withdraw outstanding requests before marking the session done",
+            )
         written = self._db.execute(
             """
             INSERT INTO status_events
@@ -4201,7 +4424,8 @@ class Store:
         state = {
             name: value
             for name, value in manifest["state"].items()
-            if name not in ("status", "liveness", "last_append", "wake_request")
+            if name
+            not in ("status", "liveness", "last_append", "wake_request", "requests")
         }
         hashed = {**manifest, "state": state}
         manifest["revision"] = hashlib.sha256(

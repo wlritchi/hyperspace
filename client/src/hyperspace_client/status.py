@@ -26,6 +26,7 @@ from hyperspace_client.state import SessionRecord, State
 from hyperspace_protocol import (
     CAP_SESSION_STATUS,
     MAX_STATUS_NOTE,
+    SessionStateBody,
     StatusEvent,
     StatusRequest,
 )
@@ -563,7 +564,26 @@ def send_wanted(ctx: Context, session: LocalSession) -> None:
         }
         if fields not in sent:
             ctx.state.put(key, json.dumps([*sent, fields][-_MAX_SENT:]))
-        event = write(ctx, h, sid, request, base, record, replaced=[*earlier, *sent])
+        try:
+            event = write(
+                ctx, h, sid, request, base, record, replaced=[*earlier, *sent]
+            )
+        except ApiError as exc:
+            if exc.code != "outstanding_requests":
+                raise
+            # This refusal is final. Do not close the session on a later
+            # sync just because the user has since answered.
+            ctx.state.reject_done(h, sid, created)
+            if request["explicit"]:
+                ctx.state.add_notice(
+                    h,
+                    sid,
+                    "status",
+                    "[hyperspace] The session is still open. Resolve or withdraw "
+                    "outstanding requests before marking it done.",
+                    key=f"refused-done:{created}",
+                )
+            event = None
         sent = [e for e in _sent(ctx.state, key) if e != fields]
         if event is not None:
             sent = [*sent, {**fields, "seq": seq(event)}][-_MAX_SENT:]
@@ -603,6 +623,24 @@ _ESCAPE = re.compile(
     "|\x1b[ -/]+[0-~]"
     "|\x1b[@-~]"
 )
+
+
+def with_requests(label: str, state: SessionStateBody) -> str:
+    """Add attention to a display label. Leave the execution event alone."""
+    summary = state.get("requests")
+    if not summary or not summary["outstanding"]:
+        return label
+    word, sep, rest = label.partition(",")
+    if word in ("ready", "ready:idle", "working"):
+        word = word.split(":")[0] + ":asked"
+    elif word == "-":
+        word = "asked"
+    counts = str(summary["outstanding"])
+    if summary["urgent"]:
+        counts += f" !{summary['urgent']}"
+    if summary["blocked"]:
+        counts += f" B{summary['blocked']}"
+    return f"{word}, {counts}{sep}{rest}"
 
 
 def printable(text: str) -> str:
