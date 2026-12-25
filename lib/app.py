@@ -79,6 +79,7 @@ from hyperspace_protocol import (
     validate_launch_session,
     validate_project_request,
     validate_project_target,
+    validate_request_change,
     validate_root_request,
     validate_session_id,
     validate_sha256,
@@ -123,6 +124,9 @@ _STATUS = {
     "conflicted": 409,
     "not_holder": 409,
     "stale_snapshot": 409,
+    "stale_request": 409,
+    "request_closed": 409,
+    "already_acknowledged": 409,
     "stale_status": 409,
     "stale_project": 409,
     "stale_root": 409,
@@ -1048,6 +1052,41 @@ def create_app(
         )
         return JSONResponse({"ok": True})
 
+    @authed("read")
+    async def get_requests(request: Request, principal: Principal) -> Response:
+        key = session_key(request, principal)
+        view = request.query_params.get("view", "open")
+        after = int_param(request, "after", 0) or 0
+        if view not in ("open", "history", "pending") or after >= 2**63:
+            raise ApiError("bad_request", "invalid request view or cursor")
+        page = await run_in_threadpool(
+            store.read_authorized,
+            key,
+            principal.host,
+            principal.read,
+            lambda: store.requests(key, view, after),
+            "requests",
+        )
+        return JSONResponse(page)
+
+    @authed("read", "append")
+    async def post_request(request: Request, principal: Principal) -> Response:
+        key = session_key(request, principal)
+        change = validate_request_change(await read_json(request))
+        if not limiter.add_bytes(
+            principal.credential, len(json.dumps(change).encode())
+        ):
+            raise ApiError("rate_limited", "daily byte quota is used up")
+        event = await run_in_threadpool(
+            store.existing_authorized,
+            key,
+            principal.host,
+            principal.read,
+            lambda: store.change_request(key, principal.host, change),
+            "requests",
+        )
+        return JSONResponse(event)
+
     @authed("append")
     async def post_status(request: Request, principal: Principal) -> Response:
         key = session_key(request, principal)
@@ -1559,6 +1598,8 @@ def create_app(
         Route(s, get_manifest, methods=["GET"]),
         Route(f"{s}/state", get_state, methods=["GET"]),
         Route(f"{s}/meta", post_meta, methods=["POST"]),
+        Route(f"{s}/requests", get_requests, methods=["GET"]),
+        Route(f"{s}/requests", post_request, methods=["POST"]),
         Route(f"{s}/status", post_status, methods=["POST"]),
         Route(f"{s}/project", post_project, methods=["POST"]),
         Route(f"{s}/lease/surrender", post_surrender, methods=["POST"]),

@@ -15,6 +15,7 @@ import zstandard
 from hyperspace_protocol import (
     API_PREFIX,
     CAP_LIST_CURSOR,
+    CAP_REQUESTS,
     CAP_RESTORE_PRECONDITION,
     CAP_WORKSPACE_UTF8,
     HEADER_ACTIVITY,
@@ -37,6 +38,9 @@ from hyperspace_protocol import (
     Manifest,
     ProjectEvent,
     ProjectRequest,
+    RequestChange,
+    RequestEvent,
+    RequestPage,
     RootBody,
     RootRequest,
     SearchMode,
@@ -370,6 +374,36 @@ class Api:
 
     def set_root(self, request: RootRequest) -> RootBody:
         return cast(RootBody, self._json("PUT", "/root", json=request))
+
+    def change_request(
+        self, harness: str, sid: str, change: RequestChange
+    ) -> RequestEvent:
+        self.require_capability(CAP_REQUESTS)
+        return cast(
+            RequestEvent,
+            self._json("POST", self._s(harness, sid) + "/requests", json=change),
+        )
+
+    def requests(
+        self, harness: str, sid: str, view: str = "open"
+    ) -> Iterator[RequestEvent]:
+        self.require_capability(CAP_REQUESTS)
+        after = 0
+        while True:
+            page = cast(
+                RequestPage,
+                self._json(
+                    "GET",
+                    self._s(harness, sid) + "/requests",
+                    params={"view": view, "after": after},
+                ),
+            )
+            yield from page["requests"]
+            if "next" not in page:
+                return
+            if page["next"] <= after:
+                raise ApiError(500, "invalid_cursor")
+            after = page["next"]
 
     def add_status(self, harness: str, sid: str, request: StatusRequest) -> StatusEvent:
         body = self._json("POST", self._s(harness, sid) + "/status", json=request)

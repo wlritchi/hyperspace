@@ -172,14 +172,16 @@ def test_the_migration_fills_the_frame_ends(
         db.execute("DROP TRIGGER segments_frame_end_insert")
         db.execute("DROP TRIGGER segments_frame_end_update")
         db.execute("ALTER TABLE generations DROP COLUMN frame_end")
-        db.execute("UPDATE schema_version SET version = ?", (len(_MIGRATIONS) - 1,))
+        db.execute("DROP TABLE request_events")
+        before = next(i for i, m in enumerate(_MIGRATIONS) if "COLUMN frame_end" in m)
+        db.execute("UPDATE schema_version SET version = ?", (before,))
     with open(log, "ab") as f:
         f.write(b"garbage from a write that did not commit")
     with caplog.at_level("INFO", "hyperspace.store"):
         s = Store(data, clock=Clock())
     # An operator sees why the first start after an upgrade is slow.
     n = len(_MIGRATIONS)
-    assert f"migrating the index from version {n - 1} to {n}" in caplog.text
+    assert f"migrating the index from version {before} to {n}" in caplog.text
     assert "migrated the index in " in caplog.text
     assert s.recover() == [g]
     assert log.stat().st_size == size

@@ -52,6 +52,7 @@ CAP_SEARCH = "search"
 # `GET /sessions/{harness}/{sid}/generations/{gen}/text`: the passages of a
 # range of a generation (see "Passage read" in the transcript search spec).
 CAP_PASSAGES = "passages"
+CAP_REQUESTS = "requests"
 CAPABILITIES = [
     CAP_WORKSPACE_UTF8,
     CAP_RESTORE_PRECONDITION,
@@ -66,6 +67,7 @@ CAPABILITIES = [
     CAP_PROJECTS,
     CAP_SEARCH,
     CAP_PASSAGES,
+    CAP_REQUESTS,
 ]
 
 # The project that means "the root session of the account". Session ids are
@@ -767,7 +769,153 @@ class ProjectRef(TypedDict):
     title: NotRequired[str]
 
 
+RequestKind = Literal["question", "action", "notice"]
+RequestState = Literal["open", "acknowledged", "resolved", "withdrawn"]
+RequestOperation = Literal[
+    "create", "amend", "acknowledge", "respond", "complete", "resolve", "withdraw"
+]
+REQUEST_KINDS: tuple[RequestKind, ...] = ("question", "action", "notice")
+RESPONSE_OPERATIONS = ("acknowledge", "respond", "complete")
+REQUEST_OPERATIONS = ("create", "amend", *RESPONSE_OPERATIONS, "resolve", "withdraw")
+
+
+class RequestDetails(TypedDict):
+    kind: RequestKind
+    prompt: str
+    priority: Literal["normal", "urgent"]
+    context: NotRequired[str]
+    choices: NotRequired[list[str]]
+    blocks: NotRequired[str]
+
+
+class _RequestFields(TypedDict):
+    """The create event id is also the request id."""
+
+    event_id: str
+    operation: RequestOperation
+    request_id: str
+    base_revision: int
+    choice: NotRequired[str]
+    text: NotRequired[str]
+
+
+class RequestChange(_RequestFields):
+    """One conditional write. Only create and amend supply details."""
+
+    details: NotRequired[RequestDetails]
+
+
+class RequestEvent(_RequestFields):
+    """The accepted change with the full details at this revision."""
+
+    details: RequestDetails
+    revision: int
+    state: RequestState
+    created: str
+    received: str
+    host: str
+    delivery: NotRequired[Literal["pending", "delivered"]]
+
+
+class RequestPage(TypedDict):
+    requests: list[RequestEvent]
+    next: NotRequired[int]
+
+
+class RequestSummary(TypedDict):
+    outstanding: int
+    urgent: int
+    blocked: int
+    questions: int
+    actions: int
+    notices: int
+    oldest: str
+    oldest_urgent: NotRequired[str]
+    oldest_blocked: NotRequired[str]
+
+
+def _request_text(value: object, name: str, limit: int = 8192) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise ValidationError(f"{name} must have 1 to {limit} characters of text")
+    if any(
+        (_is_control(c) and c not in "\n\t") or 0xD800 <= ord(c) <= 0xDFFF
+        for c in value
+    ):
+        raise ValidationError(f"invalid character in {name}")
+    return value
+
+
+def _request_details(value: Any) -> RequestDetails:
+    if not isinstance(value, dict):
+        raise ValidationError("details must be an object")
+    fields = cast(dict[str, Any], value)
+    if fields.keys() - {"kind", "prompt", "context", "blocks", "priority", "choices"}:
+        raise ValidationError("unknown request detail")
+    kind = fields.get("kind")
+    if kind not in REQUEST_KINDS:
+        raise ValidationError("kind must be question, action or notice")
+    priority = fields.get("priority", "normal")
+    if priority not in ("normal", "urgent"):
+        raise ValidationError("priority must be normal or urgent")
+    details: dict[str, Any] = {
+        "kind": kind,
+        "priority": priority,
+        "prompt": _request_text(fields.get("prompt"), "prompt"),
+    }
+    for name in ("context", "blocks"):
+        if name in fields:
+            details[name] = _request_text(fields[name], name)
+    if "choices" in fields:
+        choices = fields["choices"]
+        if (
+            kind != "question"
+            or not isinstance(choices, list)
+            or not 1 <= len(choices) <= 32
+        ):
+            raise ValidationError("only a question can have 1 to 32 choices")
+        labels = [_request_text(c, "choice", 256) for c in choices]
+        if len(set(labels)) != len(labels):
+            raise ValidationError("duplicate choice")
+        details["choices"] = labels
+    return cast(RequestDetails, details)
+
+
+def validate_request_change(value: dict[str, Any]) -> RequestChange:
+    """Reject fields that would lose part of an answer or change its meaning."""
+    op = value.get("operation")
+    if op not in REQUEST_OPERATIONS:
+        raise ValidationError("unknown request operation")
+    for name in ("event_id", "request_id"):
+        if not isinstance(value.get(name), str) or not _ID_RE.fullmatch(value[name]):
+            raise ValidationError(f"invalid {name}")
+    base = _nonnegative_int(value.get("base_revision"), "base_revision")
+    if op == "create":
+        if base or value["event_id"] != value["request_id"]:
+            raise ValidationError("create needs revision 0 and matching ids")
+    elif not base:
+        raise ValidationError("give the revision you saw")
+    change: dict[str, Any] = {
+        k: value[k] for k in ("operation", "event_id", "request_id", "base_revision")
+    }
+    if op in ("create", "amend"):
+        change["details"] = _request_details(value.get("details"))
+    else:
+        if "text" in value:
+            change["text"] = _request_text(value["text"], "text")
+        if op == "respond":
+            if "choice" in value:
+                change["choice"] = _request_text(value["choice"], "choice", 256)
+            elif "text" not in change:
+                raise ValidationError("an answer needs a choice or text")
+        if op == "resolve" and "text" not in change:
+            raise ValidationError("describe what resolved the request")
+    if value.keys() - change.keys():
+        raise ValidationError("unexpected field for this operation")
+    return cast(RequestChange, change)
+
+
 class SessionStateBody(TypedDict):
+    requests: NotRequired[RequestSummary]
     state: SessionState
     lease: Lease
     # Present for a conflicted session: the branches with activity.
