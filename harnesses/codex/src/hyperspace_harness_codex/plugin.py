@@ -15,7 +15,7 @@ from hyperspace_client.harness_api import (
     Setting,
     Vocabulary,
 )
-from hyperspace_harness_codex import driver, install, rollout, search
+from hyperspace_harness_codex import driver, install, rollout, search, statusline
 from hyperspace_harness_codex.files import LOGS, NAME, default_home
 from hyperspace_harness_codex.hooks import ASK_TOOL, Hooks
 from hyperspace_harness_codex.restore import CodexRestorer
@@ -167,6 +167,7 @@ HARNESS = Harness(
     settings=SETTINGS,
     session_vars=SESSION_VARS,
     current_session=current_session,
+    statusline=statusline.serve,
     vocabulary=VOCABULARY,
     attach_words=WORDS,
     hooks=Hooks,

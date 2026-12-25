@@ -50,6 +50,7 @@ from hyperspace_client.harness_api import (
     MissingPart,
     Restorer,
     Search,
+    StatusLine,
     SyncSteps,
     Trust,
     require,
@@ -2766,6 +2767,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_status)
 
+    p = sub.add_parser(
+        "statusline", help="serve the session status in a harness footer"
+    )
+    p.add_argument("--harness", required=True)
+    p.add_argument(
+        "--note-width",
+        type=int,
+        default=40,
+        help="maximum note width in columns (default: 40, 0 hides notes)",
+    )
+
     p = sub.add_parser("done", help="mark sessions done (default: this session)")
     p.add_argument("sessions", nargs="*", metavar="SESSION")
     p.add_argument("--note", help="one line: the outcome")
@@ -3065,6 +3077,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    # The footer must start even with no server configuration. It never
+    # opens the state database, sets up logging or prompts for credentials.
+    if args.command == "statusline":
+        harness = registry.find(args.harness)
+        if harness is None or harness.statusline is None:
+            print(f"no status line for harness {args.harness!r}", file=sys.stderr)
+            return 1
+        harness.statusline(StatusLine(harness.name, args.note_width))
+        return 0
     func: Callable[[argparse.Namespace, Config], int] = args.func
     # A hook must never fail the session, whatever the configuration, and the
     # harness shows what a hook writes to stderr.

@@ -247,6 +247,7 @@ HARNESS = Harness(
     settings=SETTINGS,
     session_vars=SESSION_VARS,
     current_session=current_session,
+    statusline=lambda line: line.command("session_id"),
     resolve_current=resolve_current,
     vocabulary=VOCABULARY,
     attach_words=WORDS,

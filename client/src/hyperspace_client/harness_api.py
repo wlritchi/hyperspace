@@ -7,7 +7,7 @@ entry point group `hyperspace.harnesses`. The client loads it with
 Only `files` is necessary. The client refuses an operation that needs a part
 that the plugin does not give.
 
-This is version 14 of the interface (`API_VERSION`). The `hooks` part
+This is version 15 of the interface (`API_VERSION`). The `hooks` part
 translates the hook payloads of the harness into the events of `HookEvent`,
 and `hook_core` does the work of each event. The `driver` part gives the
 primitives of "Drivers" in the spec, and `drivers` does the work of each
@@ -39,6 +39,7 @@ from hyperspace_client.kits.process import (
     session_vars,
     started_at,
 )
+from hyperspace_client.kits.statusline import StatusLine, shorten
 from hyperspace_client.kits.tmux import (
     SOCKET,
     SOCKET_ENV,
@@ -69,6 +70,7 @@ __all__ = [
     "SOCKET_ENV",
     "TMUX_CONF",
     "Pane",
+    "StatusLine",
     "Tmux",
     "TmuxError",
     "ancestors",
@@ -85,13 +87,14 @@ __all__ = [
     "record_lines",
     "replace_file",
     "session_vars",
+    "shorten",
     "started_at",
     "tmux_config",
 ]
 
 # The version of this interface. The client uses a plugin only if its
 # `api_version` is equal.
-API_VERSION = 14
+API_VERSION = 15
 
 FileKind = Literal["log", "blob"]
 # The suffix that the client adds to the name of a local copy that it moves
@@ -1170,6 +1173,9 @@ class Harness:
     # Why the sessions of the harness cannot be restored, moved or forked,
     # for a harness with no `restorer` part. "": the general refusal.
     no_restore: str = ""
+    # Serve the native footer on stdin and stdout. Each read names the
+    # displayed session, which can change while the process runs.
+    statusline: Callable[[StatusLine], None] | None = None
 
     @property
     def process_noun(self) -> str:

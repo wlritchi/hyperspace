@@ -37,6 +37,12 @@ skills. The launcher installs it, and updates it to each client version. To
 install it at once, run `hyperspace agy-plugin install`. See the
 [agy plugin spec](docs/specs/2026-12-11-agy-plugin.md).
 
+## Session status at the prompt
+
+Use the [optional status line](docs/statusline.md) in Codex CLI, Claude Code
+(including ccstatusline), or agy. It shows the execution state, reason or wake
+kind, and a short note for the session on the screen.
+
 ## Layout
 
 | Path              | Contents                                          |

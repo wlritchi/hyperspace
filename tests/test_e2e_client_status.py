@@ -740,3 +740,37 @@ def test_state_dir_is_shared_with_the_notice_hook(tmp_path: Path) -> None:
     # The plugin's notice.sh looks for flags in $XDG_STATE_HOME/hyperspace.
     state = State(tmp_path / "hyperspace")
     assert state.notice_flag("x") == tmp_path / "hyperspace" / "notify" / "x"
+
+
+def test_footer_transitions(
+    ctx: Context,
+    fake: FakeClaude,
+    server: Server,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hyperspace_client import api, config
+    from hyperspace_client.kits import statusline
+
+    sid, _ = started_session(ctx, fake)
+    monkeypatch.setattr(
+        config, "load", lambda: Config(url="http://localhost", token="test")
+    )
+    monkeypatch.setattr(api, "Api", lambda *a, **kw: server.api("laptop"))
+    monkeypatch.setattr(statusline, "REFRESH", 0)
+    line = statusline.StatusLine(HARNESS, 40)
+    assert line.read(sid).label == "ready:idle"
+    for word in ("working", "waiting:message", "ready:asked", "done"):
+        status, _, detail = word.partition(":")
+        request = _request(
+            status,
+            sid,
+            reason=detail if status == "ready" else None,
+            wake=detail if status == "waiting" else None,
+            note="check",
+            by_user=True,
+            current=sid,
+        )
+        set_status(ctx, sid, request, HARNESS)
+        item = line.read(sid)
+        assert item and (item.label, item.note) == (word, "check")
+    assert line.read("missing") is None

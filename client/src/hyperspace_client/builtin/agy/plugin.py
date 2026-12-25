@@ -179,6 +179,7 @@ HARNESS = Harness(
     settings=SETTINGS,
     session_vars=(SESSION_ENV,),
     current_session=current_session,
+    statusline=lambda line: line.command("conversation_id", "terminal_width"),
     vocabulary=VOCABULARY,
     attach_words=WORDS,
     restorer=_adapter,

@@ -11,6 +11,7 @@ dependencies = [
     "httpx>=0.27",
     "zstandard>=0.23",
     "keyring>=25",
+    "wcwidth>=0.7",
     "hyperspace-protocol",
 ]
 license = "CC0-1.0"
