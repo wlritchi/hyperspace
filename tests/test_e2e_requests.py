@@ -1,5 +1,6 @@
-"""Attention requests through the HTTP API."""
+"""Attention requests through the HTTP API and CLI."""
 
+import json
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -270,6 +271,121 @@ def test_requests_page_and_withdraw(server: Server) -> None:
     assert len(list(api.requests(H, S))) == 50
     assert len(list(api.requests(H, S, "history"))) == 52
     assert not list(api.requests(H, S, "pending"))
+
+
+def test_cli_round_trip(
+    server: Server,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from hyperspace_client import cli
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HYPERSPACE_CONFIG", str(tmp_path / "none.toml"))
+    monkeypatch.setenv("HYPERSPACE_URL", "http://127.0.0.1")
+    monkeypatch.setenv("HYPERSPACE_TOKEN", "token")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", S)
+    monkeypatch.setattr(cli, "Api", lambda *args: server.api("laptop"))
+
+    def request(*args: str) -> Any:
+        assert cli.main(["request", *args]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    api = server.api("laptop")
+    api.add_status(
+        H,
+        S,
+        {
+            "status": "ready",
+            "reason": "idle",
+            "base_seq": 0,
+            "source_kind": "hook",
+            "explicit": False,
+        },
+    )
+    created = request(
+        "create",
+        "question",
+        "Which?",
+        "--context",
+        "Port",
+        "--choice",
+        "A",
+        "--event-id",
+        "port",
+    )
+    assert request("list", "--session", S) == [created]
+    assert cli.main(["status"]) == 0
+    assert "ready:asked" in capsys.readouterr().out
+    request(
+        "amend",
+        "port",
+        "question",
+        "Where?",
+        "--revision",
+        "1",
+        "--blocks",
+        "work",
+        "--choice",
+        "B",
+    )
+    assert (
+        cli.main(["request", "respond", "port", "--revision", "1", "--text", "A"]) == 1
+    )
+    assert "stale_request" in capsys.readouterr().err
+    result = request("respond", "port", "--revision", "2", "--text", "Another port")
+    assert result["delivery"] == "pending"
+    assert request("list", "--view", "pending") == [result]
+    assert request("list") == []
+    assert cli.main(["ls", "--open"]) == 0
+    assert "ready:idle" in capsys.readouterr().out
+    request(
+        "create", "action", "Connect it", "--priority", "urgent", "--event-id", "plug"
+    )
+    api.add_metadata(H, "new", WS, {})
+    api.change_request(H, "new", create())
+    assert cli.main(["ls", "--open", "--limit", "1"]) == 0
+    assert S in capsys.readouterr().out
+    assert [r["session_id"] for r in request("list", "--all-sessions")] == [S, "new"]
+    request("acknowledge", "plug", "--revision", "1")
+    request("resolve", "plug", "--revision", "2", "--text", "Detected device")
+    obsolete = request("create", "notice", "No longer needed")
+    request("withdraw", obsolete["request_id"], "--revision", "1")
+    assert request("list") == []
+
+
+def test_execution_and_attention_are_independent(server: Server) -> None:
+    from hyperspace_client.cli import status_label
+
+    api = server.api("laptop")
+    for seq, (status, fields, label) in enumerate(
+        [
+            ("working", {}, "working:asked"),
+            ("waiting", {"wake": "message"}, "waiting:message"),
+            ("ready", {"reason": "idle"}, "ready:asked"),
+            ("ready", {"reason": "asked"}, "ready:asked"),
+        ]
+    ):
+        written = api.add_status(
+            H,
+            S,
+            {
+                "status": status,
+                **fields,
+                "source_kind": "hook",
+                "explicit": False,
+                "base_seq": seq,
+            },
+        )
+        rid = f"r{seq}"
+        api.change_request(H, S, create(rid))
+        assert status_label(api.state(H, S), 0, 60) == f"{label}, 1"
+        api.change_request(H, S, change("withdraw", 1, rid))
+        state = api.state(H, S)
+        assert state["status"] == written
+        if seq == 3:
+            assert status_label(state, 0, 60) == "ready:asked"
 
 
 def test_done_withdraws_without_answer_and_reopening_starts_clear(

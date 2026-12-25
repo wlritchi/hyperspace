@@ -26,6 +26,7 @@ from hyperspace_client.state import SessionRecord, State
 from hyperspace_protocol import (
     CAP_SESSION_STATUS,
     MAX_STATUS_NOTE,
+    SessionStateBody,
     StatusEvent,
     StatusRequest,
 )
@@ -603,6 +604,24 @@ _ESCAPE = re.compile(
     "|\x1b[ -/]+[0-~]"
     "|\x1b[@-~]"
 )
+
+
+def with_requests(label: str, state: SessionStateBody) -> str:
+    """Add attention to a display label. Leave the execution event alone."""
+    summary = state.get("requests")
+    if not summary or not summary["outstanding"]:
+        return label
+    word, sep, rest = label.partition(",")
+    if word in ("ready", "ready:idle", "working"):
+        word = word.split(":")[0] + ":asked"
+    elif word == "-":
+        word = "asked"
+    counts = str(summary["outstanding"])
+    if summary["urgent"]:
+        counts += f" !{summary['urgent']}"
+    if summary["blocked"]:
+        counts += f" B{summary['blocked']}"
+    return f"{word}, {counts}{sep}{rest}"
 
 
 def printable(text: str) -> str:

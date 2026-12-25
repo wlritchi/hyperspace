@@ -299,7 +299,14 @@ def ordered(
     for r in found:
         rank, when, _ = cells(r.summary)
         keys[r.session_id] = (when, rank) if by_time else (rank, when)
-    return sorted(found, key=lambda r: (GROUPS.index(r.group), *keys[r.session_id]))
+    return sorted(
+        found,
+        key=lambda r: (
+            GROUPS.index(r.group),
+            () if by_time else projects.request_order(r.summary),
+            *keys[r.session_id],
+        ),
+    )
 
 
 class _Collect(logging.Handler):
@@ -2313,6 +2320,16 @@ class Picker:
                 word = _clean(label).split(",", 1)[0].split(":", 1)[0]
                 counts[word] = counts.get(word, 0) + 1
         summary = [(" ", 0), (str(len(under)), 0)]
+        requests = [s["state"]["requests"] for s in under if "requests" in s["state"]]
+        if requests:
+            total = sum(r["outstanding"] for r in requests)
+            urgent = sum(r["urgent"] for r in requests)
+            blocked = sum(r["blocked"] for r in requests)
+            summary += [(" · ", 0), (f"{total} asked", self._color("yellow"))]
+            if urgent:
+                summary.append((f" !{urgent}", self._color("red")))
+            if blocked:
+                summary.append((f" B{blocked}", self._color("yellow")))
         for word, n in sorted(counts.items(), key=lambda kv: -kv[1]):
             color = status_color(word)
             summary += [(" · ", 0), (f"{n} {word}", self._color(color))]
